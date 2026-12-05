@@ -1690,30 +1690,20 @@ fn detect_gpu_blocking(os: &str, arch: &str) -> (String, Option<String>, Option<
             {
                 if out.status.success() {
                     let line = String::from_utf8_lossy(&out.stdout);
-                    let devices = line.lines().filter(|row| !row.trim().is_empty()).count();
-                    let devices = u32::try_from(devices).unwrap_or(u32::MAX);
-                    if let Some(first) = line.lines().next() {
-                        let mut parts = first.split(',').map(str::trim);
-                        let name = parts.next().filter(|s| !s.is_empty()).map(str::to_owned);
-                        let vram = parts
-                            .next()
-                            .and_then(|s| s.parse::<u64>().ok())
-                            .map(|mib| mib.saturating_mul(1024 * 1024));
-                        if name.is_some() {
-                            // Prefer CUDA only when the host actually has the
-                            // CUDA 12 runtime libraries (`libcudart.so.12` +
-                            // `libcublas.so.12`); otherwise use Vulkan GPU
-                            // acceleration (zero CUDA toolkit required) so
-                            // `llama-server` never silently falls back to CPU.
-                            let (backend, devices) = if has_linux_cuda12_runtime() {
-                                ("cuda", devices)
-                            } else if has_linux_vulkan_runtime() {
-                                ("vulkan", devices)
-                            } else {
-                                ("cpu", 0)
-                            };
-                            return (backend.to_string(), name, vram, devices);
-                        }
+                    if let Some((name, vram, devices)) = parse_nvidia_smi_gpu_list(&line) {
+                        // Prefer CUDA only when the host actually has the
+                        // CUDA 12 runtime libraries (`libcudart.so.12` +
+                        // `libcublas.so.12`); otherwise use Vulkan GPU
+                        // acceleration (zero CUDA toolkit required) so
+                        // `llama-server` never silently falls back to CPU.
+                        let (backend, devices) = if has_linux_cuda12_runtime() {
+                            ("cuda", devices)
+                        } else if has_linux_vulkan_runtime() {
+                            ("vulkan", devices)
+                        } else {
+                            ("cpu", 0)
+                        };
+                        return (backend.to_string(), Some(name), vram, devices);
                     }
                 }
             }
@@ -1730,8 +1720,8 @@ fn detect_gpu_blocking(os: &str, arch: &str) -> (String, Option<String>, Option<
             }
             let mut smi_cmd = std::process::Command::new(smi);
             hide_windows_console(&mut smi_cmd);
+            apply_nvidia_smi_env(&mut smi_cmd);
             if let Ok(out) = smi_cmd
-                .env_clear()
                 .args([
                     "--query-gpu=name,memory.total",
                     "--format=csv,noheader,nounits",
@@ -1741,18 +1731,8 @@ fn detect_gpu_blocking(os: &str, arch: &str) -> (String, Option<String>, Option<
             {
                 if out.status.success() {
                     let line = String::from_utf8_lossy(&out.stdout);
-                    let devices = line.lines().filter(|row| !row.trim().is_empty()).count();
-                    let devices = u32::try_from(devices).unwrap_or(u32::MAX);
-                    if let Some(first) = line.lines().next() {
-                        let mut parts = first.split(',').map(str::trim);
-                        let name = parts.next().filter(|s| !s.is_empty()).map(str::to_owned);
-                        let vram = parts
-                            .next()
-                            .and_then(|s| s.parse::<u64>().ok())
-                            .map(|mib| mib.saturating_mul(1024 * 1024));
-                        if name.is_some() {
-                            return ("cuda".to_string(), name, vram, devices.max(1));
-                        }
+                    if let Some((name, vram, devices)) = parse_nvidia_smi_gpu_list(&line) {
+                        return ("cuda".to_string(), Some(name), vram, devices);
                     }
                 }
             }
@@ -1772,6 +1752,46 @@ fn detect_gpu_blocking(os: &str, arch: &str) -> (String, Option<String>, Option<
     }
 
     ("cpu".to_string(), None, None, 0)
+}
+
+/// Parse `nvidia-smi --query-gpu=name,memory.total --format=csv,noheader,nounits`
+/// into `(first GPU name, its VRAM in bytes, GPU count)`. Empty output means
+/// nvidia-smi found no GPU.
+fn parse_nvidia_smi_gpu_list(stdout: &str) -> Option<(String, Option<u64>, u32)> {
+    let mut lines = stdout
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty());
+    let first = lines.next()?;
+    let mut parts = first.split(',').map(str::trim);
+    let name = parts.next().filter(|s| !s.is_empty())?.to_owned();
+    let vram = parts
+        .next()
+        .and_then(|s| s.parse::<u64>().ok())
+        .map(|mib| mib.saturating_mul(1024 * 1024));
+    let devices = 1 + lines.count();
+    Some((name, vram, u32::try_from(devices).unwrap_or(u32::MAX)))
+}
+
+/// Environment `nvidia-smi.exe` needs on Windows. An empty environment makes
+/// it exit successfully without printing any GPU, so keep the minimal system
+/// environment (`SystemRoot`/`WINDIR` plus a fixed `PATH`) and add the NVSMI
+/// folder, which ships the NVML support DLLs.
+fn apply_nvidia_smi_env(cmd: &mut std::process::Command) -> &mut std::process::Command {
+    #[cfg(windows)]
+    {
+        apply_minimal_tool_env(cmd);
+        let root = windows_system_root();
+        let root_text = root.to_string_lossy().trim_end_matches('\\').to_string();
+        let path = format!(
+            "{root_text}\\System32;{root_text};C:\\Program Files\\NVIDIA Corporation\\NVSMI"
+        );
+        cmd.env("PATH", path)
+    }
+    #[cfg(not(windows))]
+    {
+        cmd.env_clear()
+    }
 }
 
 /// Registry class key holding one subkey per installed display adapter.
@@ -1799,6 +1819,8 @@ fn has_windows_vulkan_runtime() -> bool {
 struct WindowsDisplayAdapter {
     name: String,
     dedicated_memory_bytes: Option<u64>,
+    /// `ConfigFlags` has CONFIGFLAG_DISABLED set: the device is not present.
+    disabled: bool,
 }
 
 /// Read every display adapter's `DriverDesc` and 64-bit
@@ -1824,7 +1846,8 @@ fn query_windows_display_adapters() -> Option<Vec<WindowsDisplayAdapter>> {
     };
     let names = run("DriverDesc")?;
     let memory = run("HardwareInformation.qwMemorySize").unwrap_or_default();
-    Some(parse_windows_display_adapters(&names, &memory))
+    let flags = run("ConfigFlags").unwrap_or_default();
+    Some(parse_windows_display_adapters(&names, &memory, &flags))
 }
 
 /// Parse `reg query ... /s /v <value>` output into `(subkey, type, data)`.
@@ -1870,35 +1893,84 @@ fn parse_reg_u64(value_type: &str, data: &str) -> Option<u64> {
     }
 }
 
-/// Join the `DriverDesc` and memory-size query outputs by registry subkey.
-fn parse_windows_display_adapters(names: &str, memory: &str) -> Vec<WindowsDisplayAdapter> {
+/// Decode a `REG_DWORD` (`0x...`) config flag value.
+fn parse_reg_dword(value_type: &str, data: &str) -> Option<u32> {
+    if value_type != "REG_DWORD" {
+        return None;
+    }
+    u32::from_str_radix(data.trim().trim_start_matches("0x"), 16).ok()
+}
+
+/// Join the `DriverDesc`, memory-size and `ConfigFlags` query outputs by
+/// registry subkey. `CONFIGFLAG_DISABLED` (bit 0) marks a device that is not
+/// present, such as a stale entry left by a driver update.
+fn parse_windows_display_adapters(
+    names: &str,
+    memory: &str,
+    config_flags: &str,
+) -> Vec<WindowsDisplayAdapter> {
     let memory_by_key: BTreeMap<String, u64> = parse_reg_query_values(memory)
         .into_iter()
         .filter_map(|(key, ty, data)| parse_reg_u64(&ty, &data).map(|bytes| (key, bytes)))
+        .collect();
+    let disabled: std::collections::HashSet<String> = parse_reg_query_values(config_flags)
+        .into_iter()
+        .filter(|(_, ty, data)| parse_reg_dword(ty, data).is_some_and(|flags| flags & 0x1 != 0))
+        .map(|(key, _, _)| key)
         .collect();
     parse_reg_query_values(names)
         .into_iter()
         .filter(|(_, ty, _)| ty == "REG_SZ")
         .map(|(key, _, name)| WindowsDisplayAdapter {
             dedicated_memory_bytes: memory_by_key.get(&key).copied().filter(|b| *b > 0),
+            disabled: disabled.contains(&key),
             name,
         })
         .collect()
 }
 
-/// Keep real GPUs from AMD, Intel and NVIDIA (dropping Microsoft basic,
-/// remote and other virtual display adapters) and report the adapter with
-/// the most dedicated memory, that memory, and the GPU count.
+/// Display adapters Windows lists but that never run `llama-server`: the
+/// software fallback, virtual desktop and remote-session displays, and
+/// indirect display drivers.
+fn is_virtual_display_adapter(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    const MARKERS: &[&str] = &[
+        "microsoft basic",
+        "basic display",
+        "basic render",
+        "remote display",
+        "virtual",
+        "indirect display",
+        "mirror driver",
+        "spacedesk",
+        "parsec",
+    ];
+    MARKERS.iter().any(|marker| lower.contains(marker))
+        || lower
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|word| word == "idd")
+}
+
+/// Keep real, present GPUs from AMD, Intel and NVIDIA (dropping disabled,
+/// Microsoft basic, remote and other virtual display adapters) and report the
+/// adapter with the most dedicated memory, that memory, and the GPU count.
+/// Stale registry entries left by driver updates repeat a device's exact
+/// `DriverDesc`, so identical names count once.
 fn summarize_windows_display_adapters(
     adapters: &[WindowsDisplayAdapter],
 ) -> Option<(String, Option<u64>, u32)> {
+    let mut seen = std::collections::HashSet::new();
     let gpus: Vec<&WindowsDisplayAdapter> = adapters
         .iter()
         .filter(|a| {
+            if a.disabled || is_virtual_display_adapter(&a.name) {
+                return false;
+            }
             let lower = a.name.to_ascii_lowercase();
             ["amd", "radeon", "nvidia", "geforce", "intel"]
                 .iter()
                 .any(|vendor| lower.contains(vendor))
+                && seen.insert(lower)
         })
         .collect();
     let primary = gpus
@@ -2509,7 +2581,7 @@ mod tests {
             "\r\n{REG_KEY}\\0000\r\n    HardwareInformation.qwMemorySize    REG_QWORD    0x1800000000\r\n\r\n\
              End of search: 1 match(es) found.\r\n"
         );
-        let adapters = parse_windows_display_adapters(&names, &memory);
+        let adapters = parse_windows_display_adapters(&names, &memory, "");
         assert_eq!(adapters.len(), 2);
         let (name, vram, devices) = summarize_windows_display_adapters(&adapters).unwrap();
         assert_eq!(name, "AMD Radeon(TM) 8060S Graphics");
@@ -2538,7 +2610,7 @@ mod tests {
             "{REG_KEY}\\0000\r\n    HardwareInformation.qwMemorySize    REG_QWORD    0x8000000\r\n\r\n\
              {REG_KEY}\\0001\r\n    HardwareInformation.qwMemorySize    REG_QWORD    0x600000000\r\n"
         );
-        let adapters = parse_windows_display_adapters(&names, &memory);
+        let adapters = parse_windows_display_adapters(&names, &memory, "");
         let (name, vram, devices) = summarize_windows_display_adapters(&adapters).unwrap();
         assert_eq!(name, "AMD Radeon RX 7900 XTX");
         assert_eq!(vram, Some(24 * 1024 * 1024 * 1024));
@@ -2551,11 +2623,12 @@ mod tests {
             "{REG_KEY}\\0000\r\n    DriverDesc    REG_SZ    Microsoft Basic Display Adapter\r\n\r\n\
              {REG_KEY}\\0001\r\n    DriverDesc    REG_SZ    Microsoft Remote Display Adapter\r\n"
         );
-        let adapters = parse_windows_display_adapters(&names, "");
+        let adapters = parse_windows_display_adapters(&names, "", "");
         assert_eq!(adapters.len(), 2);
         assert!(summarize_windows_display_adapters(&adapters).is_none());
         assert!(
-            summarize_windows_display_adapters(&parse_windows_display_adapters("", "")).is_none()
+            summarize_windows_display_adapters(&parse_windows_display_adapters("", "", ""))
+                .is_none()
         );
     }
 
@@ -2563,11 +2636,74 @@ mod tests {
     fn windows_gpu_without_memory_value_is_still_detected() {
         let names =
             format!("{REG_KEY}\\0000\r\n    DriverDesc    REG_SZ    AMD Radeon 780M Graphics\r\n");
-        let adapters = parse_windows_display_adapters(&names, "");
+        let adapters = parse_windows_display_adapters(&names, "", "");
         let (name, vram, devices) = summarize_windows_display_adapters(&adapters).unwrap();
         assert_eq!(name, "AMD Radeon 780M Graphics");
         assert_eq!(vram, None);
         assert_eq!(devices, 1);
+    }
+
+    #[test]
+    fn nvidia_smi_output_parsing_reports_name_vram_and_count() {
+        let (name, vram, devices) =
+            parse_nvidia_smi_gpu_list("NVIDIA GeForce RTX 5070 Ti, 16303\n").unwrap();
+        assert_eq!(name, "NVIDIA GeForce RTX 5070 Ti");
+        assert_eq!(vram, Some(16303 * 1024 * 1024));
+        assert_eq!(devices, 1);
+
+        let two = parse_nvidia_smi_gpu_list("NVIDIA A, 1024\nNVIDIA B, 2048\n").unwrap();
+        assert_eq!(two.0, "NVIDIA A");
+        assert_eq!(two.1, Some(1024 * 1024 * 1024));
+        assert_eq!(two.2, 2);
+
+        // `[N/A]` memory still identifies the GPU.
+        let unknown = parse_nvidia_smi_gpu_list("NVIDIA GeForce GTX 1660 Ti, [N/A]\n").unwrap();
+        assert_eq!(unknown.0, "NVIDIA GeForce GTX 1660 Ti");
+        assert_eq!(unknown.1, None);
+        assert_eq!(unknown.2, 1);
+
+        // Empty output (the env_clear regression on Windows) reports no GPU.
+        assert!(parse_nvidia_smi_gpu_list("").is_none());
+        assert!(parse_nvidia_smi_gpu_list("\r\n  \r\n").is_none());
+    }
+
+    #[test]
+    fn windows_registry_fixture_counts_only_the_real_gpu() {
+        let names = format!(
+            "{REG_KEY}\\0000\r\n    DriverDesc    REG_SZ    NVIDIA GeForce RTX 5070 Ti\r\n\r\n\
+             {REG_KEY}\\0001\r\n    DriverDesc    REG_SZ    Microsoft Basic Display Adapter\r\n\r\n\
+             {REG_KEY}\\0002\r\n    DriverDesc    REG_SZ    NVIDIA Virtual Display Adapter\r\n\r\n\
+             {REG_KEY}\\0003\r\n    DriverDesc    REG_SZ    Microsoft Remote Display Adapter\r\n"
+        );
+        let memory = format!(
+            "{REG_KEY}\\0000\r\n    HardwareInformation.qwMemorySize    REG_QWORD    0x3f7000000\r\n"
+        );
+        let adapters = parse_windows_display_adapters(&names, &memory, "");
+        assert_eq!(adapters.len(), 4);
+        let (name, vram, devices) = summarize_windows_display_adapters(&adapters).unwrap();
+        assert_eq!(name, "NVIDIA GeForce RTX 5070 Ti");
+        assert_eq!(vram, Some(0x0003_f700_0000));
+        assert_eq!(devices, 1);
+    }
+
+    #[test]
+    fn windows_registry_skips_disabled_and_duplicate_adapters() {
+        // A driver update leaves the same card under two class subkeys and
+        // disables a third stale instance.
+        let names = format!(
+            "{REG_KEY}\\0000\r\n    DriverDesc    REG_SZ    NVIDIA GeForce RTX 5070 Ti\r\n\r\n\
+             {REG_KEY}\\0001\r\n    DriverDesc    REG_SZ    NVIDIA GeForce RTX 5070 Ti\r\n\r\n\
+             {REG_KEY}\\0002\r\n    DriverDesc    REG_SZ    AMD Radeon RX 7900 XTX\r\n"
+        );
+        let flags = format!(
+            "{REG_KEY}\\0001\r\n    ConfigFlags    REG_DWORD    0x0\r\n\r\n\
+             {REG_KEY}\\0002\r\n    ConfigFlags    REG_DWORD    0x1\r\n"
+        );
+        let adapters = parse_windows_display_adapters(&names, "", &flags);
+        assert!(adapters[2].disabled);
+        let (name, _, devices) = summarize_windows_display_adapters(&adapters).unwrap();
+        assert_eq!(devices, 1);
+        assert_eq!(name, "NVIDIA GeForce RTX 5070 Ti");
     }
 
     #[test]
