@@ -362,7 +362,8 @@ pub async fn probe_system(node_cfg: &NodeConfig) -> SystemProbe {
 
     let (hardware, existing_inference, runtime, discovered_models) =
         tokio::task::spawn_blocking(move || {
-            let hardware = probe_hardware_blocking();
+            let llama_server_for_probe = resolve_llama_server_for_probe(&cfg_clone);
+            let hardware = probe_hardware_blocking(llama_server_for_probe.as_deref());
             let (ollama_models, ollama_store_found) =
                 scan_ollama_models_readonly(hardware.recommended_max_model_bytes);
             let (lmstudio_models, lmstudio_store_found) =
@@ -1064,7 +1065,7 @@ fn detect_free_disk_bytes_blocking() -> u64 {
         .unwrap_or(0)
 }
 
-fn probe_hardware_blocking() -> HardwareCapability {
+fn probe_hardware_blocking(llama_server: Option<&Path>) -> HardwareCapability {
     let mut sys = System::new();
     sys.refresh_memory();
     sys.refresh_cpu_list(sysinfo::CpuRefreshKind::new());
@@ -1075,7 +1076,8 @@ fn probe_hardware_blocking() -> HardwareCapability {
     let total_memory_bytes = sys.total_memory();
     let available_memory_bytes = sys.available_memory();
 
-    let (gpu_backend, gpu_name, gpu_vram_bytes, gpu_count) = detect_gpu_blocking(&os, &arch);
+    let (gpu_backend, gpu_name, gpu_vram_bytes, gpu_count) =
+        detect_gpu_blocking(&os, &arch, llama_server);
     let device_name = detect_device_name_blocking(&os);
     let free_disk_bytes = detect_free_disk_bytes_blocking();
     let profile = evaluate_contribution_profile(
@@ -1158,8 +1160,253 @@ fn fallback_hardware() -> HardwareCapability {
     }
 }
 
+/// Locate the `llama-server` LUCID already manages, for probing the devices
+/// llama.cpp will actually use. Prefers the operator-configured binary, then
+/// LUCID's own pinned runtime directory.
+fn resolve_llama_server_for_probe(cfg: &NodeConfig) -> Option<PathBuf> {
+    if let Some(path) = cfg.llama_server_binary.as_deref() {
+        if path.is_file() && path.is_absolute() {
+            return Some(path.to_path_buf());
+        }
+    }
+    find_installed_pinned_llama_server()
+}
+
+/// One device from `llama-server --list-devices`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LlamaDevice {
+    /// ggml backend name as printed, e.g. `Vulkan` or `CUDA`.
+    pub backend: String,
+    /// Device index within the backend (`Vulkan0` -> `0`).
+    pub index: u32,
+    pub name: String,
+    /// Total device memory in MiB when the listing reports it.
+    pub total_mib: Option<u64>,
+}
+
+/// Cache for `--list-devices`: probing spawns a process, so run it once per
+/// start and again only when the managed binary changes on disk.
+struct CachedLlamaDevices {
+    path: PathBuf,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    devices: Vec<LlamaDevice>,
+}
+
+static LLAMA_DEVICE_CACHE: std::sync::Mutex<Option<CachedLlamaDevices>> =
+    std::sync::Mutex::new(None);
+
+/// True for backend labels that name a GPU llama.cpp can run on.
+fn is_gpu_backend(backend: &str) -> bool {
+    ["vulkan", "cuda", "metal", "sycl", "hip", "rocm"]
+        .iter()
+        .any(|name| backend.eq_ignore_ascii_case(name))
+}
+
+/// Split `Vulkan0` / `CUDA12` into `("Vulkan", 0)` / `("CUDA", 12)`.
+fn parse_device_label(label: &str) -> Option<(String, u32)> {
+    let digits_start = label
+        .char_indices()
+        .rev()
+        .take_while(|(_, c)| c.is_ascii_digit())
+        .last()
+        .map(|(i, _)| i)?;
+    let (backend, digits) = label.split_at(digits_start);
+    if backend.is_empty() || digits.is_empty() {
+        return None;
+    }
+    Some((backend.to_string(), digits.parse().ok()?))
+}
+
+/// Parse `llama-server --list-devices` output. Device lines look like
+/// `  Vulkan0: NVIDIA GeForce RTX 5070 Ti (16303 MiB, 15800 MiB free)`;
+/// header and blank lines are ignored.
+fn parse_llama_list_devices(output: &str) -> Vec<LlamaDevice> {
+    let mut devices = Vec::new();
+    for line in output.lines() {
+        let line = line.trim();
+        let Some((label, rest)) = line.split_once(':') else {
+            continue;
+        };
+        let Some((backend, index)) = parse_device_label(label.trim()) else {
+            continue;
+        };
+        let rest = rest.trim();
+        let (name, total_mib) = match rest.rsplit_once(" (") {
+            Some((name, meta)) => {
+                let total = meta
+                    .split([' ', ','])
+                    .find_map(|token| token.parse::<u64>().ok());
+                (name.trim(), total)
+            }
+            None => (rest, None),
+        };
+        if name.is_empty() {
+            continue;
+        }
+        devices.push(LlamaDevice {
+            backend,
+            index,
+            name: name.to_string(),
+            total_mib,
+        });
+    }
+    devices
+}
+
+/// Run `<llama-server> --list-devices` with a fixed minimal environment.
+fn query_llama_devices(binary: &Path) -> Option<Vec<LlamaDevice>> {
+    let mut cmd = std::process::Command::new(binary);
+    hide_windows_console(&mut cmd);
+    apply_minimal_tool_env(&mut cmd);
+    let out = cmd
+        .arg("--list-devices")
+        .stdin(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .ok()?;
+    let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+    // Some ggml builds print the device list to stderr.
+    text.push('\n');
+    text.push_str(&String::from_utf8_lossy(&out.stderr));
+    let devices = parse_llama_list_devices(&text);
+    if devices.is_empty() {
+        None
+    } else {
+        Some(devices)
+    }
+}
+
+/// `--list-devices` for `binary`, cached until the binary changes on disk.
+pub fn llama_list_devices_cached(binary: &Path) -> Option<Vec<LlamaDevice>> {
+    let meta = fs::metadata(binary).ok()?;
+    let len = meta.len();
+    let modified = meta.modified().ok();
+    if let Ok(cache) = LLAMA_DEVICE_CACHE.lock() {
+        if let Some(cached) = cache.as_ref() {
+            if cached.path == binary && cached.len == len && cached.modified == modified {
+                return Some(cached.devices.clone());
+            }
+        }
+    }
+    let devices = query_llama_devices(binary)?;
+    if let Ok(mut cache) = LLAMA_DEVICE_CACHE.lock() {
+        *cache = Some(CachedLlamaDevices {
+            path: binary.to_path_buf(),
+            len,
+            modified,
+            devices: devices.clone(),
+        });
+    }
+    Some(devices)
+}
+
+/// A discrete GPU beats an integrated one when VRAM is close; Intel UHD/Iris
+/// and AMD APU graphics are integrated even when the listing shows a shared
+/// memory heap.
+fn is_discrete_gpu(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("intel") {
+        return lower.contains("arc");
+    }
+    if lower.contains("nvidia") || lower.contains("geforce") {
+        return true;
+    }
+    if lower.contains("amd") || lower.contains("radeon") {
+        // Radeon RX / Pro W / FirePro are discrete; "Radeon(TM) Graphics",
+        // Vega and similar APU names are integrated.
+        return lower.contains("rx ") || lower.contains("pro w") || lower.contains("firepro");
+    }
+    true
+}
+
+/// The device llama.cpp should use when several are listed: largest VRAM,
+/// discrete before integrated, lowest index on a tie.
+pub fn select_llama_gpu_device(devices: &[LlamaDevice]) -> Option<&LlamaDevice> {
+    devices
+        .iter()
+        .filter(|d| is_gpu_backend(&d.backend))
+        .max_by(|a, b| {
+            let key = |d: &LlamaDevice| (is_discrete_gpu(&d.name), d.total_mib.unwrap_or(0));
+            key(a).cmp(&key(b)).then_with(|| b.index.cmp(&a.index))
+        })
+}
+
+/// The Vulkan device index LUCID should pin on Windows, or `None` when there
+/// is nothing to choose (one device, CUDA runtime, or no listing).
+pub fn windows_vulkan_device_selection(llama_server: &Path) -> Option<u32> {
+    let devices = llama_list_devices_cached(llama_server)?;
+    if devices
+        .iter()
+        .any(|d| d.backend.eq_ignore_ascii_case("cuda"))
+    {
+        return None;
+    }
+    let vulkan: Vec<LlamaDevice> = devices
+        .into_iter()
+        .filter(|d| d.backend.eq_ignore_ascii_case("vulkan"))
+        .collect();
+    if vulkan.len() < 2 {
+        return None;
+    }
+    select_llama_gpu_device(&vulkan).map(|d| d.index)
+}
+
+/// Summary `(backend, name, VRAM, device count)` from a `--list-devices`
+/// listing: the devices llama.cpp uses, not the adapters Windows reports.
+fn summarize_llama_devices(
+    devices: &[LlamaDevice],
+) -> Option<(String, Option<String>, Option<u64>, u32)> {
+    let gpus: Vec<&LlamaDevice> = devices
+        .iter()
+        .filter(|d| is_gpu_backend(&d.backend))
+        .collect();
+    if gpus.is_empty() {
+        return None;
+    }
+    // A build that lists more than one backend (e.g. CUDA and Vulkan) still
+    // uses one family at runtime: llama.cpp picks CUDA when compiled in,
+    // otherwise Vulkan.
+    let backend = if gpus.iter().any(|d| d.backend.eq_ignore_ascii_case("cuda")) {
+        "cuda"
+    } else if gpus
+        .iter()
+        .any(|d| d.backend.eq_ignore_ascii_case("vulkan"))
+    {
+        "vulkan"
+    } else {
+        gpus[0].backend.as_str()
+    };
+    let active: Vec<LlamaDevice> = gpus
+        .into_iter()
+        .filter(|d| d.backend.eq_ignore_ascii_case(backend))
+        .cloned()
+        .collect();
+    let selected = select_llama_gpu_device(&active)?;
+    // Several Vulkan devices: LUCID pins llama-server and ggml-rpc-server to
+    // the single best one (see `windows_vulkan_device_selection`), so the
+    // split rule sees one device.
+    let count = if backend.eq_ignore_ascii_case("vulkan") && active.len() > 1 {
+        1
+    } else {
+        u32::try_from(active.len()).unwrap_or(u32::MAX)
+    };
+    Some((
+        backend.to_string(),
+        Some(selected.name.clone()),
+        selected
+            .total_mib
+            .map(|mib| mib.saturating_mul(1024 * 1024)),
+        count,
+    ))
+}
+
 /// `(backend, first GPU name, its VRAM, GPU device count)`.
-fn detect_gpu_blocking(os: &str, arch: &str) -> (String, Option<String>, Option<u64>, u32) {
+fn detect_gpu_blocking(
+    os: &str,
+    arch: &str,
+    llama_server: Option<&Path>,
+) -> (String, Option<String>, Option<u64>, u32) {
     if os == "macos" && arch == "aarch64" {
         let chip = std::process::Command::new("/usr/sbin/sysctl")
             .env_clear()
@@ -1212,6 +1459,16 @@ fn detect_gpu_blocking(os: &str, arch: &str) -> (String, Option<String>, Option<
     }
 
     if os == "windows" {
+        // The managed `llama-server` reports the devices llama.cpp really
+        // sees; Windows' display-adapter list includes adapters it ignores.
+        if let Some(binary) = llama_server {
+            if let Some(devices) = llama_list_devices_cached(binary) {
+                if let Some(summary) = summarize_llama_devices(&devices) {
+                    return summary;
+                }
+            }
+        }
+
         for smi in [
             r"C:\Windows\System32\nvidia-smi.exe",
             r"C:\Program Files\NVIDIA Corporation\NVSMI\nvidia-smi.exe",
@@ -1974,6 +2231,119 @@ mod tests {
         assert_eq!(name, "AMD Radeon 780M Graphics");
         assert_eq!(vram, None);
         assert_eq!(devices, 1);
+    }
+
+    #[test]
+    fn llama_list_devices_parses_vulkan_and_cuda_lines() {
+        let output = "Available devices:\n  Vulkan0: NVIDIA GeForce RTX 5070 Ti (16303 MiB, 15800 MiB free)\n  Vulkan1: Intel(R) UHD Graphics 630 (128000 MiB, 120000 MiB free)\n";
+        let devices = parse_llama_list_devices(output);
+        assert_eq!(devices.len(), 2);
+        assert_eq!(devices[0].backend, "Vulkan");
+        assert_eq!(devices[0].index, 0);
+        assert_eq!(devices[0].name, "NVIDIA GeForce RTX 5070 Ti");
+        assert_eq!(devices[0].total_mib, Some(16303));
+        assert_eq!(devices[1].name, "Intel(R) UHD Graphics 630");
+
+        let cuda = parse_llama_list_devices("  CUDA12: NVIDIA A100 (40960 MiB, 40000 MiB free)\n");
+        assert_eq!(cuda.len(), 1);
+        assert_eq!(cuda[0].backend, "CUDA");
+        assert_eq!(cuda[0].index, 12);
+    }
+
+    #[test]
+    fn llama_list_devices_ignores_cpu_header_and_garbage() {
+        let output = "ggml_vulkan: Found 2 Vulkan devices\nAvailable devices:\n  CPU: Intel Core i7 (16 threads)\n  not a device\n";
+        assert!(parse_llama_list_devices(output).is_empty());
+        assert!(parse_llama_list_devices("").is_empty());
+    }
+
+    fn listed(backend: &str, index: u32, name: &str, mib: u64) -> LlamaDevice {
+        LlamaDevice {
+            backend: backend.to_string(),
+            index,
+            name: name.to_string(),
+            total_mib: Some(mib),
+        }
+    }
+
+    #[test]
+    fn single_nvidia_listing_counts_one() {
+        let devices = parse_llama_list_devices(
+            "  Vulkan0: NVIDIA GeForce RTX 5070 Ti (16303 MiB, 15800 MiB free)\n",
+        );
+        let (backend, name, vram, count) = summarize_llama_devices(&devices).unwrap();
+        assert_eq!(backend, "vulkan");
+        assert_eq!(name.as_deref(), Some("NVIDIA GeForce RTX 5070 Ti"));
+        assert_eq!(vram, Some(16303 * 1024 * 1024));
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn nvidia_plus_intel_listing_selects_nvidia_and_counts_one() {
+        let devices = vec![
+            listed("Vulkan", 0, "Intel(R) UHD Graphics 630", 128000),
+            listed("Vulkan", 1, "NVIDIA GeForce GTX 1660 Ti", 6144),
+        ];
+        let selected = select_llama_gpu_device(&devices).unwrap();
+        assert_eq!(selected.index, 1);
+        assert_eq!(selected.name, "NVIDIA GeForce GTX 1660 Ti");
+        let (_, name, _, count) = summarize_llama_devices(&devices).unwrap();
+        assert_eq!(name.as_deref(), Some("NVIDIA GeForce GTX 1660 Ti"));
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn intel_only_listing_counts_one_and_is_integrated() {
+        let devices = vec![listed("Vulkan", 0, "Intel(R) UHD Graphics 630", 128000)];
+        assert!(!is_discrete_gpu(&devices[0].name));
+        let (backend, _, _, count) = summarize_llama_devices(&devices).unwrap();
+        assert_eq!(backend, "vulkan");
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn amd_igpu_listing_counts_one() {
+        let devices = vec![listed("Vulkan", 0, "AMD Radeon(TM) 8060S Graphics", 98304)];
+        assert!(!is_discrete_gpu(&devices[0].name));
+        let (_, _, _, count) = summarize_llama_devices(&devices).unwrap();
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn two_discrete_vulkan_devices_pick_the_larger() {
+        let devices = vec![
+            listed("Vulkan", 0, "AMD Radeon RX 6700 XT", 12288),
+            listed("Vulkan", 1, "NVIDIA GeForce RTX 4090", 24564),
+        ];
+        assert_eq!(select_llama_gpu_device(&devices).unwrap().index, 1);
+    }
+
+    #[test]
+    fn cuda_family_wins_when_a_build_lists_both_backends() {
+        let devices = vec![
+            listed("CUDA", 0, "NVIDIA GeForce RTX 4090", 24564),
+            listed("Vulkan", 0, "NVIDIA GeForce RTX 4090", 24564),
+        ];
+        let (backend, _, _, count) = summarize_llama_devices(&devices).unwrap();
+        assert_eq!(backend, "cuda");
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn empty_listing_reports_no_gpu() {
+        assert!(summarize_llama_devices(&[]).is_none());
+        assert!(summarize_llama_devices(&[listed("CPU", 0, "Intel Core i7", 0)]).is_none());
+    }
+
+    #[test]
+    fn device_label_parsing_requires_a_digit_suffix() {
+        assert_eq!(
+            parse_device_label("Vulkan0"),
+            Some(("Vulkan".to_string(), 0))
+        );
+        assert_eq!(parse_device_label("CUDA12"), Some(("CUDA".to_string(), 12)));
+        assert_eq!(parse_device_label("CPU"), None);
+        assert_eq!(parse_device_label("0"), None);
     }
 
     #[test]
