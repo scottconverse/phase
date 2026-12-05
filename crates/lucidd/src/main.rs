@@ -917,7 +917,32 @@ fn llama_runtime_extra_env(runtime_binary: &std::path::Path) -> Vec<(String, Str
         }
         env
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
+    {
+        // Laptops often expose an integrated GPU beside the discrete one.
+        // LUCID pins llama-server and ggml-rpc-server to the single best
+        // Vulkan device (largest VRAM, discrete first) so the split rule and
+        // `gpu_count` see the one device llama.cpp actually uses.
+        let sibling =
+            runtime_binary.with_file_name(lucidd::runtime_manager::llama_server_exe_name());
+        let binary = if runtime_binary
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.to_ascii_lowercase().starts_with("llama-server"))
+        {
+            runtime_binary.to_path_buf()
+        } else if sibling.is_file() {
+            sibling
+        } else {
+            return Vec::new();
+        };
+        let mut env = Vec::new();
+        if let Some(index) = lucidd::runtime_manager::windows_vulkan_device_selection(&binary) {
+            env.push(("GGML_VK_VISIBLE_DEVICES".to_string(), index.to_string()));
+        }
+        env
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
         let _ = runtime_binary;
         Vec::new()
