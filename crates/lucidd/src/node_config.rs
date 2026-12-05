@@ -180,6 +180,12 @@ pub struct NodeConfig {
     /// so the UI displays `"M1 MacBook Pro"` instead of `"Helper 1"`.
     #[serde(default)]
     pub peer_labels: BTreeMap<String, String>,
+    /// When `true` (the default), a request for a model this node has loaded
+    /// is handed to an authorized peer serving the same model if the local
+    /// execution-slot queue cannot take it right now. `X-Lucid-Local-Only`
+    /// still forces local execution.
+    #[serde(default = "default_true")]
+    pub overflow_to_peers: bool,
 }
 
 impl Default for NodeConfig {
@@ -207,6 +213,7 @@ impl Default for NodeConfig {
             device_name: None,
             disk_budget_bytes: None,
             peer_labels: BTreeMap::new(),
+            overflow_to_peers: true,
         }
     }
 }
