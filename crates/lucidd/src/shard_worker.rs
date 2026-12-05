@@ -2607,7 +2607,6 @@ async fn spawn_managed_rpc_server(config: &ManagedRpcServerConfig) -> Result<Man
             .arg(RPC_SERVER_LIFELINE_GUARD)
             .arg("ggml-rpc-guard")
             .arg(config.binary.path());
-        cmd.env("GUARD_PID_PREFIX", GUARD_PID_LINE_PREFIX);
         cmd.stdin(Stdio::piped());
     }
     #[cfg(windows)]
@@ -2636,6 +2635,10 @@ async fn spawn_managed_rpc_server(config: &ManagedRpcServerConfig) -> Result<Man
     }
     cmd.env("GUARD_PID_PREFIX", GUARD_PID_LINE_PREFIX);
     cmd.env("LLAMA_CACHE", &config.cache_dir);
+    // Set after `env_clear` (it wipes everything): the guard's first stderr
+    // line is `<prefix> <server pid>`, and the drain parses it with this.
+    #[cfg(not(windows))]
+    cmd.env("GUARD_PID_PREFIX", GUARD_PID_LINE_PREFIX);
     // ggml also searches the working directory for backend plugins; keep it
     // the verified binary directory rather than wherever lucidd started.
     cmd.current_dir(directory);
