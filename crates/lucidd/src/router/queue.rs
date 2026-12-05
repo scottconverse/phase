@@ -483,6 +483,19 @@ impl SlotQueue {
         }
     }
 
+    /// Whether an admission by this node's own caller would start now or at
+    /// least join the queue, without taking a permit or a ticket. Mirrors the
+    /// [`QueueCaller::Local`] path of [`Self::admit`] so the router can hand
+    /// the job to an authorized peer instead of answering busy.
+    pub fn local_admission_available(&self) -> bool {
+        let state = self.lock_state();
+        if state.active_total < self.config.max_active_slots {
+            return true;
+        }
+        state.waiters.len() < self.config.max_queue_depth
+            && state.queued(QueueCaller::Local) < self.config.max_queued_local
+    }
+
     /// Take a free slot, or join the queue. Fails when the queue or the
     /// caller's share of it is full, or for a remote caller while the remote
     /// ceiling is `0`.

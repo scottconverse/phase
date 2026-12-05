@@ -523,6 +523,9 @@ pub struct Router {
     /// Budgeted canary qualifier for public-pool providers before sending
     /// real user chats to an untested stranger.
     canary_qualifier: Option<Arc<crate::public_guard::CanaryQualifier>>,
+    /// Live node settings, read for `overflow_to_peers`. `None` keeps the
+    /// default (enabled).
+    node_config: Option<Arc<crate::node_config::NodeConfigStore>>,
 }
 
 pub(crate) const VISION_BACKEND_REFUSAL_PREFIX: &str =
@@ -664,6 +667,7 @@ impl Router {
             slot_queue: None,
             cluster_quorum: None,
             canary_qualifier: None,
+            node_config: None,
         }
     }
 
@@ -692,6 +696,18 @@ impl Router {
     /// The shared execution-slot queue, when one is attached.
     pub fn slot_queue(&self) -> Option<&Arc<SlotQueue>> {
         self.slot_queue.as_ref()
+    }
+
+    /// Read `overflow_to_peers` live from the node settings.
+    pub fn with_node_config(mut self, store: Arc<crate::node_config::NodeConfigStore>) -> Self {
+        self.node_config = Some(store);
+        self
+    }
+
+    fn overflow_to_peers_enabled(&self) -> bool {
+        self.node_config
+            .as_ref()
+            .is_none_or(|store| store.snapshot().overflow_to_peers)
     }
 
     /// Attach live enrollment grants and the operator's open-network opt-in.
@@ -1186,10 +1202,10 @@ impl Router {
                 std::slice::from_ref(caps),
             )
             .await;
-        if !matches!(
-            decision.via,
-            RouteVia::Local | RouteVia::TrustedCircleSharded
-        ) {
+        // `Peer` is the local-model overflow decision: the local worker has
+        // the model but its slot queue is full, so an authorized peer serving
+        // the same model takes the job. The alias still resolves locally.
+        if matches!(decision.via, RouteVia::Refused { .. }) {
             return None;
         }
         decision.model_id.clone_from(&caps.model_id);
@@ -1361,6 +1377,13 @@ impl Router {
         //    worker is paused). It must NOT block outbound client chats to
         //    authorized remote Trusted Circle peers when this device is in
         //    Client Mode or has local sharing paused.
+        //
+        //    When the local slot queue cannot take the job right now, overflow
+        //    to an authorized peer serving the same model (see step 4) instead
+        //    of answering busy. Sliced/quorum models and RPC-offloaded workers
+        //    keep their existing behaviour: their placement is decided by the
+        //    plan, not by spare queue positions.
+        let mut overflow_to_peers = false;
         if let Some(local_model) = local_model_for_job.filter(|_| has_local_worker) {
             match self.policy.should_serve_self(policy_model_id) {
                 PolicyDecision::Allow => {}
@@ -1443,27 +1466,42 @@ impl Router {
                     }
                 }
             }
-            let (via, explanation) = if model_uses_offload {
-                (
-                    RouteVia::TrustedCircleSharded,
-                    "local coordinator offloads layers to trusted-circle RPC peers; remote reputation was not consulted"
-                        .to_string(),
-                )
-            } else {
-                (
-                    RouteVia::Local,
-                    "local worker is loaded; remote reputation was not consulted".to_string(),
-                )
-            };
-            return (
-                RouteDecision {
-                    local_only,
-                    via,
-                    model_id: model_id.to_string(),
-                    fallback_peers: Vec::new(),
-                    explanation,
-                },
-                Some(local_model.model_cid),
+            let local_busy = self
+                .slot_queue
+                .as_ref()
+                .is_some_and(|queue| !queue.local_admission_available());
+            overflow_to_peers = local_busy
+                && !local_only
+                && !model_uses_offload
+                && matches!(quorum_route, crate::cluster::quorum::RouteQuorum::Unmanaged)
+                && self.overflow_to_peers_enabled();
+            if !overflow_to_peers {
+                let (via, explanation) = if model_uses_offload {
+                    (
+                        RouteVia::TrustedCircleSharded,
+                        "local coordinator offloads layers to trusted-circle RPC peers; remote reputation was not consulted"
+                            .to_string(),
+                    )
+                } else {
+                    (
+                        RouteVia::Local,
+                        "local worker is loaded; remote reputation was not consulted".to_string(),
+                    )
+                };
+                return (
+                    RouteDecision {
+                        local_only,
+                        via,
+                        model_id: model_id.to_string(),
+                        fallback_peers: Vec::new(),
+                        explanation,
+                    },
+                    Some(local_model.model_cid),
+                );
+            }
+            debug!(
+                model = %model_id,
+                "local slot queue is full; looking for an authorized peer serving the same model"
             );
         }
 
@@ -1503,6 +1541,20 @@ impl Router {
                 Vec::new()
             }
         };
+        // With a local worker, a relay to this same node is never useful (and
+        // would double-book the local slot queue). Relevant to the overflow
+        // path above, which reaches this lookup while the local worker holds
+        // the model. Consume-only nodes keep the registry's own entry in the
+        // candidate list, as before.
+        let peers: Vec<_> = if has_local_worker {
+            let self_peer_id = node_identity_peer_id(&self.identity);
+            peers
+                .into_iter()
+                .filter(|(peer, _)| *peer != self_peer_id)
+                .collect()
+        } else {
+            peers
+        };
         let authorized_issuers = self.authorized_issuers();
         let advertised = peers.len();
         let peers: Vec<_> = peers
@@ -1528,7 +1580,12 @@ impl Router {
             after_tools > peers.len() || (local_vision_filtered && has_local_worker);
         let tool_filtered = authorized > after_tools
             || (requires_tools && local_has_model && has_local_worker && !local_vision_filtered);
-        let public_candidates = peers.is_empty() && public_fallback_possible;
+        // Local-model overflow (the slot queue is full) may only move the job
+        // to an authorized trusted-circle peer. It never falls through to the
+        // Public Pool: a stranger must not receive a prompt this node is
+        // already entrusted to run.
+        let public_candidates =
+            peers.is_empty() && public_fallback_possible && !overflow_to_peers;
         let peers = if public_candidates {
             if !self.public_transport_active().await {
                 return (
@@ -1593,7 +1650,25 @@ impl Router {
             );
         }
 
-        // 5. Nobody can serve.
+        // 5. Nobody can serve. When this was an overflow attempt and no
+        //    authorized peer serves the model, keep the local decision so the
+        //    dispatcher's admission path answers the familiar busy 503 with
+        //    `Retry-After` (a slot may also have freed by then).
+        if overflow_to_peers {
+            if let Some(local_model) = local_model_for_job.filter(|_| has_local_worker) {
+                return (
+                    RouteDecision {
+                        local_only,
+                        via: RouteVia::Local,
+                        model_id: model_id.to_string(),
+                        fallback_peers: Vec::new(),
+                        explanation: "local slot queue is full and no authorized peer serves this model; keeping the local busy response"
+                            .to_string(),
+                    },
+                    Some(local_model.model_cid),
+                );
+            }
+        }
         (
             RouteDecision {
                 local_only,

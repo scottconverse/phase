@@ -3605,6 +3605,7 @@ async fn settings_and_pool_aware_models_expose_spread_mode_relayed_guard_and_fit
         Some(serde_json::json!({
             "cluster_spread_mode": "spread",
             "cluster_pause_on_relayed": true,
+            "overflow_to_peers": false,
         })),
     )
     .await;
@@ -3612,6 +3613,7 @@ async fn settings_and_pool_aware_models_expose_spread_mode_relayed_guard_and_fit
     let updated = updated.json();
     assert_eq!(updated["cluster_spread_mode"], "spread");
     assert_eq!(updated["cluster_pause_on_relayed"], true);
+    assert_eq!(updated["overflow_to_peers"], false);
     assert_eq!(updated["restart_required"], false);
 
     // Both GET /api/lucid/status and GET /api/lucid/cluster expose the updated fields.
@@ -3620,6 +3622,7 @@ async fn settings_and_pool_aware_models_expose_spread_mode_relayed_guard_and_fit
         .json();
     assert_eq!(status["cluster_spread_mode"], "spread");
     assert_eq!(status["cluster_pause_on_relayed"], true);
+    assert_eq!(status["overflow_to_peers"], false);
 
     let cluster_resp = send_with_bearer(&app, Method::GET, "/api/lucid/cluster", token, None)
         .await
