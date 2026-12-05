@@ -23,6 +23,11 @@ path = "src/lib.rs"
 name = "lucidd"
 path = "src/main.rs"
 
+[[test]]
+name = "fake_ggml_rpc_server"
+path = "tests/fake_ggml_rpc_server.rs"
+harness = false
+
 [dependencies]
 phase-protocol = { path = "../phase-protocol" }
 phase-identity = { path = "../phase-identity" }
@@ -73,6 +78,15 @@ toml = "0.8"
 chrono.workspace = true
 
 tempfile.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+# Kill-on-close Job Object lifeline for the managed ggml-rpc-server.
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "net", "fs", "io-util", "sync", "time", "macros", "process", "signal", "test-util"] }
