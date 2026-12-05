@@ -2275,7 +2275,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     .with_local_rpc_offload(local_worker_uses_rpc_offload)
     .with_resident_models(resident_models.clone())
     .with_evidence_runtime(evidence)
-    .with_redundant_verification(redundant_config);
+    .with_redundant_verification(redundant_config)
+    .with_node_config(node_config_store.clone());
     let router = match &cluster_quorum {
         Some(quorum) => router.with_cluster_quorum(quorum.clone()),
         None => router,

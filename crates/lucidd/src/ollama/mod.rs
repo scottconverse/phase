@@ -1599,6 +1599,7 @@ async fn handle_consumer_status(State(state): State<AppState>, headers: HeaderMa
             "cluster_helper_budget_bytes": node_cfg.cluster_helper_budget_bytes,
             "cluster_spread_mode": node_cfg.cluster_spread_mode,
             "cluster_pause_on_relayed": node_cfg.cluster_pause_on_relayed,
+            "overflow_to_peers": node_cfg.overflow_to_peers,
             "disk_budget_bytes": node_cfg.disk_budget_bytes,
             "peer_labels": node_cfg.peer_labels,
             "providing_models": node_cfg.approved_provide_models,
@@ -2695,6 +2696,9 @@ struct SettingsUpdateRequest {
     /// Friendly device names for paired peers (`PeerId → label`; empty label removes).
     #[serde(default)]
     peer_labels: Option<std::collections::BTreeMap<String, String>>,
+    /// Hand a request to an authorized peer when the local slot queue is full.
+    #[serde(default)]
+    overflow_to_peers: Option<bool>,
 }
 
 /// `Some(None)` for an explicit `null`, `Some(Some(v))` for a value; a
@@ -2790,6 +2794,9 @@ async fn handle_control_settings(
         }
         if let Some(providing) = req.providing_enabled {
             cfg.providing_enabled = providing;
+        }
+        if let Some(overflow) = req.overflow_to_peers {
+            cfg.overflow_to_peers = overflow;
         }
         if let Some(name_opt) = req.device_name.clone() {
             cfg.device_name = name_opt
@@ -2891,6 +2898,7 @@ async fn handle_control_settings(
             "cluster_spread_mode": node_cfg.cluster_spread_mode,
             "cluster_pause_on_relayed": node_cfg.cluster_pause_on_relayed,
             "cluster_slice_overrides": node_cfg.cluster_slice_overrides,
+            "overflow_to_peers": node_cfg.overflow_to_peers,
             "restart_required": rpc_config_changed,
             "policy": {
                 "manual_pause": pol_cfg.manual_pause,
