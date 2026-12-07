@@ -36,7 +36,7 @@
 //! | `FAKE_LLAMA_FAIL_HEALTH=1` | Always return 500 from `/health`. |
 //! | `FAKE_LLAMA_FAIL_HEALTH_FOR_MODEL=stem` | Return 500 from `/health` only when `--model` has this file stem. |
 //! | `FAKE_LLAMA_TOOL_MODE=invalid_json` | Emit a tool call whose arguments are not valid JSON. |
-//! | `FAKE_LLAMA_TOOL_MODE=prefix_names` | Stream growing full-name prefixes (`"get"` → `"get_weather"`), as llama.cpp b12651 does. |
+//! | `FAKE_LLAMA_TOOL_MODE=prefix_names` | Stream growing full-name prefixes (`"get"` → `"get_weather"`), as llama.cpp b12651 does (measured; not yet re-checked on b12994). |
 //!
 //! Like the real `llama-server` started with `LLAMA_API_KEY`, the fixture
 //! refuses to start without a key in its environment and answers every
