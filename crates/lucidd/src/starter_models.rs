@@ -1267,6 +1267,7 @@ impl StarterModels {
                 STARTER_CONTEXT_LENGTH,
                 1,
                 "llama.cpp",
+                true,
             )
             .await;
         let outcome = match imported {
@@ -2117,6 +2118,7 @@ mod tests {
                 STARTER_CONTEXT_LENGTH,
                 1,
                 "llama.cpp",
+                true,
             )
             .await
             .unwrap();
@@ -2156,6 +2158,7 @@ mod tests {
                 STARTER_CONTEXT_LENGTH,
                 1,
                 "llama.cpp",
+                true,
             )
             .await
             .unwrap();
