@@ -2283,35 +2283,35 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Fit gate for every path that can activate an installed GGUF (startup
     // catalog restore and runtime pulls). A model this computer cannot run is
     // installed and listed but never advertised as loaded.
-    let local_gguf_offer = match startup_probe_task {
-        Some(task) => {
-            let probe = match task.await {
-                Ok(probe) => probe,
-                Err(error) => {
-                    tracing::warn!(
-                        %error,
-                        "startup hardware probe task failed; probing inline for the local-model fit gate"
-                    );
-                    lucidd::runtime_manager::probe_system(&node_cfg).await
-                }
+    //
+    // The hardware probe now runs in the deferred startup task after the API
+    // is bound. Until it finishes this slot stays empty and the gate rejects
+    // every GGUF, so nothing can be activated before the fit check exists.
+    let gguf_hardware: Option<
+        Arc<std::sync::RwLock<Option<lucidd::runtime_manager::HardwareCapability>>>,
+    > = startup_probe_task
+        .as_ref()
+        .map(|_| Arc::new(std::sync::RwLock::new(None)));
+    let local_gguf_offer = gguf_hardware.as_ref().map(|slot| {
+        let slot = slot.clone();
+        let cfg = node_cfg.clone();
+        lucidd::content::LocalGgufOfferGate::new(move |size_bytes| {
+            let guard = slot
+                .read()
+                .map_err(|_| "the local-model fit check is unavailable".to_string())?;
+            let Some(hardware) = guard.as_ref() else {
+                return Err("the local-model fit check is still running".to_string());
             };
-            let cfg = node_cfg.clone();
-            let hardware = probe.hardware;
-            Some(lucidd::content::LocalGgufOfferGate::new(
-                move |size_bytes| {
-                    let offer = lucidd::ollama::local_model_offer(&hardware, &cfg, size_bytes);
-                    if offer.offer {
-                        Ok(())
-                    } else {
-                        Err(offer
-                            .reason
-                            .unwrap_or_else(|| "it does not fit this computer".to_string()))
-                    }
-                },
-            ))
-        }
-        None => None,
-    };
+            let offer = lucidd::ollama::local_model_offer(hardware, &cfg, size_bytes);
+            if offer.offer {
+                Ok(())
+            } else {
+                Err(offer
+                    .reason
+                    .unwrap_or_else(|| "it does not fit this computer".to_string()))
+            }
+        })
+    });
     let content_plane = match content_storage.as_ref() {
         Some((verified_model_dir, artifact_store)) => Some(Arc::new(ContentPlane::new(
             discovery.clone(),
@@ -2333,27 +2333,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )?)),
         None => None,
     };
-    if let Some(plane) = content_plane.as_ref() {
-        let restored = plane.restore_installed_catalog().await?;
-        plane.persist_installed_catalog().await?;
-        if !restored.is_empty() {
-            tracing::info!(
-                count = restored.len(),
-                "restored independently verified installed-content catalog"
-            );
-        }
-    }
+    // Install the inbound blob handler before serving; restored content is
+    // opted into serving only after the deferred catalog restore below.
     if serve_model_content {
         let plane = content_plane
             .as_ref()
             .ok_or("--serve-model-content requires a configured content store")?;
         discovery.set_blob_stream_handler(Some(plane.blob_stream_handler()))?;
-        for installed in registry.local_installed_async().await {
-            registry
-                .publish_installed_content_provider(&installed.model_cid)
-                .await?;
-        }
-        tracing::info!("verified model-content serving enabled");
     }
 
     let cached_probe = Arc::new(tokio::sync::RwLock::new(None));
@@ -2424,6 +2410,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some((verified, store)) => (Some(verified), Some(store)),
         None => (None, None),
     };
+    // The catalog restore runs in the deferred startup task after the API is
+    // bound; keep its inputs alive past the AppState construction below.
+    let deferred_content_plane = content_plane.clone();
+    let deferred_registry = registry.clone();
     let state = AppState {
         router,
         client_identity,
@@ -2494,13 +2484,87 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "lucidd listening"
     );
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    // The API is bound; verify, import and advertise local models in the
-    // background. Requests for a model that is still importing behave like
-    // any not-yet-known model: they route to a peer that serves it.
-    let import_task: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> =
-        local_model_import.unwrap_or_else(|| Box::pin(async {}));
+    // The API is bound. Everything that used to delay it now runs in one
+    // background task, in this order: probe the hardware and install the fit
+    // gate, restore the independently verified installed-content catalog with
+    // that gate, then verify/import/advertise local models. Requests for a
+    // model that is not restored or imported yet behave like any not-yet-known
+    // model: they route to a peer that serves it, never to a local worker.
+    let deferred_cfg = node_cfg.clone();
+    let startup_task: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> = Box::pin(
+        async move {
+            // 1. Hardware probe -> fit gate. Until this completes the gate
+            // rejects every GGUF, so nothing can be activated before it exists.
+            if let Some(slot) = gguf_hardware {
+                if let Some(probe_task) = startup_probe_task {
+                    let probe = match probe_task.await {
+                        Ok(probe) => probe,
+                        Err(error) => {
+                            tracing::warn!(
+                                %error,
+                                "startup hardware probe task failed; probing inline for the local-model fit gate"
+                            );
+                            lucidd::runtime_manager::probe_system(&deferred_cfg).await
+                        }
+                    };
+                    match slot.write() {
+                        Ok(mut guard) => *guard = Some(probe.hardware),
+                        Err(_) => {
+                            tracing::warn!(
+                                "local-model fit gate lock was poisoned; GGUF activation stays withheld"
+                            );
+                        }
+                    }
+                }
+            }
+            // 2. Restore the catalog after the gate is installed.
+            if let Some(plane) = deferred_content_plane {
+                match plane.restore_installed_catalog().await {
+                    Ok(restored) => {
+                        if let Err(error) = plane.persist_installed_catalog().await {
+                            tracing::warn!(
+                                %error,
+                                "failed to persist the installed-content catalog after restore"
+                            );
+                        }
+                        if !restored.is_empty() {
+                            tracing::info!(
+                                count = restored.len(),
+                                "restored independently verified installed-content catalog"
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            %error,
+                            "failed to restore the independently verified installed-content catalog"
+                        );
+                    }
+                }
+                if serve_model_content {
+                    for installed in deferred_registry.local_installed_async().await {
+                        if let Err(error) = deferred_registry
+                            .publish_installed_content_provider(&installed.model_cid)
+                            .await
+                        {
+                            tracing::warn!(
+                                %error,
+                                model = %installed.model_id,
+                                "failed to publish a restored installed-content provider"
+                            );
+                        }
+                    }
+                    tracing::info!("verified model-content serving enabled");
+                }
+            }
+            // 3. Verify, import and advertise local models.
+            if let Some(import) = local_model_import {
+                import.await;
+            }
+        },
+    );
     let exit_on_stdin_eof = cli.exit_on_stdin_eof;
-    lucidd::ollama::serve_with_deferred_import(listener, app, import_task, async move {
+    lucidd::ollama::serve_with_deferred_import(listener, app, startup_task, async move {
         shutdown_signal(exit_on_stdin_eof).await;
         ac_sleep_guard.shutdown().await;
         // Withdraw the trusted-circle bridge and kill and reap the
