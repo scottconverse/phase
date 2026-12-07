@@ -226,6 +226,12 @@ pub type BlobStreamHandler = Arc<
         + 'static,
 >;
 
+/// Peer-connection callback. Fired once for every newly established libp2p
+/// connection, with the authenticated remote `PeerId`. The callback runs on
+/// the swarm driver task and must not block; callers that need to do real
+/// work should hand it to their own task.
+pub type PeerConnectHandler = Arc<dyn Fn(PeerId) + Send + Sync + 'static>;
+
 /// Workload-neutral pipeline-stage execution callback. `phase-net` validates
 /// frame bounds and delivers the authenticated libp2p `PeerId` alongside the
 /// opaque `ShardStageRequest`; the workload layer enforces authorization,
@@ -1791,6 +1797,8 @@ pub struct Discovery {
     job_relay_stream_control: libp2p_stream::Control,
     job_relay_stream_handler: Arc<RwLock<Option<JobRelayStreamHandler>>>,
     blob_stream_handler: Arc<RwLock<Option<BlobStreamHandler>>>,
+    /// Notified for every newly established connection. `None` → no callback.
+    peer_connect_handler: Arc<std::sync::RwLock<Option<PeerConnectHandler>>>,
     shard_stage_handler: Arc<RwLock<Option<ShardStageHandler>>>,
     shard_rpc_handler: Arc<RwLock<Option<ShardRpcHandler>>>,
     shard_rpc_dedup_handler: Arc<RwLock<Option<ShardRpcHandler>>>,
@@ -2074,6 +2082,8 @@ impl Discovery {
             Arc::new(RwLock::new(None));
         let blob_stream_handler: Arc<RwLock<Option<BlobStreamHandler>>> =
             Arc::new(RwLock::new(None));
+        let peer_connect_handler: Arc<std::sync::RwLock<Option<PeerConnectHandler>>> =
+            Arc::new(std::sync::RwLock::new(None));
         let shard_stage_handler: Arc<RwLock<Option<ShardStageHandler>>> =
             Arc::new(RwLock::new(None));
         let shard_rpc_handler: Arc<RwLock<Option<ShardRpcHandler>>> = Arc::new(RwLock::new(None));
@@ -2266,6 +2276,7 @@ impl Discovery {
             Arc::new(RwLock::new(HashMap::new()));
         let driver_metrics = Arc::clone(&peer_transport_metrics);
         let (shutdown_signal, shutdown_rx) = tokio::sync::watch::channel(false);
+        let driver_peer_connect_handler = peer_connect_handler.clone();
         let driver = tokio::spawn(async move {
             Driver::run(
                 swarm,
@@ -2277,6 +2288,7 @@ impl Discovery {
                 local_addresses,
                 driver_metrics,
                 shutdown_rx,
+                driver_peer_connect_handler,
             )
             .await;
             // The swarm owns the connection tasks; dropping it also
@@ -2294,6 +2306,7 @@ impl Discovery {
             job_relay_stream_control,
             job_relay_stream_handler,
             blob_stream_handler,
+            peer_connect_handler,
             shard_stage_handler,
             shard_rpc_handler,
             shard_rpc_dedup_handler,
@@ -2923,6 +2936,18 @@ impl Discovery {
             .blob_stream_handler
             .write()
             .map_err(|_| anyhow!("blob stream handler lock poisoned"))?;
+        *slot = handler;
+        Ok(())
+    }
+
+    /// Install or clear the callback invoked for every newly established
+    /// connection. The callback runs on the swarm driver task, so it must
+    /// return promptly; do real work on its own task.
+    pub fn set_peer_connect_handler(&self, handler: Option<PeerConnectHandler>) -> Result<()> {
+        let mut slot = self
+            .peer_connect_handler
+            .write()
+            .map_err(|_| anyhow!("peer connect handler lock poisoned"))?;
         *slot = handler;
         Ok(())
     }
@@ -4663,6 +4688,8 @@ struct Driver {
     /// execution from the swarm event loop — one slow job no longer stalls
     /// peer connectivity.
     relay_reply_tx: mpsc::Sender<(ResponseChannel<JobRelayResponse>, JobRelayResponse)>,
+    /// Fired on every newly established connection.
+    peer_connect_handler: Arc<std::sync::RwLock<Option<PeerConnectHandler>>>,
 }
 
 /// Local routes with explicit provenance, stored with the destination PeerId.
@@ -5029,6 +5056,7 @@ impl Driver {
         local_kademlia_addresses: LocalKademliaAddresses,
         peer_transport_metrics: Arc<RwLock<HashMap<PeerId, PeerTransportMetrics>>>,
         mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+        peer_connect_handler: Arc<std::sync::RwLock<Option<PeerConnectHandler>>>,
     ) {
         // SEC-06: channel for spawned relay-handler tasks to hand finished
         // responses back to the driver. Bounded; if it fills, the spawned
@@ -5060,6 +5088,7 @@ impl Driver {
             pending_relays: HashMap::new(),
             job_relay_handler: None,
             relay_reply_tx,
+            peer_connect_handler,
         };
 
         let mut operation_expiry = tokio::time::interval(Duration::from_millis(200));
@@ -5728,6 +5757,14 @@ impl Driver {
                 self.connection_paths
                     .insert(connection_id, ReachabilityConnection { peer_id, path });
                 info!(%peer_id, ?path, "Connected to peer");
+                let peer_connect = self
+                    .peer_connect_handler
+                    .read()
+                    .ok()
+                    .and_then(|slot| slot.as_ref().cloned());
+                if let Some(handler) = peer_connect {
+                    handler(peer_id);
+                }
                 if !endpoint.is_relayed() {
                     self.finish_relay_listens(peer_id, None);
                 }

@@ -698,6 +698,101 @@ async fn ttl_refresh_re_publishes() {
     );
 }
 
+/// Registry with one installed alias, one opted-in content provider, and a
+/// catalog that accepts provider advertisements. Returns the registry, the
+/// recording transport, and the model CID.
+async fn republish_fixture() -> (Arc<ModelRegistry>, Arc<MockTransport>, ModelCid) {
+    let transport = Arc::new(MockTransport::default());
+    *transport.catalog_providers.lock().unwrap() = Some(Vec::new());
+    let registry = Arc::new(
+        ModelRegistry::with_refresh_interval(
+            NodeIdentity::generate(),
+            transport.clone() as _,
+            // Keep the periodic timer out of the way for the test's lifetime.
+            Duration::from_secs(3_600),
+        )
+        .with_peer_connect_republish_interval(PEER_CONNECT_REPUBLISH_INTERVAL),
+    );
+    let cid = ModelCid([0x31; 32]);
+    registry
+        .register_installed_content("announce-model", cid, "gguf", 8_192)
+        .await
+        .unwrap();
+    registry
+        .publish_installed_content_provider(&cid)
+        .await
+        .unwrap();
+    (registry, transport, cid)
+}
+
+fn republisher_for(registry: &Arc<ModelRegistry>, authorized: Vec<PeerId>) -> Arc<PeerRepublisher> {
+    let authorized = Arc::new(authorized);
+    Arc::new(PeerRepublisher::new(
+        registry.clone(),
+        Arc::new(move |peer| authorized.contains(&peer)),
+    ))
+}
+
+#[tokio::test]
+async fn authorized_peer_connection_republishes_immediately() {
+    let (registry, transport, _cid) = republish_fixture().await;
+    let peer = PeerId::random();
+    let republisher = republisher_for(&registry, vec![peer]);
+
+    let alias_before = transport.put_count_with_prefix(ALIAS_KEY_PREFIX);
+    let provider_before = transport.put_count_with_prefix(CONTENT_PROVIDER_KEY_PREFIX);
+    let catalog_before = transport.put_count_with_prefix(CATALOG_KEY_PREFIX);
+
+    republisher.on_peer_connected(peer).await;
+
+    assert_eq!(
+        transport.put_count_with_prefix(ALIAS_KEY_PREFIX),
+        alias_before + 1,
+        "one fresh signed alias record"
+    );
+    assert_eq!(
+        transport.put_count_with_prefix(CONTENT_PROVIDER_KEY_PREFIX),
+        provider_before + 1,
+        "one fresh signed provider record"
+    );
+    assert_eq!(
+        transport.put_count_with_prefix(CATALOG_KEY_PREFIX),
+        catalog_before + 1,
+        "one fresh signed catalog entry"
+    );
+}
+
+#[tokio::test]
+async fn unauthorized_peer_connection_does_not_republish() {
+    let (registry, transport, _cid) = republish_fixture().await;
+    let republisher = republisher_for(&registry, vec![PeerId::random()]);
+
+    let before = transport.put_count();
+    republisher.on_peer_connected(PeerId::random()).await;
+    assert_eq!(
+        transport.put_count(),
+        before,
+        "an unauthorized peer must not trigger a re-announcement"
+    );
+}
+
+#[tokio::test]
+async fn burst_of_authorized_connections_republishes_once() {
+    let (registry, transport, _cid) = republish_fixture().await;
+    let peers = (0..5).map(|_| PeerId::random()).collect::<Vec<_>>();
+    let republisher = republisher_for(&registry, peers.clone());
+
+    let alias_before = transport.put_count_with_prefix(ALIAS_KEY_PREFIX);
+    for peer in peers {
+        republisher.on_peer_connected(peer).await;
+    }
+    assert_eq!(
+        transport.put_count_with_prefix(ALIAS_KEY_PREFIX),
+        alias_before + 1,
+        "five connections inside the rate-limit window must cause one pass"
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn installed_alias_refreshes_without_provider_opt_in() {
     let transport = Arc::new(MockTransport::default());

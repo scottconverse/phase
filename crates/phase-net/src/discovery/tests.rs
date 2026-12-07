@@ -655,6 +655,41 @@ async fn repeated_pinned_manual_dials_are_idempotent() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn peer_connect_handler_fires_for_established_connection() {
+    let _loopback_test = acquire_loopback_test_gate().await;
+    let node_a = Discovery::new(DiscoveryConfig::default()).expect("node A");
+    let node_b = Discovery::new(DiscoveryConfig::default()).expect("node B");
+    let a_peer = *node_a.local_peer_id();
+
+    let connected = Arc::new(std::sync::Mutex::new(Vec::<PeerId>::new()));
+    let connected_for_handler = connected.clone();
+    node_b
+        .set_peer_connect_handler(Some(Arc::new(move |peer| {
+            connected_for_handler.lock().unwrap().push(peer);
+        })))
+        .expect("install handler");
+
+    node_b
+        .listen("/ip4/127.0.0.1/tcp/0")
+        .await
+        .expect("node B listen");
+    let mut address = loopback_dial_addr(&node_b).await;
+    address.push(Protocol::P2p(*node_b.local_peer_id()));
+    node_a
+        .dial_peer(&address.to_string())
+        .await
+        .expect("node A dial node B");
+
+    for _ in 0..250 {
+        if connected.lock().unwrap().contains(&a_peer) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("peer connect handler never reported {a_peer}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rendezvous_loopback_registers_and_discovers_signed_peer_record() {
     let _loopback_test = acquire_loopback_test_gate().await;
     let server = Discovery::new_with_reachability(

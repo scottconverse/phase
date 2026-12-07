@@ -2368,6 +2368,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .collect()
     }));
 
+    // A restarted hub keeps DHT records in memory only, so it learns helpers'
+    // models at their next TTL tick (5 min). Re-announce as soon as an
+    // authorized peer connects instead; the registry rate-limits the pass.
+    let consumer_for_announce = consumer.clone();
+    let policy_for_announce = policy.clone();
+    let republisher = Arc::new(lucidd::registry::PeerRepublisher::new(
+        registry.clone(),
+        Arc::new(move |peer: PeerId| {
+            consumer_for_announce.is_authorized_peer(&policy_for_announce, &peer)
+        }),
+    ));
+    discovery.set_peer_connect_handler(Some(republisher.callback()))?;
+    // Bootstrap dials can complete before the handler is installed above.
+    // Cover peers that are already connected so the first re-announcement
+    // cannot be lost to that race. The registry rate-limits the pass.
+    if let Ok(snapshot) = discovery.reachability_snapshot().await {
+        for connection in snapshot.connections {
+            republisher.on_peer_connected(connection.peer_id).await;
+        }
+    }
+
     // Llama execution is rooted in verified content, never directly in the
     // operator's mutable source directory. Consume-only nodes also get a
     // persistent store so `/api/pull` can cache/resume content without
