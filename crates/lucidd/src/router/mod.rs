@@ -294,6 +294,51 @@ fn worker_dispatch_error(error: WorkerError) -> RouterError {
     }
 }
 
+/// Dispatch failures that mean "no capacity right now", not "broken":
+/// a full local queue, a worker at capacity, or every peer refusing busy.
+pub(crate) fn is_busy_dispatch_error(error: &RouterError) -> bool {
+    match error {
+        RouterError::Worker(WorkerError::Capacity) => true,
+        RouterError::Relay(reason) => reason.starts_with("peer refused: busy"),
+        _ => false,
+    }
+}
+
+/// Relay failures that happen while opening the stream or before its first
+/// frame arrives. Nothing has been streamed to the caller yet, so under load
+/// these are transient and the caller may retry. Matched by the exact strings
+/// `phase-net`/this module produce; a failure after the first frame is never
+/// in this set.
+fn is_transient_relay_open_error(error: &RouterError) -> bool {
+    const TRANSIENT_OPEN: [&str; 3] = [
+        "open live relay",
+        "write live relay open envelope",
+        "read live relay frame length",
+    ];
+    match error {
+        RouterError::Relay(reason) => TRANSIENT_OPEN.iter().any(|needle| reason.contains(needle)),
+        _ => false,
+    }
+}
+
+/// Pick the error to surface after every peer attempt failed before any
+/// output: a busy refusal wins (the caller retries on `503`); if every
+/// attempt failed only in the transient pre-frame window, report busy too;
+/// otherwise keep the first error unchanged.
+fn select_failover_error(errors: Vec<RouterError>) -> RouterError {
+    if let Some(index) = errors.iter().position(is_busy_dispatch_error) {
+        return errors.into_iter().nth(index).expect("index in range");
+    }
+    if !errors.is_empty() && errors.iter().all(is_transient_relay_open_error) {
+        let reasons: Vec<String> = errors.iter().map(ToString::to_string).collect();
+        return RouterError::Relay(format!(
+            "peer refused: busy: every peer relay failed before the first frame ({})",
+            reasons.join("; ")
+        ));
+    }
+    errors.into_iter().next().expect("first error present")
+}
+
 impl RouteDecision {
     /// Short label suitable for the `X-Lucid-Routed-Via` response header.
     /// Returns `None` on `Refused` — the HTTP layer omits the header in
@@ -1337,6 +1382,7 @@ impl Router {
                         execution,
                     )),
                     Err(first_err) => {
+                        let mut errors = vec![first_err];
                         for (index, fb) in decision.fallback_peers.iter().enumerate() {
                             warn!(failed_peer = %peer_id, next = %fb, "relay failed; failing over to next peer");
                             match self.execute_via_peer_tracked(*fb, job.clone()).await {
@@ -1350,11 +1396,20 @@ impl Router {
                                     );
                                 }
                                 Err(e) => {
-                                    warn!(peer = %fb, error = %e, "fallback peer also failed")
+                                    warn!(peer = %fb, error = %e, "fallback peer also failed");
+                                    errors.push(e);
                                 }
                             }
                         }
-                        Err(first_err)
+                        let reasons: Vec<String> = errors.iter().map(ToString::to_string).collect();
+                        let final_error = select_failover_error(errors);
+                        warn!(
+                            attempts = reasons.len(),
+                            reasons = %reasons.join(" | "),
+                            error = %final_error,
+                            "all peer attempts failed; surfacing the final dispatch error"
+                        );
+                        Err(final_error)
                     }
                 }
             }

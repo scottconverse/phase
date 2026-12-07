@@ -4394,3 +4394,71 @@ async fn loaded_but_unoffered_model_is_never_a_local_route() {
         decision.via
     );
 }
+
+// --- peer failover surfaces busy, not a final 500 ---------------------
+
+/// (a) The first peer's transport error must not hide later busy refusals:
+/// when any attempt said busy, the caller sees a busy error (HTTP 503).
+#[test]
+fn failover_with_any_busy_attempt_surfaces_busy() {
+    let err = select_failover_error(vec![
+        RouterError::Relay("open live relay: connection reset by peer".into()),
+        RouterError::Relay("peer refused: busy: busy: queue full".into()),
+        RouterError::Relay("peer refused: busy: busy: queue full".into()),
+    ]);
+    assert!(is_busy_dispatch_error(&err), "expected busy, got {err}");
+    assert!(
+        matches!(&err, RouterError::Relay(reason) if reason.contains("peer refused: busy")),
+        "the busy attempt itself must be surfaced: {err}"
+    );
+}
+
+/// (b) Every attempt failed in the pre-first-frame window (open/frame-length
+/// errors): transient under load, so the caller gets busy, not a 500.
+#[test]
+fn failover_with_only_transient_relay_open_errors_surfaces_busy() {
+    let err = select_failover_error(vec![
+        RouterError::Relay("open live relay: write live relay open envelope: broken pipe".into()),
+        RouterError::Relay("live relay decision: read live relay frame length".into()),
+    ]);
+    assert!(is_busy_dispatch_error(&err), "expected busy, got {err}");
+    assert!(
+        matches!(&err, RouterError::Relay(reason)
+            if reason.starts_with("peer refused: busy:")
+                && reason.contains("open live relay")),
+        "busy reason must keep the attempt reasons: {err}"
+    );
+}
+
+/// (c) A relay failure after the first frame was read is not transient and
+/// must never be re-labelled busy.
+#[test]
+fn failover_relay_error_after_the_first_frame_is_not_relabelled() {
+    let err = select_failover_error(vec![RouterError::Relay(
+        "write live relay frame body: connection lost mid-stream".into(),
+    )]);
+    assert!(
+        !is_busy_dispatch_error(&err),
+        "post-output must stay failing: {err}"
+    );
+    assert!(
+        matches!(&err, RouterError::Relay(reason) if reason.contains("mid-stream")),
+        "the original error must be kept: {err}"
+    );
+}
+
+/// (d) A non-transient relay refusal (e.g. not authorized) stays as before,
+/// even when another attempt was transient.
+#[test]
+fn failover_non_transient_relay_error_is_unchanged() {
+    let first = "open live relay: write live relay open envelope: reset";
+    let err = select_failover_error(vec![
+        RouterError::Relay(first.into()),
+        RouterError::Relay("peer refused: not authorized for this model".into()),
+    ]);
+    assert!(!is_busy_dispatch_error(&err), "must not become busy: {err}");
+    assert!(
+        matches!(&err, RouterError::Relay(reason) if reason == first),
+        "the first error is surfaced unchanged: {err}"
+    );
+}
