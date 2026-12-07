@@ -1737,6 +1737,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Automatic slice planning (Wave 4 slice quorums): shared by the worker,
     // the router and the HTTP layer; driven by the engine started below.
     let mut cluster_quorum: Option<lucidd::cluster::quorum::QuorumHandle> = None;
+    // Local-model import/verify/advertise is deferred until the HTTP listener
+    // is bound. `None` on nodes with no llama.cpp worker.
+    let mut local_model_import: Option<
+        std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>,
+    > = None;
     let local_worker: Option<Arc<dyn DynWorker>> = if no_local_worker {
         tracing::info!(
             mode = ?effective_mode,
@@ -1855,113 +1860,41 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
 
-                // Auto-detect source GGUFs, verify their content, and publish
-                // signed alias→CID records before the worker can execute them.
-                // Also import any explicitly user-approved Ollama/LM-Studio/
-                // multi-folder models persisted in node.toml.
+                // Defer the local-model import/verify/advertise step until the
+                // HTTP API is bound, so circle members can reach this node
+                // immediately instead of waiting for every GGUF to be hashed.
+                // The task keeps the original per-model order and log lines.
                 {
-                    let mut advertised = 0usize;
                     let mut scan_dirs = Vec::new();
                     if let Some(cli_dir) = &cli.model_dir {
                         scan_dirs.push(cli_dir.clone());
                     } else {
                         scan_dirs.extend(node_cfg.model_dirs.iter().cloned());
                     }
-                    for dir in &scan_dirs {
-                        let entries = std::fs::read_dir(dir).map_err(|error| {
-                            format!("cannot read --model-dir {}: {error}", dir.display())
-                        })?;
-                        for entry in entries {
-                            let entry = entry.map_err(|error| {
-                                format!("cannot enumerate --model-dir {}: {error}", dir.display())
-                            })?;
-                            let path = entry.path();
-                            if path.extension().and_then(|s| s.to_str()) != Some("gguf") {
-                                continue;
-                            }
-                            let Some(model_id) =
-                                path.file_stem().and_then(|s| s.to_str()).map(str::to_owned)
-                            else {
-                                continue;
-                            };
-                            if lucidd::runtime_manager::is_mmproj_filename(&model_id) {
-                                continue;
-                            }
-                            match registry
-                                .import_verified_gguf(
-                                    artifact_store.clone(),
-                                    dir.clone(),
-                                    path,
-                                    verified_model_dir.clone(),
-                                    &model_id,
-                                    cli.llama_ctx_size as u32,
-                                    1,
-                                    "llama.cpp",
-                                )
-                                .await
-                            {
-                                Ok(caps) => {
-                                    advertised += 1;
-                                    tracing::info!(
-                                        model = %model_id,
-                                        cid = %caps.model_cid.to_hex(),
-                                        "verified and advertised local model"
-                                    );
-                                }
-                                Err(error) => {
-                                    tracing::warn!(
-                                        model = %model_id,
-                                        error = %error,
-                                        "failed to verify/import local model"
-                                    );
-                                }
-                            }
-                        }
-                    }
-                    if cli.model_dir.is_none() {
-                        for approved in &node_cfg.approved_model_sources {
-                            let Some(parent) = approved.path.parent().map(PathBuf::from) else {
-                                continue;
-                            };
-                            match registry
-                                .import_verified_gguf_file(
-                                    artifact_store.clone(),
-                                    parent,
-                                    approved.path.clone(),
-                                    approved.mmproj_path.clone(),
-                                    verified_model_dir.clone(),
-                                    &approved.name,
-                                    cli.llama_ctx_size as u32,
-                                    1,
-                                    "llama.cpp",
-                                )
-                                .await
-                            {
-                                Ok(caps) => {
-                                    advertised += 1;
-                                    tracing::info!(
-                                        model = %approved.name,
-                                        source = %approved.source,
-                                        cid = %caps.model_cid.to_hex(),
-                                        "verified and advertised approved local/Ollama model"
-                                    );
-                                }
-                                Err(error) => {
-                                    tracing::warn!(
-                                        model = %approved.name,
-                                        error = %error,
-                                        "failed to verify/import approved local/Ollama model"
-                                    );
-                                }
-                            }
-                        }
-                    }
-                    tracing::info!(
-                        count = advertised,
-                        source_dir = ?model_dir,
-                        verified_dir = ?verified_model_dir,
-                        "verified local models"
-                    );
+                    let approved_sources = if cli.model_dir.is_none() {
+                        node_cfg.approved_model_sources.clone()
+                    } else {
+                        Vec::new()
+                    };
+                    let import_registry = registry.clone();
+                    let import_artifact_store = artifact_store.clone();
+                    let import_verified_dir = verified_model_dir.clone();
+                    let import_cfg = node_cfg.clone();
+                    let import_ctx = cli.llama_ctx_size as u32;
+                    let import_model_dir_label = model_dir.clone();
+                    local_model_import = Some(Box::pin(async move {
+                        import_local_models(
+                            import_registry,
+                            import_artifact_store,
+                            import_verified_dir,
+                            scan_dirs,
+                            approved_sources,
+                            import_ctx,
+                            import_cfg,
+                            import_model_dir_label,
+                        )
+                        .await;
+                    }));
                 }
 
                 let extra_env = llama_runtime_extra_env(&server_binary_path);
@@ -2521,23 +2454,191 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "lucidd listening"
     );
     let listener = tokio::net::TcpListener::bind(addr).await?;
+    // The API is bound; verify, import and advertise local models in the
+    // background. Requests for a model that is still importing behave like
+    // any not-yet-known model: they route to a peer that serves it.
+    let import_task: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> =
+        local_model_import.unwrap_or_else(|| Box::pin(async {}));
     let exit_on_stdin_eof = cli.exit_on_stdin_eof;
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            shutdown_signal(exit_on_stdin_eof).await;
-            ac_sleep_guard.shutdown().await;
-            // Withdraw the trusted-circle bridge and kill and reap the
-            // auto-managed ggml-rpc-server first, rather than after HTTP
-            // clients drain (which has no deadline). If serving fails instead,
-            // dropping the provider stops it, and the server's lifeline guard
-            // kills it once lucidd exits.
-            if let Some(managed) = managed_shard_rpc {
-                managed.shutdown().await;
-            }
-        })
-        .await?;
+    lucidd::ollama::serve_with_deferred_import(listener, app, import_task, async move {
+        shutdown_signal(exit_on_stdin_eof).await;
+        ac_sleep_guard.shutdown().await;
+        // Withdraw the trusted-circle bridge and kill and reap the
+        // auto-managed ggml-rpc-server first, rather than after HTTP
+        // clients drain (which has no deadline). If serving fails instead,
+        // dropping the provider stops it, and the server's lifeline guard
+        // kills it once lucidd exits.
+        if let Some(managed) = managed_shard_rpc {
+            managed.shutdown().await;
+        }
+    })
+    .await?;
     tracing::info!("lucidd shutdown complete");
     Ok(())
+}
+
+/// Verify, import and (when the model fits this computer) advertise every
+/// local GGUF. Runs in the background after the HTTP API is bound. A model
+/// that does not fit is imported and listed but not offered to the network
+/// or used as a local route.
+#[allow(clippy::too_many_arguments)]
+async fn import_local_models(
+    registry: Arc<lucidd::registry::ModelRegistry>,
+    artifact_store: Arc<ArtifactStore>,
+    verified_model_dir: PathBuf,
+    scan_dirs: Vec<PathBuf>,
+    approved_sources: Vec<lucidd::node_config::ApprovedModelSource>,
+    context_length: u32,
+    node_cfg: lucidd::node_config::NodeConfig,
+    model_dir_label: PathBuf,
+) {
+    let probe = lucidd::runtime_manager::probe_system(&node_cfg).await;
+    let mut advertised = 0usize;
+    let mut not_offered = 0usize;
+
+    for dir in &scan_dirs {
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(error) => {
+                tracing::warn!(
+                    error = %error,
+                    dir = %dir.display(),
+                    "cannot read model directory during local-model import"
+                );
+                continue;
+            }
+        };
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    tracing::warn!(
+                        error = %error,
+                        dir = %dir.display(),
+                        "cannot enumerate model directory during local-model import"
+                    );
+                    continue;
+                }
+            };
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("gguf") {
+                continue;
+            }
+            let Some(model_id) = path.file_stem().and_then(|s| s.to_str()).map(str::to_owned)
+            else {
+                continue;
+            };
+            if lucidd::runtime_manager::is_mmproj_filename(&model_id) {
+                continue;
+            }
+            let size_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            let offer = lucidd::ollama::local_model_offer(&probe.hardware, &node_cfg, size_bytes);
+            match registry
+                .import_verified_gguf(
+                    artifact_store.clone(),
+                    dir.clone(),
+                    path,
+                    verified_model_dir.clone(),
+                    &model_id,
+                    context_length,
+                    1,
+                    "llama.cpp",
+                    offer.offer,
+                )
+                .await
+            {
+                Ok(caps) => {
+                    if offer.offer {
+                        advertised += 1;
+                        tracing::info!(
+                            model = %model_id,
+                            cid = %caps.model_cid.to_hex(),
+                            "verified and advertised local model"
+                        );
+                    } else {
+                        not_offered += 1;
+                        tracing::info!(
+                            model = %model_id,
+                            "local model not offered: {} does not fit this computer",
+                            model_id
+                        );
+                        if let Some(reason) = offer.reason {
+                            registry.mark_model_unoffered(&model_id, reason).await;
+                        }
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        model = %model_id,
+                        error = %error,
+                        "failed to verify/import local model"
+                    );
+                }
+            }
+        }
+    }
+
+    for approved in &approved_sources {
+        let Some(parent) = approved.path.parent().map(PathBuf::from) else {
+            continue;
+        };
+        let size_bytes = std::fs::metadata(&approved.path)
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let offer = lucidd::ollama::local_model_offer(&probe.hardware, &node_cfg, size_bytes);
+        match registry
+            .import_verified_gguf_file(
+                artifact_store.clone(),
+                parent,
+                approved.path.clone(),
+                approved.mmproj_path.clone(),
+                verified_model_dir.clone(),
+                &approved.name,
+                context_length,
+                1,
+                "llama.cpp",
+                offer.offer,
+            )
+            .await
+        {
+            Ok(caps) => {
+                if offer.offer {
+                    advertised += 1;
+                    tracing::info!(
+                        model = %approved.name,
+                        source = %approved.source,
+                        cid = %caps.model_cid.to_hex(),
+                        "verified and advertised approved local/Ollama model"
+                    );
+                } else {
+                    not_offered += 1;
+                    tracing::info!(
+                        model = %approved.name,
+                        "local model not offered: {} does not fit this computer",
+                        approved.name
+                    );
+                    if let Some(reason) = offer.reason {
+                        registry.mark_model_unoffered(&approved.name, reason).await;
+                    }
+                }
+            }
+            Err(error) => {
+                tracing::warn!(
+                    model = %approved.name,
+                    error = %error,
+                    "failed to verify/import approved local/Ollama model"
+                );
+            }
+        }
+    }
+
+    tracing::info!(
+        count = advertised,
+        not_offered = not_offered,
+        source_dir = ?model_dir_label,
+        verified_dir = ?verified_model_dir,
+        "verified local models"
+    );
 }
 
 async fn shutdown_signal(exit_on_stdin_eof: bool) {
