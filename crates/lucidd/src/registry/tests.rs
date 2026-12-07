@@ -36,6 +36,14 @@ impl MockTransport {
             .filter(|(key, _)| key.starts_with(prefix))
             .count()
     }
+    fn put_count_with_key(&self, key: &[u8]) -> usize {
+        self.puts
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(put_key, _)| put_key == key)
+            .count()
+    }
     fn values_with_prefix(&self, prefix: &[u8]) -> Vec<Vec<u8>> {
         self.puts
             .lock()
@@ -759,6 +767,48 @@ async fn authorized_peer_connection_republishes_immediately() {
         transport.put_count_with_prefix(CATALOG_KEY_PREFIX),
         catalog_before + 1,
         "one fresh signed catalog entry"
+    );
+}
+
+#[tokio::test]
+async fn authorized_peer_connection_republishes_loaded_advertisements() {
+    let (registry, transport, _cid) = republish_fixture().await;
+
+    let advertised_cid = ModelCid([0x41; 32]);
+    let mut advertised = sample_caps();
+    advertised.model_id = "announce-loaded".to_string();
+    advertised.model_cid = advertised_cid;
+
+    let paused_cid = ModelCid([0x42; 32]);
+    let mut paused = sample_caps();
+    paused.model_id = "announce-paused".to_string();
+    paused.model_cid = paused_cid;
+
+    registry.advertise_loaded(advertised).await.unwrap();
+    registry.advertise_loaded(paused).await.unwrap();
+    registry
+        .set_network_advertisement(&paused_cid, false)
+        .await
+        .unwrap();
+
+    let advertised_key = advertised_cid.dht_key();
+    let paused_key = paused_cid.dht_key();
+    let advertised_before = transport.put_count_with_key(&advertised_key);
+    let paused_before = transport.put_count_with_key(&paused_key);
+
+    let peer = PeerId::random();
+    let republisher = republisher_for(&registry, vec![peer]);
+    republisher.on_peer_connected(peer).await;
+
+    assert_eq!(
+        transport.put_count_with_key(&advertised_key),
+        advertised_before + 1,
+        "an advertised loaded model's record must be put again by the pass"
+    );
+    assert_eq!(
+        transport.put_count_with_key(&paused_key),
+        paused_before,
+        "a paused model's advertisement must not be re-announced"
     );
 }
 

@@ -1660,6 +1660,48 @@ async fn refresh_signed_alias(
     true
 }
 
+/// Re-sign and publish one loaded-model advertisement with a fresh
+/// `advertised_at` / `valid_until`, exactly as the periodic refresh task does.
+/// Shared by that task and the connection-triggered re-announcement.
+async fn refresh_signed_advertisement(
+    transport: &dyn DhtTransport,
+    identity: &NodeIdentity,
+    caps: &ModelCapabilities,
+) {
+    let cid = caps.model_cid;
+    let mut refreshed = caps.clone();
+    refreshed.advertised_at = unix_ms_now();
+    refreshed.valid_until = refreshed.advertised_at + ADVERTISEMENT_TTL.as_millis() as u64;
+
+    let signed = match SignedModelAdvertisement::sign(refreshed, identity) {
+        Ok(s) => s,
+        Err(e) => {
+            warn!(
+                "model registry: sign-on-refresh failed for {}: {e}",
+                cid.to_hex()
+            );
+            return;
+        }
+    };
+    let value = match signed.encode() {
+        Ok(v) => v,
+        Err(e) => {
+            warn!(
+                "model registry: encode-on-refresh failed for {}: {e}",
+                cid.to_hex()
+            );
+            return;
+        }
+    };
+    if let Err(e) = transport.put_record(cid.dht_key(), value).await {
+        // Network blips are expected; log and keep going.
+        debug!(
+            "model registry: refresh put_record failed for {}: {e}",
+            cid.to_hex()
+        );
+    }
+}
+
 /// Sign and publish one fresh content-provider record. Shared by the
 /// periodic refresh task and the connection-triggered re-announcement.
 async fn refresh_signed_provider(
@@ -2884,9 +2926,10 @@ impl ModelRegistry {
     }
 
     /// Re-publish every record this node already refreshes on its timer — its
-    /// signed alias records, content-provider records, and signed catalog
-    /// entry — so a hub that just learned of this node does not have to wait
-    /// for the next `TTL_REFRESH_INTERVAL` tick.
+    /// signed alias records, content-provider records, loaded-model
+    /// advertisements, and signed catalog entry — so a hub that just learned
+    /// of this node does not have to wait for the next `TTL_REFRESH_INTERVAL`
+    /// tick.
     ///
     /// At most one pass runs per [`PEER_CONNECT_REPUBLISH_INTERVAL`] per node,
     /// regardless of how many peers connect. Concurrent callers that arrive
@@ -2962,6 +3005,26 @@ impl ModelRegistry {
             .await;
         }
 
+        // Loaded-model advertisements that are still on the refresh timer.
+        // Paused models have no entry in `refresh_tasks` and stay paused.
+        let advertised_cids = self
+            .refresh_tasks
+            .lock()
+            .await
+            .keys()
+            .copied()
+            .collect::<Vec<_>>();
+        let advertised = {
+            let loaded = self.loaded.read().await;
+            advertised_cids
+                .into_iter()
+                .filter_map(|cid| loaded.get(&cid).cloned())
+                .collect::<Vec<_>>()
+        };
+        for caps in advertised {
+            refresh_signed_advertisement(self.transport.as_ref(), &self.identity, &caps).await;
+        }
+
         // Signed catalog entry.
         if let Err(error) = publish_model_catalog(
             &self.transport,
@@ -3034,45 +3097,13 @@ impl ModelRegistry {
         let transport = Arc::clone(&self.transport);
         let identity = self.identity.clone();
         let interval = self.refresh_interval;
-        let cid_for_task = cid;
         let task = tokio::spawn(async move {
             loop {
                 tokio::time::sleep(interval).await;
                 // Re-sign with a fresh `advertised_at` so consumers see
                 // refresh-rate freshness even if the wire payload is
                 // otherwise unchanged.
-                let mut refreshed = caps.clone();
-                refreshed.advertised_at = unix_ms_now();
-                refreshed.valid_until =
-                    refreshed.advertised_at + ADVERTISEMENT_TTL.as_millis() as u64;
-
-                let signed = match SignedModelAdvertisement::sign(refreshed, &identity) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        warn!(
-                            "model registry: sign-on-refresh failed for {}: {e}",
-                            cid_for_task.to_hex()
-                        );
-                        continue;
-                    }
-                };
-                let value = match signed.encode() {
-                    Ok(v) => v,
-                    Err(e) => {
-                        warn!(
-                            "model registry: encode-on-refresh failed for {}: {e}",
-                            cid_for_task.to_hex()
-                        );
-                        continue;
-                    }
-                };
-                if let Err(e) = transport.put_record(cid_for_task.dht_key(), value).await {
-                    // Network blips are expected; log and keep going.
-                    debug!(
-                        "model registry: refresh put_record failed for {}: {e}",
-                        cid_for_task.to_hex()
-                    );
-                }
+                refresh_signed_advertisement(transport.as_ref(), &identity, &caps).await;
             }
         });
 
