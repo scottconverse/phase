@@ -1767,7 +1767,8 @@ fn chat_decoder_enforces_the_signed_tool_contract() {
 
 #[test]
 fn chat_decoder_accepts_llama_cpp_progressive_name_prefixes() {
-    // llama.cpp b12651 re-sends the full name parsed so far on each delta.
+    // llama.cpp b12651 (measured; not yet re-checked on b12994) re-sends the
+    // full name parsed so far on each delta.
     let grow = |name: &str| {
         serde_json::json!({"choices": [{"delta": {"tool_calls": [{
             "index": 0, "function": {"name": name}

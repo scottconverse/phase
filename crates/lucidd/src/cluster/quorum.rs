@@ -193,8 +193,9 @@ impl ActiveSlicePlan {
         !self.helpers.is_empty()
     }
 
-    /// The `--tensor-split` for the pinned llama.cpp (b12651) with full
-    /// offload, or `None` when no helper takes part.
+    /// The `--tensor-split` for llama.cpp `b12651` (derived from that build;
+    /// not yet re-checked on `b12994`) with full offload, or `None` when no
+    /// helper takes part.
     ///
     /// llama.cpp divides layer positions by `n_layer + 1` under full offload:
     /// the output layer is an extra slot, placed on the last device. Plain

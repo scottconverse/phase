@@ -29,8 +29,9 @@
 //!   side (provider revoked, idle/session bound, peer lost) retires *that*
 //!   model only, whose `llama-server` would otherwise abort on the next use of
 //!   its dead `ggml-rpc` socket. Other resident models are unaffected;
-//! - reports whether its peer's device is attached. The pinned `b12651`
-//!   `llama-server` does not fail a load whose `--rpc` device it cannot reach:
+//! - reports whether its peer's device is attached. The `b12651`
+//!   `llama-server` (measured; not yet re-checked on `b12994`) does not fail a
+//!   load whose `--rpc` device it cannot reach:
 //!   it logs `Failed to connect`, drops the device, and runs those layers
 //!   locally. The worker therefore refuses any load (or respawn) after which
 //!   a peer holds no tunnel established for that spawn, rather than serving

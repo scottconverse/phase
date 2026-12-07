@@ -108,7 +108,7 @@ use tokio::time::timeout;
 const LLAMA_API_KEY_ENV: &str = "LLAMA_API_KEY";
 
 /// Hardening flags passed to every `llama-server` spawn (verified against the
-/// pinned `b12651` CLI). `--cors-origins localhost` is not a valid browser
+/// pinned `b12994` CLI). `--cors-origins localhost` is not a valid browser
 /// origin (`scheme://host[:port]`), so no page origin can read responses;
 /// credentialed CORS, the bundled web UI, and the `/slots` monitoring
 /// endpoint are disabled outright.
@@ -404,8 +404,9 @@ impl Default for LlamaCppConfig {
 pub const MAX_RPC_ENDPOINTS: usize = 16;
 
 /// Enrolled peers whose RPC device the current `llama-server` child did not
-/// attach (empty without peer offload). The pinned `b12651` build does not
-/// fail a load on an unreachable `--rpc` device: it drops the device and
+/// attach (empty without peer offload). The `b12651` build (measured; not yet
+/// re-checked on `b12994`) does not fail a load on an unreachable `--rpc`
+/// device: it drops the device and
 /// runs those layers locally, which must not pass as trusted-circle work.
 fn unattached_rpc_peers(proxies: Option<&rpc_peers::RpcPeerProxySet>) -> Vec<String> {
     proxies
@@ -1970,9 +1971,10 @@ fn llama_server_command(
     cmd.args(LLAMA_SERVER_HARDENING_ARGS);
     // `--jinja` enables modern chat templates + tool calling.
     // Cross-tenant KV-cache isolation: one `llama-server` instance serves all
-    // callers for a model. On pinned `b12651`, `--cache-reuse` and the default
-    // 8 GiB `--cache-ram` prompt cache create a ~15 ms vs ~800 ms prompt-
-    // confirmation timing side channel visible in `total_duration_ms`, and a
+    // callers for a model. On `b12651` (measured; not yet re-checked on
+    // `b12994`), `--cache-reuse` and the default 8 GiB `--cache-ram` prompt
+    // cache create a ~15 ms vs ~800 ms prompt-confirmation timing side
+    // channel visible in `total_duration_ms`, and a
     // per-request `cache_prompt: false` alone does not prevent reuse unless
     // every request sets `cache_prompt: false` alongside `--no-cache-prompt`,
     // `--cache-ram 0`, and `--cache-reuse 0`.
@@ -4264,7 +4266,8 @@ impl ChatCompletionsDecoder {
             return Ok(());
         };
         if let Some(name) = function.name.filter(|name| !name.is_empty()) {
-            // llama.cpp b12651 re-sends the *whole* name parsed so far on each
+            // llama.cpp b12651 (measured; not yet re-checked on b12994)
+            // re-sends the *whole* name parsed so far on each
             // delta, so it can grow ("get" -> "get_weather"). Accept a repeat
             // or a longer prefix-extension; anything else is divergence. The
             // final name is checked against the declared tools at finish.

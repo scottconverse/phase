@@ -3485,7 +3485,7 @@ mod tests {
         ])
         .expect("flags parse");
         let reason = managed_shard_rpc_config(&cli, &node_cfg, owner).unwrap_err();
-        assert!(reason.contains("not the pinned b12651"), "{reason}");
+        assert!(reason.contains("not the pinned b12994"), "{reason}");
 
         // The trusted owner comes from the identity key.
         let identity = dir.path().join("identity.key");

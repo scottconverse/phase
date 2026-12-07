@@ -678,7 +678,7 @@ pub const GGML_RPC_SERVER_BINARY_NAME: &str = "ggml-rpc-server";
 #[cfg(windows)]
 pub const GGML_RPC_SERVER_BINARY_NAME: &str = "ggml-rpc-server.exe";
 
-/// SHA-256 of `ggml-rpc-server` inside each pinned `b12651` archive of
+/// SHA-256 of `ggml-rpc-server` inside each pinned `b12994` archive of
 /// [`crate::runtime_manager::PINNED_LLAMA_ASSETS`], keyed by `platform_id`.
 /// Each digest was taken from an archive whose own pinned SHA-256 matched.
 ///
@@ -690,7 +690,7 @@ pub const GGML_RPC_SERVER_BINARY_NAME: &str = "ggml-rpc-server.exe";
 pub const PINNED_GGML_RPC_SERVER_SHA256: &[(&str, &str)] = &[
     (
         "macos-arm64-metal",
-        "cc5945ecb7744b0e843acd44115d12729427d4b494820b79b519ebd3114ef8ce",
+        "49328546e556f1e8700ef3b3434524ac5d3ae05dbbfde288bd4616c1ddc79a3e",
     ),
     (
         "linux-x86_64-cuda",
@@ -710,7 +710,11 @@ pub const PINNED_GGML_RPC_SERVER_SHA256: &[(&str, &str)] = &[
     ),
     (
         "windows-x86_64-vulkan",
-        "b19e698dc6d084567e684b00a367ec7c34b6169dbeda8cf8001a79b3feacfbe7",
+        "71f9199b8e5689dcc93d3ded4fa8fd0c8caf31f4d240fa4111c503a037c642f5",
+    ),
+    (
+        "windows-x86_64-cuda",
+        "71f9199b8e5689dcc93d3ded4fa8fd0c8caf31f4d240fa4111c503a037c642f5",
     ),
 ];
 
@@ -795,7 +799,7 @@ impl PinnedRpcServerBinary {
     }
 }
 
-/// Find the pinned `b12651` `ggml-rpc-server` beside the configured
+/// Find the pinned `b12994` `ggml-rpc-server` beside the configured
 /// `llama-server` (no `PATH` lookup) and verify it:
 ///
 /// - a regular, executable, non-symlink file whose SHA-256 is one of
@@ -968,10 +972,10 @@ pub fn default_managed_rpc_cache_dir() -> Result<PathBuf> {
 pub struct ManagedRpcServerConfig {
     pub binary: PinnedRpcServerBinary,
     /// Directory for the `-c` tensor cache, passed as `LLAMA_CACHE`. Created
-    /// `0700` before every spawn. With `b12651` the coordinator's client sets
-    /// the cache flag only for tensors over 10 MiB in a weights buffer
-    /// (`rpc_use_hash_cache`), so the cache holds uploaded weights, not
-    /// activations. It is shared by every enrolled coordinator and not
+    /// `0700` before every spawn. With `b12651` (measured; not yet re-checked
+    /// on `b12994`) the coordinator's client sets the cache flag only for
+    /// tensors over 10 MiB in a weights buffer (`rpc_use_hash_cache`), so the
+    /// cache holds uploaded weights, not activations. It is shared by every enrolled coordinator and not
     /// size-bounded by `ggml-rpc-server`.
     pub cache_dir: PathBuf,
     /// Extra child environment, e.g. the CUDA library path `llama-server`
@@ -1445,9 +1449,9 @@ async fn spawn_managed_rpc_server(config: &ManagedRpcServerConfig) -> Result<Man
     cmd.arg("-H").arg("127.0.0.1");
     cmd.arg("-p").arg(port.to_string());
     cmd.arg("-c");
-    // No memory cap flag: the pinned b12651 `ggml-rpc-server` accepts only
-    // `-t`, `-d`, `-H`, `-p` and `-c` (it has no `-m/--mem`), and an
-    // unknown flag would stop it from starting. The helper's budget is
+    // No memory cap flag: the `b12651` `ggml-rpc-server` (measured; not yet
+    // re-checked on `b12994`) accepts only `-t`, `-d`, `-H`, `-p` and `-c`
+    // (it has no `-m/--mem`), and an unknown flag would stop it from starting. The helper's budget is
     // signed into its capacity offer instead, and coordinators plan within
     // it.
     cmd.stdout(Stdio::null());
@@ -2585,7 +2589,7 @@ export PHASE_FAKE_GGML_RPC_BIND_DELAY_MS={bind_delay}
             }
 
             /// The launcher, pinned to its own digest (production pins only
-            /// accept the real `b12651` bytes).
+            /// accept the real `b12994` bytes).
             fn pinned(&self) -> PinnedRpcServerBinary {
                 let sha256 = crate::runtime_manager::sha256_file_hex(&self.launcher).unwrap();
                 locate_rpc_server_beside(&self.llama_server, &[sha256.as_str()], self.owner())
@@ -2928,10 +2932,10 @@ export PHASE_FAKE_GGML_RPC_BIND_DELAY_MS={bind_delay}
             );
             assert_eq!(located.sha256(), digest);
 
-            // Production pins accept only the real b12651 bytes.
+            // Production pins accept only the real b12994 bytes.
             let unpinned = locate_pinned_ggml_rpc_server(&fixture.llama_server, owner).unwrap_err();
             assert!(
-                format!("{unpinned:#}").contains("not the pinned b12651"),
+                format!("{unpinned:#}").contains("not the pinned b12994"),
                 "{unpinned:#}"
             );
             // Never resolved through PATH or a relative path.
@@ -3046,7 +3050,7 @@ export PHASE_FAKE_GGML_RPC_BIND_DELAY_MS={bind_delay}
         #[test]
         fn pinned_rpc_server_digests_cover_every_pinned_llama_asset() {
             for asset in crate::runtime_manager::PINNED_LLAMA_ASSETS {
-                assert_eq!(asset.tag, "b12651");
+                assert_eq!(asset.tag, "b12994");
                 let pinned = PINNED_GGML_RPC_SERVER_SHA256
                     .iter()
                     .find(|(platform, _)| *platform == asset.platform_id)

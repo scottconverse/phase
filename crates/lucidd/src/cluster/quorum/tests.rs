@@ -5,7 +5,8 @@ use super::*;
 
 const CID: &str = "5151515151515151515151515151515151515151515151515151515151515151";
 
-/// llama.cpp b12651 `llama_model::load_tensors` device assignment under full
+/// llama.cpp b12651 (not yet re-checked on b12994)
+/// `llama_model::load_tensors` device assignment under full
 /// offload (`src/llama-model.cpp`): cumulative split points normalised by
 /// their sum, `act_gpu_layers = n_layer + 1`, and `upper_bound` over
 /// `il / act_gpu_layers` in f32. Index `n_layer` is the output layer.

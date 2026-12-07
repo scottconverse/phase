@@ -2115,7 +2115,7 @@ async fn real_embedding(worker: &LlamaCppWorker, model_id: &str) -> Result<Vec<f
 
 /// Zero-CLI provider end to end with the real pinned binaries: the provider
 /// runs no operator `ggml-rpc-server`. lucidd locates the pinned build beside
-/// `LLAMA_SERVER_PATH` (which must be a pinned `b12651` runtime directory),
+/// `LLAMA_SERVER_PATH` (which must be a pinned `b12994` runtime directory),
 /// starts it only once `cluster_enabled` is on, and the coordinator's layers
 /// execute on it through the tunnel; withdrawing the opt-in kills it and
 /// retires the coordinator's RPC-backed model. Requires `LLAMA_SERVER_PATH`
@@ -2150,7 +2150,7 @@ async fn real_auto_managed_ggml_rpc_server_serves_layer_offload_only_while_clust
     #[cfg(not(unix))]
     let owner = 0;
     let binary = locate_pinned_ggml_rpc_server(&server_bin, owner)
-        .expect("LLAMA_SERVER_PATH must sit beside the pinned b12651 ggml-rpc-server");
+        .expect("LLAMA_SERVER_PATH must sit beside the pinned b12994 ggml-rpc-server");
 
     let coordinator_identity = NodeIdentity::generate();
     let coordinator = discovery_for(&coordinator_identity);
