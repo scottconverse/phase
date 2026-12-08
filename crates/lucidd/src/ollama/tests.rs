@@ -252,6 +252,7 @@ async fn ps_omits_residency_fields_the_worker_does_not_report() {
                 size: None,
                 size_vram: None,
                 expires_at: None,
+                parallel_slots: None,
             }]
         })
     });
@@ -261,6 +262,35 @@ async fn ps_omits_residency_fields_the_worker_does_not_report() {
         listing,
         serde_json::json!({
             "models": [{ "name": "qwen3:latest", "model": "qwen3:latest" }]
+        })
+    );
+}
+
+#[tokio::test]
+async fn ps_reports_parallel_slots_for_a_profiled_model() {
+    let provider: ResidentModelsProvider = Arc::new(|| {
+        Box::pin(async {
+            vec![ResidentModel {
+                name: "Qwen4-35B".to_string(),
+                model: "Qwen4-35B".to_string(),
+                digest: None,
+                size: None,
+                size_vram: None,
+                expires_at: None,
+                parallel_slots: Some(8),
+            }]
+        })
+    });
+    let Json(response) = handle_ps(State(Some(provider))).await;
+    let listing = serde_json::to_value(response).unwrap();
+    assert_eq!(
+        listing,
+        serde_json::json!({
+            "models": [{
+                "name": "Qwen4-35B",
+                "model": "Qwen4-35B",
+                "parallel_slots": 8
+            }]
         })
     );
 }
@@ -5419,6 +5449,123 @@ fn offer_rule_withholds_a_local_model_that_does_not_fit() {
     let fits = local_model_offer(&hardware, &cfg, 4u64 * 1024 * 1024 * 1024);
     assert!(fits.offer, "4 GiB model must fit a 16 GiB budget");
     assert!(fits.reason.is_none());
+}
+
+fn profiled_hardware(
+    gpu_bytes: u64,
+    ram_bytes: u64,
+    backend: &str,
+    gpu_count: u32,
+) -> crate::runtime_manager::HardwareCapability {
+    serde_json::from_value(serde_json::json!({
+        "os": "test",
+        "arch": "x86_64",
+        "cpu_cores": 8,
+        "total_memory_bytes": ram_bytes,
+        "available_memory_bytes": ram_bytes / 2,
+        "gpu_backend": backend,
+        "gpu_name": "Test GPU",
+        "gpu_vram_bytes": gpu_bytes,
+        "gpu_count": gpu_count,
+        "recommended_max_model_bytes": gpu_bytes,
+        "max_memory_budget_bytes": gpu_bytes,
+        "summary": "test"
+    }))
+    .expect("decode profiled test hardware")
+}
+
+fn moe_profile(moe_cache_mib: Option<u64>) -> crate::node_config::ModelLaunchProfile {
+    crate::node_config::ModelLaunchProfile {
+        model: "Qwen4-35B-A3B-UD-Q3_K_XL".to_string(),
+        parallel_slots: 8,
+        ctx_per_slot: 8192,
+        n_cpu_moe: Some(99),
+        lazy_table: true,
+        moe_cache_mib,
+        threads: Some(8),
+        batch: Some(2048),
+        reasoning: Some(crate::node_config::ReasoningSetting::Off),
+        keep_loaded: true,
+        kv_q8: true,
+        gpu_reserve_mib: 2048,
+        ram_reserve_gib: 8,
+    }
+}
+
+/// The hub numbers measured Dec 7: 16 GiB GPU, 32 GiB RAM, Qwen4 split into
+/// 17 GiB experts + 11.5 GiB lazy table + 2.4 GiB everything else.
+fn qwen4_split() -> crate::shard_plan::GgufMoeMemorySplit {
+    const GIB: u64 = 1 << 30;
+    let expert = 17 * GIB;
+    let table = 11 * GIB + GIB / 2;
+    let other = 2 * GIB + (2 * GIB) / 5;
+    crate::shard_plan::GgufMoeMemorySplit {
+        file_size_bytes: expert + table + other,
+        expert_bytes: expert,
+        table_bytes: table,
+    }
+}
+
+#[test]
+fn profiled_moe_fit_accepts_the_hub_numbers() {
+    let hardware = profiled_hardware(16 << 30, 32 << 30, "cuda", 1);
+    let cfg = crate::node_config::NodeConfig::default();
+    let fit = evaluate_profiled_moe_fit(&hardware, &cfg, &moe_profile(Some(9000)), qwen4_split());
+    assert!(fit.fits, "{fit:?}");
+    assert_eq!(fit.ram_need_bytes, 17 << 30);
+    assert!(fit.gpu_need_bytes < fit.gpu_usable_bytes);
+    assert_eq!(fit.shortfall_bytes, 0);
+}
+
+#[test]
+fn profiled_moe_fit_refuses_a_mac_short_on_ram() {
+    // 16 GiB unified memory, Metal (not CPU), 16 GiB RAM: experts (17 GiB)
+    // cannot fit after the 8 GiB OS reserve, even though the GPU part fits.
+    let hardware = profiled_hardware(16 << 30, 16 << 30, "metal", 1);
+    let cfg = crate::node_config::NodeConfig::default();
+    let fit = evaluate_profiled_moe_fit(&hardware, &cfg, &moe_profile(Some(9000)), qwen4_split());
+    assert!(!fit.fits);
+    assert!(fit.ram_need_bytes > fit.ram_usable_bytes);
+    let offer = LocalModelOffer {
+        offer: fit.fits,
+        reason: Some(format!(
+            "it needs about {} GiB but this computer is short by {} GiB",
+            fit.shortfall_needed_bytes.div_ceil(1 << 30),
+            fit.shortfall_bytes.div_ceil(1 << 30)
+        )),
+    };
+    let reason = offer.reason.unwrap();
+    assert!(reason.contains("short by 9 GiB"), "{reason}");
+}
+
+#[test]
+fn profiled_moe_fit_refuses_a_small_gpu_and_a_cpu_backend() {
+    let cfg = crate::node_config::NodeConfig::default();
+    let split = qwen4_split();
+    let small = profiled_hardware(6 << 30, 32 << 30, "cuda", 1);
+    let fit = evaluate_profiled_moe_fit(&small, &cfg, &moe_profile(Some(9000)), split);
+    assert!(!fit.fits);
+    assert!(fit.gpu_need_bytes > fit.gpu_usable_bytes);
+
+    let cpu = profiled_hardware(16 << 30, 64 << 30, "cpu", 0);
+    let fit = evaluate_profiled_moe_fit(&cpu, &cfg, &moe_profile(Some(9000)), split);
+    assert!(!fit.fits, "a cpu backend never fits a profiled MoE model");
+}
+
+#[test]
+fn profiled_model_without_cpu_moe_uses_the_unchanged_formula() {
+    let hardware = test_hardware(16 << 30);
+    let mut profile = moe_profile(None);
+    profile.n_cpu_moe = None;
+    let cfg = crate::node_config::NodeConfig {
+        model_profiles: vec![profile],
+        ..Default::default()
+    };
+    let size = 4 << 30;
+    let profiled = local_model_offer_for(&hardware, &cfg, Some("Qwen4-35B-A3B-UD-Q3_K_XL"), size);
+    let plain = local_model_offer(&hardware, &cfg, size);
+    assert_eq!(profiled.offer, plain.offer);
+    assert_eq!(profiled.reason, plain.reason);
 }
 
 #[test]

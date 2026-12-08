@@ -1194,7 +1194,7 @@ async fn restored_gguf_that_does_not_fit_is_listed_but_never_loaded_or_advertise
                 max_concurrent: 1,
                 backend: "llama.cpp".to_string(),
             }),
-            local_gguf_offer: Some(LocalGgufOfferGate::new(|_size_bytes| {
+            local_gguf_offer: Some(LocalGgufOfferGate::new(|_model_id, _path, _size_bytes| {
                 Err("it needs about 20 GiB but this computer is short by 10 GiB".to_string())
             })),
             ..Default::default()
@@ -1273,7 +1273,7 @@ async fn deferred_gate_withholds_gguf_until_the_hardware_probe_finishes() {
                 backend: "llama.cpp".to_string(),
             }),
             local_gguf_offer: Some(LocalGgufOfferGate::new(
-                move |_size_bytes| match gate_hardware.read().unwrap().as_ref() {
+                move |_model_id, _path, _size_bytes| match gate_hardware.read().unwrap().as_ref() {
                     Some(()) => Ok(()),
                     None => Err("the local-model fit check is still running".to_string()),
                 },

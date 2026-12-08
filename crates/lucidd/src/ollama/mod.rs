@@ -288,6 +288,10 @@ pub struct ResidentModel {
     pub size_vram: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// `Some(n)` for a model launched from a `[[model_profiles]]` entry with
+    /// `n` parallel llama-server slots.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parallel_slots: Option<u32>,
 }
 
 #[derive(Debug, Serialize)]
@@ -3257,7 +3261,7 @@ async fn local_model_offer_for_path(state: &AppState, path: &std::path::Path) ->
     let size_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     let cfg = state.node_config.snapshot();
     let probe = current_or_fresh_probe(state).await;
-    local_model_offer(&probe.hardware, &cfg, size_bytes)
+    local_model_offer_for_gguf(&probe.hardware, &cfg, None, Some(path), size_bytes)
 }
 
 async fn handle_control_probe(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -3310,6 +3314,170 @@ pub struct LocalModelOffer {
 /// trusted circle is enabled; quorum planning advertises sharded models on its
 /// own once helpers are online.
 pub fn local_model_offer(
+    hardware: &crate::runtime_manager::HardwareCapability,
+    node_cfg: &crate::node_config::NodeConfig,
+    size_bytes: u64,
+) -> LocalModelOffer {
+    local_model_offer_for(hardware, node_cfg, None, size_bytes)
+}
+
+/// [`local_model_offer`] for a named model and its GGUF path. When a matching
+/// `[[model_profiles]]` entry has `n_cpu_moe`, the fit check uses the exact
+/// GGUF tensor table instead of the generic size formula: expert tensors stay
+/// in system RAM, the lazily-read lookup table does not need GPU memory, and
+/// the rest plus the MoE cache and reserves must fit the local GPU budget.
+pub fn local_model_offer_for(
+    hardware: &crate::runtime_manager::HardwareCapability,
+    node_cfg: &crate::node_config::NodeConfig,
+    model_id: Option<&str>,
+    size_bytes: u64,
+) -> LocalModelOffer {
+    local_model_offer_for_gguf(hardware, node_cfg, model_id, None, size_bytes)
+}
+
+/// [`local_model_offer_for`] with the model path, so a profiled MoE model's
+/// tensor table can be read exactly.
+pub fn local_model_offer_for_gguf(
+    hardware: &crate::runtime_manager::HardwareCapability,
+    node_cfg: &crate::node_config::NodeConfig,
+    model_id: Option<&str>,
+    path: Option<&std::path::Path>,
+    size_bytes: u64,
+) -> LocalModelOffer {
+    let profile = model_id
+        .and_then(|model_id| node_cfg.model_profiles.iter().find(|p| p.model == model_id))
+        .or_else(|| {
+            let stem = path
+                .and_then(|path| path.file_stem())
+                .and_then(|s| s.to_str())?;
+            node_cfg
+                .model_profiles
+                .iter()
+                .find(|profile| profile.model == stem)
+        });
+    let Some(profile) = profile else {
+        return local_model_offer_formula(hardware, node_cfg, size_bytes);
+    };
+    if profile.n_cpu_moe.is_none() {
+        // Today's formula. The profile's context is not a term in it (the
+        // formula is file size x1.25 + 2 GiB), so this matches unprofiled
+        // models exactly.
+        return local_model_offer_formula(hardware, node_cfg, size_bytes);
+    }
+    let Some(path) = path else {
+        return LocalModelOffer {
+            offer: false,
+            reason: Some(
+                "its GGUF tensor table is required for the profiled MoE fit check but was not provided"
+                    .to_string(),
+            ),
+        };
+    };
+    let split = match crate::shard_plan::inspect_gguf_moe_memory(path, profile.lazy_table) {
+        Ok(split) => split,
+        Err(error) => {
+            tracing::warn!(%error, path = %path.display(), "profiled MoE fit check could not read the GGUF tensor table");
+            return LocalModelOffer {
+                offer: false,
+                reason: Some(
+                    "its GGUF tensor table could not be read for the profiled MoE fit check"
+                        .to_string(),
+                ),
+            };
+        }
+    };
+    let fit = evaluate_profiled_moe_fit(hardware, node_cfg, profile, split);
+    let reason = (!fit.fits).then(|| {
+        let needed = fit.shortfall_needed_bytes.div_ceil(1024 * 1024 * 1024);
+        let shortfall = fit.shortfall_bytes.div_ceil(1024 * 1024 * 1024);
+        format!("it needs about {needed} GiB but this computer is short by {shortfall} GiB")
+    });
+    LocalModelOffer {
+        offer: fit.fits,
+        reason,
+    }
+}
+
+/// Exact memory figures for a profiled MoE launch (see
+/// [`local_model_offer_for_gguf`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProfiledMoeFit {
+    pub fits: bool,
+    /// GPU bytes needed: non-expert, non-table tensors + MoE cache + reserve.
+    pub gpu_need_bytes: u64,
+    /// The same local usable number `fits_local` uses for every model.
+    pub gpu_usable_bytes: u64,
+    /// Expert tensor bytes that must fit in system RAM.
+    pub ram_need_bytes: u64,
+    /// Total RAM minus `ram_reserve_gib`.
+    pub ram_usable_bytes: u64,
+    /// Binding shortfall (max of GPU and RAM), zero when the model fits.
+    pub shortfall_bytes: u64,
+    /// `max(gpu_need, ram_need)`; the "needs about" figure in the message.
+    pub shortfall_needed_bytes: u64,
+}
+
+/// Evaluate a profiled MoE model against this computer. Expert tensors go to
+/// system RAM (`n_cpu_moe`), the lazily-read table needs no GPU memory, and
+/// everything else plus the MoE cache and the GPU reserve must fit the local
+/// GPU budget. A `cpu` backend never fits: ggml would put the experts and the
+/// GPU part in the same RAM and the profile's budget assumes a GPU.
+pub fn evaluate_profiled_moe_fit(
+    hardware: &crate::runtime_manager::HardwareCapability,
+    node_cfg: &crate::node_config::NodeConfig,
+    profile: &crate::node_config::ModelLaunchProfile,
+    split: crate::shard_plan::GgufMoeMemorySplit,
+) -> ProfiledMoeFit {
+    let mib = 1024 * 1024;
+    let gib = 1024 * mib;
+    let gpu_usable_bytes = crate::cluster::offer::effective_helper_budget_with_ceiling(
+        node_cfg.cluster_helper_budget_bytes,
+        hardware.recommended_max_model_bytes,
+        hardware.max_memory_budget_bytes,
+    );
+    let ram_usable_bytes = hardware
+        .total_memory_bytes
+        .saturating_sub(profile.ram_reserve_gib.saturating_mul(gib));
+    let other_bytes = split
+        .file_size_bytes
+        .saturating_sub(split.expert_bytes)
+        .saturating_sub(split.table_bytes);
+    let gpu_need_bytes = other_bytes
+        .saturating_add(profile.moe_cache_mib.unwrap_or(0).saturating_mul(mib))
+        .saturating_add(profile.gpu_reserve_mib.saturating_mul(mib));
+    let ram_need_bytes = split.expert_bytes;
+
+    let cpu_backend = hardware.gpu_backend.eq_ignore_ascii_case("cpu") || hardware.gpu_count == 0;
+    let gpu_shortfall = gpu_need_bytes.saturating_sub(gpu_usable_bytes);
+    let ram_shortfall = ram_need_bytes.saturating_sub(ram_usable_bytes);
+    let fits = !cpu_backend && gpu_shortfall == 0 && ram_shortfall == 0;
+    let shortfall_bytes = if cpu_backend {
+        // Report the RAM the whole model would need on a CPU backend.
+        split.file_size_bytes.saturating_sub(ram_usable_bytes)
+    } else if ram_shortfall > gpu_shortfall {
+        ram_shortfall
+    } else {
+        gpu_shortfall
+    };
+    let shortfall_needed_bytes = if cpu_backend {
+        split.file_size_bytes
+    } else if ram_shortfall > gpu_shortfall {
+        ram_need_bytes
+    } else {
+        gpu_need_bytes
+    };
+    ProfiledMoeFit {
+        fits,
+        gpu_need_bytes,
+        gpu_usable_bytes,
+        ram_need_bytes,
+        ram_usable_bytes,
+        shortfall_bytes,
+        shortfall_needed_bytes,
+    }
+}
+
+fn local_model_offer_formula(
     hardware: &crate::runtime_manager::HardwareCapability,
     node_cfg: &crate::node_config::NodeConfig,
     size_bytes: u64,

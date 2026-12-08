@@ -374,10 +374,7 @@ impl SlotQueue {
 
     /// Attach the per-model slot resolver (from `[[model_profiles]]`). Called
     /// once at startup, before the queue admits anything.
-    pub fn set_model_slots(
-        &self,
-        limit: impl Fn(&str) -> Option<usize> + Send + Sync + 'static,
-    ) {
+    pub fn set_model_slots(&self, limit: impl Fn(&str) -> Option<usize> + Send + Sync + 'static) {
         let _ = self.model_slots.set(Arc::new(limit));
     }
 

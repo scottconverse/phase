@@ -1217,7 +1217,10 @@ ram_reserve_gib = 8
             "schema = 1\n[[model_profiles]]\nmodel = \"m\"\nparallel_slots = 2\nctx_per_slot = 4096\n",
         )
         .unwrap();
-        assert_eq!(minimal.model_profiles[0].gpu_reserve_mib, DEFAULT_GPU_RESERVE_MIB);
+        assert_eq!(
+            minimal.model_profiles[0].gpu_reserve_mib,
+            DEFAULT_GPU_RESERVE_MIB
+        );
         assert_eq!(
             minimal.model_profiles[0].ram_reserve_gib,
             DEFAULT_RAM_RESERVE_GIB
@@ -1298,7 +1301,10 @@ ram_reserve_gib = 8
         );
         assert!(select_model_profile(&profiles, "other", |_| None).is_none());
         profile.parallel_slots = 2;
-        assert_ne!(select_model_profile(&profiles, "Qwen4-35B", |_| None), Some(&profile));
+        assert_ne!(
+            select_model_profile(&profiles, "Qwen4-35B", |_| None),
+            Some(&profile)
+        );
     }
 
     #[test]
