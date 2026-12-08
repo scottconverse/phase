@@ -189,6 +189,7 @@ async fn ps_reports_the_current_worker_snapshot_over_http() {
                     size: None,
                     size_vram: Some(6144),
                     expires_at: None,
+                    parallel_slots: None,
                 }]
             })
         })
