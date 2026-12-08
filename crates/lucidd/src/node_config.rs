@@ -89,6 +89,166 @@ pub enum ClusterSpreadMode {
     Spread,
 }
 
+/// Smallest and largest accepted `parallel_slots` in a launch profile.
+pub const MIN_PARALLEL_SLOTS: u32 = 1;
+pub const MAX_PARALLEL_SLOTS: u32 = 32;
+/// Default GPU reserve (KV cache + compute working memory) for a profiled
+/// model's fit check, in MiB.
+pub const DEFAULT_GPU_RESERVE_MIB: u64 = 2_048;
+/// Default RAM kept free for the OS and other services, in GiB.
+pub const DEFAULT_RAM_RESERVE_GIB: u64 = 8;
+/// Upper bounds on the remaining numeric profile fields (generous; anything
+/// beyond these is a typo, not an intent).
+const MAX_CTX_PER_SLOT: u32 = 1_048_576;
+const MAX_N_CPU_MOE: u32 = 1_024;
+const MAX_MOE_CACHE_MIB: u64 = 1_048_576;
+const MAX_PROFILE_THREADS: u32 = 1_024;
+const MAX_PROFILE_BATCH: u32 = 65_536;
+const MAX_GPU_RESERVE_MIB: u64 = 1_048_576;
+const MAX_RAM_RESERVE_GIB: u64 = 4_096;
+
+fn default_gpu_reserve_mib() -> u64 {
+    DEFAULT_GPU_RESERVE_MIB
+}
+
+fn default_ram_reserve_gib() -> u64 {
+    DEFAULT_RAM_RESERVE_GIB
+}
+
+/// Thinking-channel setting passed to `llama-server --reasoning`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReasoningSetting {
+    On,
+    Off,
+    Auto,
+}
+
+impl ReasoningSetting {
+    pub fn as_arg(self) -> &'static str {
+        match self {
+            Self::On => "on",
+            Self::Off => "off",
+            Self::Auto => "auto",
+        }
+    }
+}
+
+/// One operator-defined launch profile for a local model (`[[model_profiles]]`
+/// in `node.toml`). A model with a profile runs as ONE `llama-server` with
+/// `parallel_slots` slots; every field here maps to an exact llama.cpp flag.
+///
+/// `deny_unknown_fields` makes a typo a startup error instead of a silently
+/// ignored setting.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelLaunchProfile {
+    /// Exact model name as LUCID lists it (e.g. the GGUF file stem / alias)
+    /// or its content id.
+    pub model: String,
+    /// Number of `llama-server` slots (`--parallel N`), 1..=32.
+    pub parallel_slots: u32,
+    /// Context per slot; `--ctx-size` is `parallel_slots * ctx_per_slot`.
+    pub ctx_per_slot: u32,
+    /// `--n-cpu-moe N`: keep N layers' MoE expert weights in system RAM.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub n_cpu_moe: Option<u32>,
+    /// `--load-mode mmap --lazy-mode on -ot per_layer_token_embd=CPU`.
+    #[serde(default)]
+    pub lazy_table: bool,
+    /// `--moe-cache-mib N`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moe_cache_mib: Option<u64>,
+    /// `-t N`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threads: Option<u32>,
+    /// `-b N -ub N`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch: Option<u32>,
+    /// `--reasoning on|off|auto`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<ReasoningSetting>,
+    /// Never idle-unloaded and never the LRU eviction victim.
+    #[serde(default)]
+    pub keep_loaded: bool,
+    /// Store this model's KV cache as `q8_0`.
+    #[serde(default)]
+    pub kv_q8: bool,
+    /// GPU memory (MiB) reserved for KV cache + compute in the fit check.
+    #[serde(default = "default_gpu_reserve_mib")]
+    pub gpu_reserve_mib: u64,
+    /// RAM (GiB) kept free for the OS and other services in the fit check.
+    #[serde(default = "default_ram_reserve_gib")]
+    pub ram_reserve_gib: u64,
+}
+
+impl ModelLaunchProfile {
+    /// Total `--ctx-size` this profile asks for.
+    pub fn ctx_size(&self) -> u64 {
+        u64::from(self.parallel_slots) * u64::from(self.ctx_per_slot)
+    }
+
+    fn validate(&self) -> Result<()> {
+        if self.model.trim().is_empty()
+            || self.model.len() > 256
+            || self.model.chars().any(char::is_control)
+        {
+            bail!("model_profiles model must be a non-empty printable name");
+        }
+        if !(MIN_PARALLEL_SLOTS..=MAX_PARALLEL_SLOTS).contains(&self.parallel_slots) {
+            bail!(
+                "model_profiles.parallel_slots must be within {MIN_PARALLEL_SLOTS}..={MAX_PARALLEL_SLOTS}"
+            );
+        }
+        if self.ctx_per_slot == 0 || self.ctx_per_slot > MAX_CTX_PER_SLOT {
+            bail!("model_profiles.ctx_per_slot must be within 1..={MAX_CTX_PER_SLOT}");
+        }
+        if let Some(n) = self.n_cpu_moe {
+            if n > MAX_N_CPU_MOE {
+                bail!("model_profiles.n_cpu_moe must be at most {MAX_N_CPU_MOE}");
+            }
+        }
+        if let Some(mib) = self.moe_cache_mib {
+            if mib > MAX_MOE_CACHE_MIB {
+                bail!("model_profiles.moe_cache_mib must be at most {MAX_MOE_CACHE_MIB}");
+            }
+        }
+        if let Some(threads) = self.threads {
+            if threads == 0 || threads > MAX_PROFILE_THREADS {
+                bail!("model_profiles.threads must be within 1..={MAX_PROFILE_THREADS}");
+            }
+        }
+        if let Some(batch) = self.batch {
+            if batch == 0 || batch > MAX_PROFILE_BATCH {
+                bail!("model_profiles.batch must be within 1..={MAX_PROFILE_BATCH}");
+            }
+        }
+        if self.gpu_reserve_mib > MAX_GPU_RESERVE_MIB {
+            bail!("model_profiles.gpu_reserve_mib must be at most {MAX_GPU_RESERVE_MIB}");
+        }
+        if self.ram_reserve_gib > MAX_RAM_RESERVE_GIB {
+            bail!("model_profiles.ram_reserve_gib must be at most {MAX_RAM_RESERVE_GIB}");
+        }
+        Ok(())
+    }
+}
+
+/// Select the launch profile for `key`, which may be the name LUCID shows or
+/// the content id. `alias_for_cid` maps a content id back to the display
+/// alias so a profile written with the display name still matches a request
+/// that arrives keyed by content id (the worker only ever sees the cid).
+pub fn select_model_profile<'a>(
+    profiles: &'a [ModelLaunchProfile],
+    key: &str,
+    alias_for_cid: impl Fn(&str) -> Option<String>,
+) -> Option<&'a ModelLaunchProfile> {
+    if let Some(profile) = profiles.iter().find(|profile| profile.model == key) {
+        return Some(profile);
+    }
+    let alias = alias_for_cid(key)?;
+    profiles.iter().find(|profile| profile.model == alias)
+}
+
 /// A local model file explicitly approved by the user for serving.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApprovedModelSource {
@@ -176,6 +336,12 @@ pub struct NodeConfig {
     /// `None` means unset; `Some(0)` means zero local model storage (client/helper-only).
     #[serde(default)]
     pub disk_budget_bytes: Option<u64>,
+    /// Per-model launch profiles (`[[model_profiles]]`). A model with a
+    /// profile runs one `llama-server` with several parallel slots and the
+    /// other flags the profile names; a model without one launches exactly
+    /// as before.
+    #[serde(default)]
+    pub model_profiles: Vec<ModelLaunchProfile>,
     /// Friendly human-readable names assigned to paired peers (`PeerId → label`)
     /// so the UI displays `"M1 MacBook Pro"` instead of `"Helper 1"`.
     #[serde(default)]
@@ -212,6 +378,7 @@ impl Default for NodeConfig {
             bootstrap_peers: Vec::new(),
             device_name: None,
             disk_budget_bytes: None,
+            model_profiles: Vec::new(),
             peer_labels: BTreeMap::new(),
             overflow_to_peers: true,
         }
@@ -487,6 +654,20 @@ fn validate_node_config(cfg: &NodeConfig) -> Result<()> {
             bail!("disk_budget_bytes must be at most {MAX_DISK_BUDGET_BYTES}");
         }
     }
+    for (index, profile) in cfg.model_profiles.iter().enumerate() {
+        profile
+            .validate()
+            .map_err(|error| anyhow::anyhow!("invalid model_profiles entry {index}: {error}"))?;
+        if cfg.model_profiles[..index]
+            .iter()
+            .any(|other| other.model == profile.model)
+        {
+            bail!(
+                "model_profiles lists model '{}' more than once",
+                profile.model
+            );
+        }
+    }
     if cfg.peer_labels.len() > MAX_PEER_LABELS {
         bail!("at most {MAX_PEER_LABELS} peer_labels may be configured");
     }
@@ -697,6 +878,130 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let valid = validate_model_dir(dir.path()).unwrap();
         assert_eq!(valid, dir.path().canonicalize().unwrap());
+    }
+
+    #[test]
+    fn model_launch_profiles_parse_roundtrip_and_reject_unknown_fields() {
+        let raw = r#"
+schema = 1
+
+[[model_profiles]]
+model = "Qwen4-35B-A3B-UD-Q3_K_XL"
+parallel_slots = 8
+ctx_per_slot = 8192
+n_cpu_moe = 99
+lazy_table = true
+moe_cache_mib = 11000
+threads = 8
+batch = 2048
+reasoning = "off"
+keep_loaded = true
+kv_q8 = true
+gpu_reserve_mib = 2048
+ram_reserve_gib = 8
+"#;
+        let cfg: NodeConfig = toml::from_str(raw).unwrap();
+        assert_eq!(cfg.model_profiles.len(), 1);
+        let profile = &cfg.model_profiles[0];
+        assert_eq!(profile.parallel_slots, 8);
+        assert_eq!(profile.ctx_size(), 8 * 8192);
+        assert_eq!(profile.n_cpu_moe, Some(99));
+        assert!(profile.lazy_table);
+        assert_eq!(profile.moe_cache_mib, Some(11000));
+        assert_eq!(profile.threads, Some(8));
+        assert_eq!(profile.batch, Some(2048));
+        assert_eq!(profile.reasoning, Some(ReasoningSetting::Off));
+        assert!(profile.keep_loaded);
+        assert!(profile.kv_q8);
+        validate_node_config(&cfg).unwrap();
+
+        // Defaults for the optional fields.
+        let minimal: NodeConfig = toml::from_str(
+            "schema = 1\n[[model_profiles]]\nmodel = \"m\"\nparallel_slots = 2\nctx_per_slot = 4096\n",
+        )
+        .unwrap();
+        assert_eq!(minimal.model_profiles[0].gpu_reserve_mib, DEFAULT_GPU_RESERVE_MIB);
+        assert_eq!(
+            minimal.model_profiles[0].ram_reserve_gib,
+            DEFAULT_RAM_RESERVE_GIB
+        );
+        assert!(!minimal.model_profiles[0].keep_loaded);
+
+        let unknown = toml::from_str::<NodeConfig>(
+            "schema = 1\n[[model_profiles]]\nmodel = \"m\"\nparallel_slots = 2\nctx_per_slot = 4096\nslotz = 4\n",
+        );
+        assert!(unknown.is_err(), "unknown profile field must be rejected");
+    }
+
+    #[test]
+    fn model_launch_profiles_validate_ranges_and_duplicates() {
+        let base = |slots: u32| ModelLaunchProfile {
+            model: "m".to_string(),
+            parallel_slots: slots,
+            ctx_per_slot: 4096,
+            n_cpu_moe: None,
+            lazy_table: false,
+            moe_cache_mib: None,
+            threads: None,
+            batch: None,
+            reasoning: None,
+            keep_loaded: false,
+            kv_q8: false,
+            gpu_reserve_mib: DEFAULT_GPU_RESERVE_MIB,
+            ram_reserve_gib: DEFAULT_RAM_RESERVE_GIB,
+        };
+        for slots in [0, 33] {
+            let cfg = NodeConfig {
+                model_profiles: vec![base(slots)],
+                ..NodeConfig::default()
+            };
+            let error = validate_node_config(&cfg).unwrap_err().to_string();
+            assert!(error.contains("parallel_slots"), "{error}");
+        }
+        let mut first = base(4);
+        first.model = "same".to_string();
+        let mut second = base(2);
+        second.model = "same".to_string();
+        let cfg = NodeConfig {
+            model_profiles: vec![first, second],
+            ..NodeConfig::default()
+        };
+        let error = validate_node_config(&cfg).unwrap_err().to_string();
+        assert!(error.contains("more than once"), "{error}");
+    }
+
+    #[test]
+    fn select_model_profile_matches_display_name_or_content_id() {
+        let mut profile = ModelLaunchProfile {
+            model: "Qwen4-35B".to_string(),
+            parallel_slots: 8,
+            ctx_per_slot: 8192,
+            n_cpu_moe: Some(99),
+            lazy_table: true,
+            moe_cache_mib: None,
+            threads: None,
+            batch: None,
+            reasoning: None,
+            keep_loaded: false,
+            kv_q8: true,
+            gpu_reserve_mib: DEFAULT_GPU_RESERVE_MIB,
+            ram_reserve_gib: DEFAULT_RAM_RESERVE_GIB,
+        };
+        let profiles = vec![profile.clone()];
+        let cid = "ab".repeat(32);
+        assert_eq!(
+            select_model_profile(&profiles, "Qwen4-35B", |_| None),
+            Some(&profile)
+        );
+        assert_eq!(
+            select_model_profile(&profiles, &cid, |key| {
+                (key == cid).then(|| "Qwen4-35B".to_string())
+            }),
+            Some(&profile)
+        );
+        assert!(select_model_profile(&profiles, "other", |_| None).is_none());
+        profile.parallel_slots = 2;
+        assert_ne!(select_model_profile(&profiles, "Qwen4-35B", |_| None), Some(&profile));
     }
 
     #[test]
