@@ -1872,17 +1872,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // immediately instead of waiting for every GGUF to be hashed.
                 // The task keeps the original per-model order and log lines.
                 {
-                    let mut scan_dirs = Vec::new();
-                    if let Some(cli_dir) = &cli.model_dir {
-                        scan_dirs.push(cli_dir.clone());
-                    } else {
-                        scan_dirs.extend(node_cfg.model_dirs.iter().cloned());
-                    }
-                    let approved_sources = if cli.model_dir.is_none() {
-                        node_cfg.approved_model_sources.clone()
-                    } else {
-                        Vec::new()
-                    };
+                    let (scan_dirs, approved_sources) =
+                        startup_import_sources(cli.model_dir.as_deref(), &node_cfg);
                     let import_registry = registry.clone();
                     let import_artifact_store = artifact_store.clone();
                     let import_verified_dir = verified_model_dir.clone();
@@ -2461,6 +2452,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         client_identity,
         registry: registry.clone(),
         model_dir: source_model_dir,
+        import_context_length: cli.llama_ctx_size as u32,
         artifact_store,
         verified_model_dir,
         content_plane,
@@ -2624,6 +2616,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// Folders and admin-approved model files the startup import must cover.
+///
+/// `--model-dir` replaces the folder scan (the admin pointed at one folder;
+/// don't crawl every `node.toml` `model_dir`, which can hold 100+ GB of
+/// models the admin did not approve). The explicit per-model
+/// `approved_model_sources` list is always imported: an approval from the
+/// "Model folder" provide path names one file, not a folder scan.
+fn startup_import_sources(
+    cli_model_dir: Option<&std::path::Path>,
+    node_cfg: &lucidd::node_config::NodeConfig,
+) -> (Vec<PathBuf>, Vec<lucidd::node_config::ApprovedModelSource>) {
+    let mut scan_dirs = Vec::new();
+    if let Some(cli_dir) = cli_model_dir {
+        scan_dirs.push(cli_dir.to_path_buf());
+    } else {
+        scan_dirs.extend(node_cfg.model_dirs.iter().cloned());
+    }
+    (scan_dirs, node_cfg.approved_model_sources.clone())
+}
+
 /// Verify, import and (when the model fits this computer) advertise every
 /// local GGUF. Runs in the background after the HTTP API is bound. A model
 /// that does not fit is imported and listed but not offered to the network
@@ -2732,62 +2744,20 @@ async fn import_local_models(
     }
 
     for approved in &approved_sources {
-        let Some(parent) = approved.path.parent().map(PathBuf::from) else {
-            continue;
-        };
-        let size_bytes = std::fs::metadata(&approved.path)
-            .map(|m| m.len())
-            .unwrap_or(0);
-        let offer = lucidd::ollama::local_model_offer_for_gguf(
+        match lucidd::ollama::import_approved_model_source(
+            &registry,
+            artifact_store.clone(),
+            &verified_model_dir,
             &probe.hardware,
             &node_cfg,
-            Some(&approved.name),
-            Some(&approved.path),
-            size_bytes,
-        );
-        match registry
-            .import_verified_gguf_file(
-                artifact_store.clone(),
-                parent,
-                approved.path.clone(),
-                approved.mmproj_path.clone(),
-                verified_model_dir.clone(),
-                &approved.name,
-                context_length,
-                1,
-                "llama.cpp",
-                offer.offer,
-            )
-            .await
+            context_length,
+            approved,
+        )
+        .await
         {
-            Ok(caps) => {
-                if offer.offer {
-                    advertised += 1;
-                    tracing::info!(
-                        model = %approved.name,
-                        source = %approved.source,
-                        cid = %caps.model_cid.to_hex(),
-                        "verified and advertised approved local/Ollama model"
-                    );
-                } else {
-                    not_offered += 1;
-                    tracing::info!(
-                        model = %approved.name,
-                        "local model not offered: {} does not fit this computer",
-                        approved.name
-                    );
-                    if let Some(reason) = offer.reason {
-                        registry.mark_model_unoffered(&approved.name, reason).await;
-                    }
-                }
-            }
-            Err(error) => {
-                tracing::warn!(
-                    model = %approved.name,
-                    error = %error,
-                    "failed to verify/import approved local/Ollama model"
-                );
-            }
+            Some(true) => advertised += 1,
+            Some(false) => not_offered += 1,
+            None => {}
         }
     }
 
@@ -3918,5 +3888,78 @@ mod tests {
                 "expected failure for {bad_args:?}"
             );
         }
+    }
+
+    /// Round-9 regression: with `--model-dir` set, admin-approved per-model
+    /// sources still import at startup, while `node.toml` `model_dirs` are not
+    /// crawled (they can hold models the admin never approved).
+    #[tokio::test]
+    async fn startup_import_includes_approved_sources_when_model_dir_is_set() {
+        use lucidd::node_config::{ApprovedModelSource, NodeConfig};
+
+        let temp = tempfile::tempdir().unwrap();
+        let cli_dir = temp.path().join("cli-model-dir");
+        std::fs::create_dir_all(&cli_dir).unwrap();
+        let unapproved_dir = temp.path().join("node-config-model-dir");
+        std::fs::create_dir_all(&unapproved_dir).unwrap();
+        std::fs::write(
+            unapproved_dir.join("unapproved-tiny.gguf"),
+            b"GGUF   unapproved",
+        )
+        .unwrap();
+        let approved_dir = temp.path().join("approved-folder");
+        std::fs::create_dir_all(&approved_dir).unwrap();
+        let approved_path = approved_dir.join("approved-tiny.gguf");
+        std::fs::write(&approved_path, b"GGUF   approved").unwrap();
+
+        let mut cfg = NodeConfig::default();
+        cfg.model_dirs.push(unapproved_dir);
+        cfg.approved_model_sources.push(ApprovedModelSource {
+            name: "approved-tiny".to_string(),
+            path: approved_path,
+            source: "model-folder".to_string(),
+            mmproj_path: None,
+        });
+
+        let (scan_dirs, approved_sources) = startup_import_sources(Some(&cli_dir), &cfg);
+        assert_eq!(scan_dirs, vec![cli_dir.clone()]);
+
+        let artifact_dir = temp.path().join("artifacts");
+        let verified_dir = artifact_dir.join("verified-models");
+        std::fs::create_dir_all(&verified_dir).unwrap();
+        let store = Arc::new(ArtifactStore::new(artifact_dir).unwrap());
+        let identity = NodeIdentity::generate();
+        let discovery = Arc::new(
+            Discovery::new(DiscoveryConfig {
+                identity: Some(identity.clone()),
+                ..DiscoveryConfig::default()
+            })
+            .unwrap(),
+        );
+        let transport = Arc::new(PhaseNetDhtTransport::new(discovery.clone()));
+        let registry = Arc::new(ModelRegistry::new(identity, transport));
+
+        import_local_models(
+            registry.clone(),
+            store,
+            verified_dir,
+            scan_dirs,
+            approved_sources,
+            8192,
+            cfg,
+            cli_dir,
+        )
+        .await;
+
+        let models = registry.local_models_async().await;
+        let names: Vec<&str> = models.iter().map(|c| c.model_id.as_str()).collect();
+        assert!(
+            names.contains(&"approved-tiny"),
+            "approved source outside --model-dir must import: {names:?}"
+        );
+        assert!(
+            !names.contains(&"unapproved-tiny"),
+            "unapproved node.toml model_dir must not be scanned: {names:?}"
+        );
     }
 }

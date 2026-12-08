@@ -2539,6 +2539,7 @@ async fn llama_usage_reaches_openai_and_ollama_in_both_response_modes() {
             client_identity: identity,
             registry,
             model_dir: None,
+            import_context_length: 8192,
             artifact_store: None,
             verified_model_dir: None,
             content_plane: None,
