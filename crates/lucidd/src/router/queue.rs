@@ -1523,6 +1523,49 @@ mod tests {
         ));
     }
 
+    /// Mirrors the startup resolver in `main`: `/api/tags` asks for the
+    /// lower-case tagged alias while `node.toml` keeps the mixed-case name.
+    /// The queue must still see that model's `parallel_slots`.
+    #[test]
+    fn lowercase_tagged_alias_still_gets_the_profile_slot_limit() {
+        let profiles = vec![crate::node_config::ModelLaunchProfile {
+            model: "Qwen4-35B-A3B-UD-Q3_K_XL".to_string(),
+            parallel_slots: 8,
+            ctx_per_slot: 4096,
+            n_cpu_moe: None,
+            lazy_table: false,
+            moe_cache_mib: None,
+            threads: None,
+            batch: None,
+            reasoning: None,
+            keep_loaded: false,
+            kv_q8: false,
+            gpu_reserve_mib: crate::node_config::DEFAULT_GPU_RESERVE_MIB,
+            ram_reserve_gib: crate::node_config::DEFAULT_RAM_RESERVE_GIB,
+        }];
+        let queue = one_slot();
+        queue.set_model_slots(move |model| {
+            let wanted = crate::node_config::normalize_model_name(model);
+            let alias = ["qwen4-35b-a3b-ud-q3_k_xl:latest"]
+                .into_iter()
+                .find(|registered| crate::node_config::normalize_model_name(registered) == wanted)
+                .map(str::to_owned);
+            crate::node_config::select_model_profile(&profiles, model, |_| alias.clone())
+                .map(|profile| profile.parallel_slots as usize)
+        });
+
+        let permits: Vec<SlotPermit> = (0..8)
+            .map(|_| {
+                ready(queue.admit_model(QueueCaller::Local, "qwen4-35b-a3b-ud-q3_k_xl:latest"))
+            })
+            .collect();
+        assert_eq!(queue.stats().active_slots, 8);
+        let _late =
+            queued(queue.admit_model(QueueCaller::Local, "qwen4-35b-a3b-ud-q3_k_xl:latest"));
+        assert_eq!(queue.stats().queued, 1);
+        drop(permits);
+    }
+
     #[test]
     fn a_new_arrival_never_overtakes_the_queue() {
         let queue = one_slot();
