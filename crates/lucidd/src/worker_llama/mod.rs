@@ -278,10 +278,10 @@ pub struct LlamaCppConfig {
 /// The resolver maps a content id back to the display alias (the worker only
 /// ever sees the cid), so a profile written with the name LUCID shows still
 /// matches.
+type ModelProfileLookup = dyn Fn(&str) -> Option<ModelLaunchProfile> + Send + Sync;
+
 #[derive(Clone)]
-pub struct ModelProfileResolver(
-    Arc<dyn Fn(&str) -> Option<ModelLaunchProfile> + Send + Sync>,
-);
+pub struct ModelProfileResolver(Arc<ModelProfileLookup>);
 
 impl ModelProfileResolver {
     pub fn new(
@@ -964,10 +964,7 @@ fn resident_models_of(inner: &Inner) -> Vec<ResidentModelInfo> {
                 backend: LLAMA_CPP_BACKEND,
                 kind: residency.kind,
                 trusted_circle_sharded: residency.rpc_layer_offload,
-                parallel_slots: model
-                    .profile
-                    .as_ref()
-                    .map(|profile| profile.parallel_slots),
+                parallel_slots: model.profile.as_ref().map(|profile| profile.parallel_slots),
                 loaded_since: residency.healthy_since()?,
             })
         })

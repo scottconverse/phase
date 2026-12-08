@@ -1142,6 +1142,37 @@ pub fn inspect_gguf_shard_metadata(path: &Path) -> Result<GgufShardMetadata> {
     Ok(read_gguf_shards(path)?.metadata)
 }
 
+/// Exact payload bytes of a MoE GGUF, split the way a launch profile places
+/// them: expert tensors (`*_exps`) stay in system RAM, the per-layer token
+/// lookup table (`per_layer_token_embd*`) can be read lazily from disk, and
+/// everything else (attention, norms, embeddings, output) is the GPU part.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GgufMoeMemorySplit {
+    pub file_size_bytes: u64,
+    pub expert_bytes: u64,
+    /// `per_layer_token_embd*` payload bytes when `include_table`, else 0.
+    pub table_bytes: u64,
+}
+
+/// Read the tensor table (never tensor payloads) and sum exact extents.
+pub fn inspect_gguf_moe_memory(path: &Path, include_table: bool) -> Result<GgufMoeMemorySplit> {
+    let inspected = read_gguf_shards(path)?;
+    let mut expert_bytes: u64 = 0;
+    let mut table_bytes: u64 = 0;
+    for tensor in &inspected.tensors {
+        if tensor.name.contains("_exps") {
+            expert_bytes = expert_bytes.saturating_add(tensor.bytes);
+        } else if include_table && tensor.name.starts_with("per_layer_token_embd") {
+            table_bytes = table_bytes.saturating_add(tensor.bytes);
+        }
+    }
+    Ok(GgufMoeMemorySplit {
+        file_size_bytes: inspected.metadata.file_size_bytes,
+        expert_bytes,
+        table_bytes,
+    })
+}
+
 /// Return a diagnostic reason when a GGUF header uses a metadata layout that
 /// `llama.cpp` cannot load (such as Ollama's native `qwen3vl` blobs missing
 /// `qwen3vl.rope.dimension_sections`). Non-GGUF or unreadable files return
@@ -3389,6 +3420,36 @@ mod tests {
         );
         file.resize(file.len().div_ceil(32) * 32 + 896, 0);
         file
+    }
+
+    #[test]
+    fn gguf_moe_memory_split_sums_expert_and_table_tensors_exactly() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("moe.gguf");
+        let mut file = Vec::new();
+        file.extend_from_slice(b"GGUF");
+        file.extend_from_slice(&3_u32.to_le_bytes());
+        file.extend_from_slice(&3_u64.to_le_bytes()); // tensor count
+        file.extend_from_slice(&2_u64.to_le_bytes()); // metadata count (header parser needs arch + block_count)
+        write_gguf_string(&mut file, "general.architecture");
+        file.extend_from_slice(&8_u32.to_le_bytes());
+        write_gguf_string(&mut file, "qwen2");
+        write_gguf_u32(&mut file, "qwen2.block_count", 2);
+        write_tensor_info(&mut file, "blk.0.ffn_gate_exps.weight", &[8], 0, 0);
+        write_tensor_info(&mut file, "per_layer_token_embd.weight", &[16], 0, 32);
+        write_tensor_info(&mut file, "blk.0.attn_q.weight", &[4], 0, 96);
+        let data_offset = file.len().div_ceil(32) * 32;
+        file.resize(data_offset + 112, 0);
+        std::fs::write(&path, &file).unwrap();
+
+        let split = inspect_gguf_moe_memory(&path, true).unwrap();
+        assert_eq!(split.expert_bytes, 32);
+        assert_eq!(split.table_bytes, 64);
+        assert_eq!(split.file_size_bytes, file.len() as u64);
+
+        let without_table = inspect_gguf_moe_memory(&path, false).unwrap();
+        assert_eq!(without_table.expert_bytes, 32);
+        assert_eq!(without_table.table_bytes, 0);
     }
 
     #[test]

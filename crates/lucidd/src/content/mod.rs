@@ -83,16 +83,23 @@ pub struct ContentPlaneConfig {
 /// Fit gate for local GGUF activation. `Ok(())` means the model may be
 /// offered; `Err(reason)` carries the plain-language shortfall recorded by
 /// [`ModelRegistry::mark_model_unoffered`].
+type LocalGgufOfferCheck = dyn Fn(&str, &std::path::Path, u64) -> Result<(), String> + Send + Sync;
+
 #[derive(Clone)]
-pub struct LocalGgufOfferGate(Arc<dyn Fn(u64) -> Result<(), String> + Send + Sync>);
+pub struct LocalGgufOfferGate(Arc<LocalGgufOfferCheck>);
 
 impl LocalGgufOfferGate {
-    pub fn new(gate: impl Fn(u64) -> Result<(), String> + Send + Sync + 'static) -> Self {
+    /// `gate(model_id, gguf_path, size_bytes)` decides whether the installed
+    /// model may be offered as loaded on this computer. The path lets a
+    /// profiled MoE model's exact GGUF tensor table drive its fit check.
+    pub fn new(
+        gate: impl Fn(&str, &std::path::Path, u64) -> Result<(), String> + Send + Sync + 'static,
+    ) -> Self {
         Self(Arc::new(gate))
     }
 
-    fn check(&self, size_bytes: u64) -> Result<(), String> {
-        (self.0)(size_bytes)
+    fn check(&self, model_id: &str, path: &std::path::Path, size_bytes: u64) -> Result<(), String> {
+        (self.0)(model_id, path, size_bytes)
     }
 }
 
@@ -1003,7 +1010,10 @@ impl ContentPlane {
             return Ok(());
         };
         if let Some(gate) = &self.config.local_gguf_offer {
-            if let Err(reason) = gate.check(installed.size_bytes) {
+            let blob_path = self
+                .verified_model_dir
+                .join(format!("{}.gguf", installed.model_cid.to_hex()));
+            if let Err(reason) = gate.check(&installed.model_id, &blob_path, installed.size_bytes) {
                 tracing::info!(
                     model = %installed.model_id,
                     "local model not offered: {} does not fit this computer",

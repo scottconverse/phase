@@ -985,10 +985,15 @@ fn spawn_command_applies_every_profile_flag_and_keeps_security_flags() {
         "--no-cache-prompt --cache-ram 0 --cache-reuse 0",
         "--host 127.0.0.1",
     ] {
-        assert!(joined.contains(expected), "missing '{expected}' in {joined}");
+        assert!(
+            joined.contains(expected),
+            "missing '{expected}' in {joined}"
+        );
     }
     // The API key is still env-only.
-    assert!(command_args(&cmd).iter().all(|arg| !arg.contains(key.as_str())));
+    assert!(command_args(&cmd)
+        .iter()
+        .all(|arg| !arg.contains(key.as_str())));
 }
 
 #[test]

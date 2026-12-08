@@ -308,10 +308,7 @@ impl SlotQueue {
 
     /// Attach the per-model slot resolver (from `[[model_profiles]]`). Called
     /// once at startup, before the queue admits anything.
-    pub fn set_model_slots(
-        &self,
-        limit: impl Fn(&str) -> Option<usize> + Send + Sync + 'static,
-    ) {
+    pub fn set_model_slots(&self, limit: impl Fn(&str) -> Option<usize> + Send + Sync + 'static) {
         let _ = self.model_slots.set(Arc::new(limit));
     }
 
@@ -531,9 +528,7 @@ impl SlotQueue {
         {
             state.release_queued(waiter.caller);
             state.activate(waiter.caller, &waiter.model);
-            if let Err(mut returned) = waiter
-                .grant
-                .send(self.permit(waiter.caller, &waiter.model))
+            if let Err(mut returned) = waiter.grant.send(self.permit(waiter.caller, &waiter.model))
             {
                 // The waiter went away between being chosen and the handoff.
                 // Undo the activation here, under the lock (dropping an armed

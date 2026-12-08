@@ -2331,14 +2331,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let local_gguf_offer = gguf_hardware.as_ref().map(|slot| {
         let slot = slot.clone();
         let cfg = node_cfg.clone();
-        lucidd::content::LocalGgufOfferGate::new(move |size_bytes| {
+        lucidd::content::LocalGgufOfferGate::new(move |model_id, path, size_bytes| {
             let guard = slot
                 .read()
                 .map_err(|_| "the local-model fit check is unavailable".to_string())?;
             let Some(hardware) = guard.as_ref() else {
                 return Err("the local-model fit check is still running".to_string());
             };
-            let offer = lucidd::ollama::local_model_offer(hardware, &cfg, size_bytes);
+            let offer = lucidd::ollama::local_model_offer_for_gguf(
+                hardware,
+                &cfg,
+                Some(model_id),
+                Some(path),
+                size_bytes,
+            );
             if offer.offer {
                 Ok(())
             } else {
@@ -2499,6 +2505,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         size: None,
                         size_vram: None,
                         expires_at: None,
+                        parallel_slots: info.parallel_slots,
                     }
                 })
                 .collect()
@@ -2672,7 +2679,13 @@ async fn import_local_models(
                 continue;
             }
             let size_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-            let offer = lucidd::ollama::local_model_offer(&probe.hardware, &node_cfg, size_bytes);
+            let offer = lucidd::ollama::local_model_offer_for_gguf(
+                &probe.hardware,
+                &node_cfg,
+                Some(&model_id),
+                Some(&path),
+                size_bytes,
+            );
             match registry
                 .import_verified_gguf(
                     artifact_store.clone(),
@@ -2725,7 +2738,13 @@ async fn import_local_models(
         let size_bytes = std::fs::metadata(&approved.path)
             .map(|m| m.len())
             .unwrap_or(0);
-        let offer = lucidd::ollama::local_model_offer(&probe.hardware, &node_cfg, size_bytes);
+        let offer = lucidd::ollama::local_model_offer_for_gguf(
+            &probe.hardware,
+            &node_cfg,
+            Some(&approved.name),
+            Some(&approved.path),
+            size_bytes,
+        );
         match registry
             .import_verified_gguf_file(
                 artifact_store.clone(),
