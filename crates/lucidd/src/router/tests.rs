@@ -4918,6 +4918,7 @@ async fn capability_public_bridge_only_catalog_and_receipt_round_trip() {
             client_identity: client_identity.clone(),
             registry: client_registry,
             model_dir: None,
+        import_context_length: 8192,
             artifact_store: None,
             verified_model_dir: None,
             content_plane: None,

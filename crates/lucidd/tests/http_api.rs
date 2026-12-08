@@ -116,6 +116,47 @@ impl TestDaemon {
     }
 }
 
+/// Poll `/api/tags` until the locally approved model resolves, proving the
+/// background import finished. Bounded so a regression fails instead of hangs.
+async fn wait_until_local_model(
+    client: &Client,
+    base_url: &str,
+    name: &str,
+    log_path: &std::path::Path,
+) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Ok(response) = client.get(format!("{base_url}/api/tags")).send().await {
+            if let Ok(body) = response.json::<Value>().await {
+                let latest = format!("{name}:latest");
+                let found = body["models"].as_array().is_some_and(|models| {
+                    models.iter().any(|model| {
+                        matches!(model["name"].as_str(), Some(found) if found == name || found == latest)
+                    })
+                });
+                if found {
+                    return;
+                }
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "model {name} did not become locally resolvable
+{}",
+            std::fs::read_to_string(log_path)
+                .unwrap_or_default()
+                .chars()
+                .rev()
+                .take(6000)
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect::<String>()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 #[tokio::test]
 async fn ps_reports_the_current_worker_snapshot_over_http() {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -166,6 +207,7 @@ async fn ps_reports_the_current_worker_snapshot_over_http() {
         client_identity: identity,
         registry,
         model_dir: None,
+        import_context_length: 8192,
         artifact_store: None,
         verified_model_dir: None,
         content_plane: None,
@@ -1172,6 +1214,11 @@ async fn permission_first_control_api_enforces_auth_consent_and_folder_sandbox()
         b"GGUF\x03\x00\x00\x00synthetic-header-bytes",
     )
     .unwrap();
+    std::fs::write(
+        model_dir.join("tiny-local-only.gguf"),
+        b"GGUF\x03\x00\x00\x00synthetic-local-only",
+    )
+    .unwrap();
     let add_folder = client
         .post(format!("{base_url}/api/lucid/folders"))
         .bearer_auth(&token)
@@ -1208,11 +1255,30 @@ async fn permission_first_control_api_enforces_auth_consent_and_folder_sandbox()
     let grant_body: Value = grant.json().await.unwrap();
     assert_eq!(grant_body["providing_enabled"], json!(true));
     assert!(
-        grant_body["imported_cid"]
-            .as_str()
-            .is_some_and(|c| c.len() == 64),
-        "expected hot-imported 64-hex CID, got {grant_body}"
+        grant_body["imported_cid"].is_null(),
+        "the provide reply must not wait for the GGUF hash: {grant_body}"
     );
+    wait_until_local_model(&client, &base_url, "tiny-q4_k_m", &daemon.log_path).await;
+
+    // 7b. make_available_locally alone also imports, without a restart.
+    let local_only = client
+        .post(format!("{base_url}/api/lucid/provide"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "model_name": "tiny-local-only",
+            "enable": false,
+            "make_available_locally": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(local_only.status(), StatusCode::OK);
+    let local_only_body: Value = local_only.json().await.unwrap();
+    assert!(
+        local_only_body["imported_cid"].is_null(),
+        "the make_available_locally reply must not wait for the hash: {local_only_body}"
+    );
+    wait_until_local_model(&client, &base_url, "tiny-local-only", &daemon.log_path).await;
 
     // 8. Settings endpoint enforces thermal bounds and updates policy cleanly.
     let bad_settings = client
@@ -1491,6 +1557,7 @@ async fn status_api_answers_while_catalog_restore_and_import_are_still_running()
         client_identity: identity,
         registry,
         model_dir: None,
+        import_context_length: 8192,
         artifact_store: None,
         verified_model_dir: None,
         content_plane: None,
