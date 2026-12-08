@@ -19,6 +19,7 @@ fn test_loaded_model(port: u16, supervisor: tokio::task::JoinHandle<()>) -> Arc<
         stopped,
         supervisor,
         residency: Arc::new(Residency::healthy("test", false, false, SystemTime::now())),
+        profile: None,
         plan_fingerprint: None,
         instance: 0,
     })
@@ -852,6 +853,7 @@ fn spawn_command_carries_key_in_env_only_and_hardening_flags() {
         &[],
         None,
         false,
+        None,
     )
     .expect("command builds");
 
@@ -887,6 +889,109 @@ fn spawn_command_carries_key_in_env_only_and_hardening_flags() {
 }
 
 #[test]
+fn spawn_command_keeps_argv_byte_for_byte_without_a_profile() {
+    let key = LlamaApiKey::generate().unwrap();
+    let cmd = llama_server_command(
+        test_llama_binary(),
+        Path::new("/models/m.gguf"),
+        18080,
+        &key,
+        0,
+        2048,
+        &[],
+        false,
+        &[],
+        None,
+        false,
+        None,
+    )
+    .expect("command builds");
+    assert_eq!(
+        command_args(&cmd),
+        vec![
+            "--model".to_string(),
+            "/models/m.gguf".to_string(),
+            "--host".to_string(),
+            "127.0.0.1".to_string(),
+            "--port".to_string(),
+            "18080".to_string(),
+            "--ctx-size".to_string(),
+            "2048".to_string(),
+            "--parallel".to_string(),
+            "1".to_string(),
+            "--n-gpu-layers".to_string(),
+            "0".to_string(),
+            "--no-mmproj-auto".to_string(),
+            "--cors-origins".to_string(),
+            "localhost".to_string(),
+            "--no-cors-credentials".to_string(),
+            "--no-webui".to_string(),
+            "--no-slots".to_string(),
+            "--jinja".to_string(),
+            "--no-cache-prompt".to_string(),
+            "--cache-ram".to_string(),
+            "0".to_string(),
+            "--cache-reuse".to_string(),
+            "0".to_string(),
+        ]
+    );
+}
+
+#[test]
+fn spawn_command_applies_every_profile_flag_and_keeps_security_flags() {
+    let key = LlamaApiKey::generate().unwrap();
+    let profile = ModelLaunchProfile {
+        model: "Qwen4-35B-A3B-UD-Q3_K_XL".to_string(),
+        parallel_slots: 8,
+        ctx_per_slot: 8192,
+        n_cpu_moe: Some(99),
+        lazy_table: true,
+        moe_cache_mib: Some(11_000),
+        threads: Some(8),
+        batch: Some(2048),
+        reasoning: Some(crate::node_config::ReasoningSetting::Off),
+        keep_loaded: true,
+        kv_q8: true,
+        gpu_reserve_mib: 2048,
+        ram_reserve_gib: 8,
+    };
+    let cmd = llama_server_command(
+        test_llama_binary(),
+        Path::new("/models/m.gguf"),
+        18080,
+        &key,
+        0,
+        4096,
+        &[],
+        false,
+        &[],
+        None,
+        false,
+        Some(&profile),
+    )
+    .expect("command builds");
+    let joined = command_args(&cmd).join(" ");
+    for expected in [
+        "--ctx-size 65536",
+        "--parallel 8",
+        "--n-cpu-moe 99",
+        "--moe-cache-mib 11000",
+        "--load-mode mmap --lazy-mode on -ot per_layer_token_embd=CPU",
+        "-t 8",
+        "-b 2048 -ub 2048",
+        "--reasoning off",
+        "--cache-type-k q8_0 --cache-type-v q8_0",
+        "--cors-origins localhost --no-cors-credentials --no-webui --no-slots",
+        "--no-cache-prompt --cache-ram 0 --cache-reuse 0",
+        "--host 127.0.0.1",
+    ] {
+        assert!(joined.contains(expected), "missing '{expected}' in {joined}");
+    }
+    // The API key is still env-only.
+    assert!(command_args(&cmd).iter().all(|arg| !arg.contains(key.as_str())));
+}
+
+#[test]
 fn spawn_command_quantizes_the_kv_cache_only_when_asked() {
     let key = LlamaApiKey::generate().expect("key");
     let cmd = llama_server_command(
@@ -901,6 +1006,7 @@ fn spawn_command_quantizes_the_kv_cache_only_when_asked() {
         &[],
         None,
         true,
+        None,
     )
     .expect("command builds");
     let joined = command_args(&cmd).join(" ");
@@ -932,6 +1038,7 @@ fn spawn_command_adds_rpc_layer_split_only_with_validated_loopback_peers() {
         &rpc,
         Some("30,70"),
         false,
+        None,
     )
     .expect("command builds");
     let joined = command_args(&cmd).join(" ");
@@ -959,6 +1066,7 @@ fn spawn_command_adds_rpc_layer_split_only_with_validated_loopback_peers() {
             &servers,
             split,
             false,
+            None,
         )
         .is_err());
     }
@@ -1098,6 +1206,7 @@ async fn closing_rpc_gate_at_runtime_kills_resident_rpc_backed_children() {
             true,
             SystemTime::now(),
         )),
+        profile: None,
         plan_fingerprint: None,
         instance: 0,
     });
@@ -1137,6 +1246,7 @@ async fn shutdown_signals_supervisor_and_wait_stopped_observes_completion() {
         stopped,
         supervisor,
         residency: Arc::new(Residency::healthy("test", false, false, SystemTime::now())),
+        profile: None,
         plan_fingerprint: None,
         instance: 0,
     };
@@ -2746,12 +2856,73 @@ async fn idle_model_watcher_unloads_only_unused_models_after_timeout() {
     watcher.abort();
 }
 
+fn test_profile(keep_loaded: bool) -> ModelLaunchProfile {
+    ModelLaunchProfile {
+        model: "kept-model".to_string(),
+        parallel_slots: 4,
+        ctx_per_slot: 4096,
+        n_cpu_moe: None,
+        lazy_table: false,
+        moe_cache_mib: None,
+        threads: None,
+        batch: None,
+        reasoning: None,
+        keep_loaded,
+        kv_q8: false,
+        gpu_reserve_mib: crate::node_config::DEFAULT_GPU_RESERVE_MIB,
+        ram_reserve_gib: crate::node_config::DEFAULT_RAM_RESERVE_GIB,
+    }
+}
+
+#[tokio::test]
+async fn keep_loaded_model_is_not_idle_unloaded_nor_lru_evicted() {
+    let worker = LlamaCppWorker::new(
+        NodeIdentity::generate(),
+        LlamaCppConfig {
+            idle_unload_timeout: Some(Duration::from_millis(50)),
+            max_loaded_models: 1,
+            ..LlamaCppConfig::default()
+        },
+    );
+    let (kept, stopped) = fake_instance_with_profile(None, 1, false, Some(test_profile(true)));
+    // The supervisor reaps immediately when the kill switch flips.
+    drop(stopped);
+    worker
+        .inner
+        .loaded_models
+        .insert("kept-model".to_string(), kept.clone());
+
+    let watcher = worker.watch_idle_models().expect("idle watcher enabled");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        worker.inner.loaded_models.contains_key("kept-model"),
+        "keep_loaded model must never be idle-unloaded"
+    );
+    watcher.abort();
+
+    // At the resident cap, the LRU search must find no evictable victim.
+    worker.evict_lru_if_at_cap("incoming-model").await;
+    assert!(
+        worker.inner.loaded_models.contains_key("kept-model"),
+        "keep_loaded model must never be the LRU eviction victim"
+    );
+}
+
 /// A fake instance with the given plan, instance id and offload flag whose
 /// child "stops" when `stopped` is sent `true` (or dropped).
 fn fake_instance(
     plan: Option<[u8; 32]>,
     instance: u64,
     offloads: bool,
+) -> (Arc<LoadedModel>, watch::Sender<bool>) {
+    fake_instance_with_profile(plan, instance, offloads, None)
+}
+
+fn fake_instance_with_profile(
+    plan: Option<[u8; 32]>,
+    instance: u64,
+    offloads: bool,
+    profile: Option<ModelLaunchProfile>,
 ) -> (Arc<LoadedModel>, watch::Sender<bool>) {
     let (kill, _kill_rx) = watch::channel(false);
     let (stopped_tx, stopped) = watch::channel(false);
@@ -2770,6 +2941,7 @@ fn fake_instance(
             offloads,
             SystemTime::now(),
         )),
+        profile,
         plan_fingerprint: plan,
         instance,
     });
@@ -3029,6 +3201,7 @@ fn llama_server_command_attaches_companion_mmproj_or_disables_auto_download() {
         &[],
         None,
         false,
+        None,
     )
     .unwrap();
     let args_text: Vec<String> = cmd_text
@@ -3054,6 +3227,7 @@ fn llama_server_command_attaches_companion_mmproj_or_disables_auto_download() {
         &[],
         None,
         false,
+        None,
     )
     .unwrap();
     let args_vision: Vec<String> = cmd_vision

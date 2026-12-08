@@ -95,6 +95,7 @@ use phase_protocol::{
 use phase_receipt::ReceiptBuilder;
 
 use crate::cluster::quorum::{GenerationGuard, QuorumHandle, SpawnPlan, QUORUM_REFUSAL_PREFIX};
+use crate::node_config::ModelLaunchProfile;
 use crate::router::tools::ToolCallPolicy;
 use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -259,12 +260,45 @@ pub struct LlamaCppConfig {
     /// `auto` in the pinned llama-server.
     pub kv_cache_q8: bool,
 
+    /// Operator launch profiles (`[[model_profiles]]` in `node.toml`), keyed
+    /// by a model name or content id. `node.toml` is read only at startup, so
+    /// a profile change takes effect on the next daemon start. `None` (or no
+    /// match) keeps the historical argv and single-slot behaviour.
+    pub model_profiles: Option<ModelProfileResolver>,
+
     /// Slice-quorum plans, when this coordinator splits models across
     /// trusted-circle helpers automatically. Every generation load then uses
     /// the model's active plan: only the plan's helpers are bound (in plan
     /// order), the plan's split is passed, and a model whose quorum is not
     /// ready is not loaded. A loaded instance whose plan changes is retired.
     pub cluster_quorum: Option<QuorumHandle>,
+}
+
+/// Lookup from a model name or content id to its operator launch profile.
+/// The resolver maps a content id back to the display alias (the worker only
+/// ever sees the cid), so a profile written with the name LUCID shows still
+/// matches.
+#[derive(Clone)]
+pub struct ModelProfileResolver(
+    Arc<dyn Fn(&str) -> Option<ModelLaunchProfile> + Send + Sync>,
+);
+
+impl ModelProfileResolver {
+    pub fn new(
+        lookup: impl Fn(&str) -> Option<ModelLaunchProfile> + Send + Sync + 'static,
+    ) -> Self {
+        Self(Arc::new(lookup))
+    }
+
+    pub fn lookup(&self, model: &str) -> Option<ModelLaunchProfile> {
+        (self.0)(model)
+    }
+}
+
+impl std::fmt::Debug for ModelProfileResolver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ModelProfileResolver(..)")
+    }
 }
 
 /// Runtime gate for Tier-1 Trusted-Circle `ggml-rpc` layer offload. Layer
@@ -334,6 +368,10 @@ pub struct ResidentModelInfo {
     /// so for those `true` can overstate where layers ran but never
     /// understate it.
     pub trusted_circle_sharded: bool,
+    /// `Some(n)` when this instance was launched from a `[[model_profiles]]`
+    /// entry with `n` parallel slots; `None` for a historically launched,
+    /// single-slot instance.
+    pub parallel_slots: Option<u32>,
     /// Wall-clock time the backend process now serving the model passed its
     /// readiness check. A crashed process that was respawned reports the
     /// respawn's time.
@@ -394,6 +432,7 @@ impl Default for LlamaCppConfig {
             tensor_split: None,
             rpc_cluster_gate: None,
             kv_cache_q8: false,
+            model_profiles: None,
             cluster_quorum: None,
         }
     }
@@ -629,6 +668,10 @@ struct LoadedModel {
     /// What this instance is and whether its child is healthy right now;
     /// shared with the supervisor, which keeps it current.
     residency: Arc<Residency>,
+    /// Operator profile this instance was launched with, if any. A
+    /// `keep_loaded` profile is never idle-unloaded and never the LRU
+    /// eviction victim; its `parallel_slots` is reported as residency.
+    profile: Option<ModelLaunchProfile>,
     /// Fingerprint of the slice plan this instance was spawned with, when
     /// slice planning manages it.
     plan_fingerprint: Option<[u8; 32]>,
@@ -705,7 +748,11 @@ async fn retire_idle_models(inner: &Inner, timeout: Duration) {
         .iter()
         .filter(|entry| {
             let model = entry.value();
-            Arc::strong_count(model) == 1
+            !model
+                .profile
+                .as_ref()
+                .is_some_and(|profile| profile.keep_loaded)
+                && Arc::strong_count(model) == 1
                 && model
                     .last_used
                     .try_lock()
@@ -917,6 +964,10 @@ fn resident_models_of(inner: &Inner) -> Vec<ResidentModelInfo> {
                 backend: LLAMA_CPP_BACKEND,
                 kind: residency.kind,
                 trusted_circle_sharded: residency.rpc_layer_offload,
+                parallel_slots: model
+                    .profile
+                    .as_ref()
+                    .map(|profile| profile.parallel_slots),
                 loaded_since: residency.healthy_since()?,
             })
         })
@@ -1232,6 +1283,18 @@ impl LlamaCppWorker {
             }
         };
 
+        // A launch profile applies to the generation instance only; embedding
+        // instances keep their historical single-slot argv.
+        let profile = if embeddings {
+            None
+        } else {
+            self.inner
+                .config
+                .model_profiles
+                .as_ref()
+                .and_then(|profiles| profiles.lookup(model_id))
+        };
+
         // Everything from here to the map insert owns the child and its port
         // through RAII: an error return, or the caller dropping this future
         // mid-load (client disconnect), kills the child (`kill_on_drop`) and
@@ -1342,6 +1405,7 @@ impl LlamaCppWorker {
             &rpc_endpoints,
             spawn_config.tensor_split.as_deref(),
             spawn_config.kv_cache_q8,
+            profile.as_ref(),
         )
         .and_then(spawn_llama_child)
         .map_err(|e| WorkerError::Other(format!("spawn llama-server: {e}")))?;
@@ -1441,6 +1505,7 @@ impl LlamaCppWorker {
             rpc_endpoints,
             rpc_peer_proxies,
             residency: residency.clone(),
+            profile: profile.clone(),
             quorum: match &spawn_plan {
                 SpawnPlan::Ready(_) => self.inner.config.cluster_quorum.clone(),
                 SpawnPlan::Unmanaged | SpawnPlan::NotReady(_) => None,
@@ -1462,6 +1527,7 @@ impl LlamaCppWorker {
             stopped: stopped_rx,
             supervisor,
             residency,
+            profile: profile.clone(),
             plan_fingerprint: wanted_plan,
             instance: self
                 .inner
@@ -1571,7 +1637,14 @@ impl LlamaCppWorker {
                 .inner
                 .loaded_models
                 .iter()
-                .filter(|e| e.key() != incoming)
+                .filter(|e| {
+                    e.key() != incoming
+                        && !e
+                            .value()
+                            .profile
+                            .as_ref()
+                            .is_some_and(|profile| profile.keep_loaded)
+                })
                 .map(|e| (e.key().clone(), e.value().clone()))
                 .collect();
             for (id, model) in &candidates {
@@ -1892,6 +1965,7 @@ fn llama_server_command(
     rpc_servers: &[String],
     tensor_split: Option<&str>,
     kv_cache_q8: bool,
+    profile: Option<&ModelLaunchProfile>,
 ) -> std::io::Result<Command> {
     // SEC-04 (L8): require an absolute binary path. Resolving `llama-server`
     // via the inherited `$PATH` is a binary-hijack vector (an attacker who
@@ -1938,11 +2012,16 @@ fn llama_server_command(
     cmd.arg("--model").arg(model);
     cmd.arg("--host").arg("127.0.0.1");
     cmd.arg("--port").arg(port.to_string());
+    // A launch profile divides `--ctx-size` over its own slot count; without
+    // one, pin a single server slot so `llama-server` grants 100% of
+    // `--ctx-size` to the active request instead of dividing context across
+    // auto-sized slots (e.g. 8192 / 4 = 2048 tokens/slot).
+    let (parallel, ctx_size) = match profile {
+        Some(profile) => (profile.parallel_slots, profile.ctx_size()),
+        None => (1, ctx_size as u64),
+    };
     cmd.arg("--ctx-size").arg(ctx_size.to_string());
-    // Pin a single server slot so `llama-server` grants 100% of `--ctx-size` to
-    // the active request instead of dividing context across auto-sized slots
-    // (e.g. 8192 / 4 = 2048 tokens/slot).
-    cmd.arg("--parallel").arg("1");
+    cmd.arg("--parallel").arg(parallel.to_string());
     if n_gpu_layers == i32::MAX {
         cmd.arg("--n-gpu-layers").arg("all");
     } else {
@@ -1982,9 +2061,38 @@ fn llama_server_command(
     cmd.arg("--no-cache-prompt");
     cmd.arg("--cache-ram").arg("0");
     cmd.arg("--cache-reuse").arg("0");
-    if kv_cache_q8 {
+    if kv_cache_q8 || profile.is_some_and(|profile| profile.kv_q8) {
         cmd.arg("--cache-type-k").arg("q8_0");
         cmd.arg("--cache-type-v").arg("q8_0");
+    }
+    if let Some(profile) = profile {
+        // MoE expert weights in system RAM and the big lookup table read
+        // lazily from disk. These are placement flags only; every security
+        // flag above is unchanged.
+        if let Some(n_cpu_moe) = profile.n_cpu_moe {
+            cmd.arg("--n-cpu-moe").arg(n_cpu_moe.to_string());
+        }
+        if let Some(moe_cache_mib) = profile.moe_cache_mib {
+            cmd.arg("--moe-cache-mib").arg(moe_cache_mib.to_string());
+        }
+        if profile.lazy_table {
+            cmd.arg("--load-mode")
+                .arg("mmap")
+                .arg("--lazy-mode")
+                .arg("on")
+                .arg("-ot")
+                .arg("per_layer_token_embd=CPU");
+        }
+        if let Some(threads) = profile.threads {
+            cmd.arg("-t").arg(threads.to_string());
+        }
+        if let Some(batch) = profile.batch {
+            cmd.arg("-b").arg(batch.to_string());
+            cmd.arg("-ub").arg(batch.to_string());
+        }
+        if let Some(reasoning) = profile.reasoning {
+            cmd.arg("--reasoning").arg(reasoning.as_arg());
+        }
     }
     validate_rpc_offload_flags(rpc_servers, tensor_split)?;
     if !rpc_servers.is_empty() {
@@ -2308,6 +2416,8 @@ struct SupervisorInput {
     rpc_peer_proxies: Option<rpc_peers::RpcPeerProxySet>,
     /// Kept current with what supervision observes about the child.
     residency: Arc<Residency>,
+    /// The launch profile of this instance, reused on every respawn.
+    profile: Option<ModelLaunchProfile>,
     /// The slice quorum to tell when a helper tunnel of this plan is lost.
     quorum: Option<QuorumHandle>,
 }
@@ -2336,6 +2446,7 @@ async fn run_supervisor(input: SupervisorInput, initial_child: ManagedLlamaChild
         rpc_endpoints,
         rpc_peer_proxies,
         residency,
+        profile,
         quorum,
     } = input;
     let port = port_guard.port();
@@ -2373,6 +2484,7 @@ async fn run_supervisor(input: SupervisorInput, initial_child: ManagedLlamaChild
             &rpc_endpoints,
             rpc_peer_proxies.as_ref(),
             &residency,
+            profile.as_ref(),
         ) => false,
     };
     residency.mark_down();
@@ -2422,6 +2534,7 @@ async fn supervise(
     rpc_endpoints: &[String],
     rpc_peer_proxies: Option<&rpc_peers::RpcPeerProxySet>,
     residency: &Residency,
+    profile: Option<&ModelLaunchProfile>,
 ) {
     // Sliding window of recent crash timestamps. If we accumulate three
     // entries inside a 60 s window, give up.
@@ -2544,6 +2657,7 @@ async fn supervise(
                     rpc_endpoints,
                     config.tensor_split.as_deref(),
                     config.kv_cache_q8,
+                    profile,
                 )
                 .and_then(spawn_llama_child)
                 {

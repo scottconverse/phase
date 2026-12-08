@@ -1021,7 +1021,7 @@ impl Router {
             let local_busy = self
                 .slot_queue
                 .as_ref()
-                .is_some_and(|queue| !queue.local_admission_available());
+                .is_some_and(|queue| !queue.local_admission_available_for(model_id));
             overflow_to_peers = local_busy
                 && !local_only
                 && !model_uses_offload
@@ -1337,7 +1337,7 @@ impl Router {
                             .map_err(worker_dispatch_error)?;
                     return Ok(((handle, stream, ReceiptVerification::Local), None));
                 };
-                let execution = match queue.admit(QueueCaller::Local) {
+                let execution = match queue.admit_model(QueueCaller::Local, &decision.model_id) {
                     Err(_) => return Err(RouterError::Worker(WorkerError::Capacity)),
                     Ok(Admission::Ready(permit)) => {
                         let (handle, stream) =
@@ -3120,7 +3120,7 @@ async fn prepare_inbound_relay<S>(
     bytes: Vec<u8>,
     expected_job_id: Option<[u8; 32]>,
     context: &InboundRelayContext,
-    admit_slot: impl FnOnce(&Arc<SlotQueue>, QueueCaller) -> Result<S, String>,
+    admit_slot: impl FnOnce(&Arc<SlotQueue>, QueueCaller, &str) -> Result<S, String>,
 ) -> Result<(S, SignedManifest<JobSpec>, String), String> {
     let job: SignedManifest<JobSpec> =
         serde_json::from_slice(&bytes).map_err(|e| format!("decode SignedManifest: {e}"))?;
@@ -3211,7 +3211,11 @@ async fn prepare_inbound_relay<S>(
     }
 
     let model_id = local_model.model_id.clone();
-    let slot = admit_slot(&context.slots, QueueCaller::Peer(delivering_peer))?;
+    let slot = admit_slot(
+        &context.slots,
+        QueueCaller::Peer(delivering_peer),
+        &model_id,
+    )?;
     context.replay_cache.admit(&job, manifest_hash).await?;
 
     Ok((slot, job, model_id))
@@ -3277,16 +3281,24 @@ const QUEUED_DEADLINE_REASON: &str = "busy: remote job deadline reached while qu
 
 /// v1 batch admission: a free slot right now, or an immediate busy refusal.
 /// The batch protocol has no channel to report queue progress.
-fn admit_batch_slot(slots: &Arc<SlotQueue>, caller: QueueCaller) -> Result<SlotPermit, String> {
+fn admit_batch_slot(
+    slots: &Arc<SlotQueue>,
+    caller: QueueCaller,
+    model: &str,
+) -> Result<SlotPermit, String> {
     slots
-        .try_acquire(caller)
+        .try_acquire_model(caller, model)
         .ok_or_else(|| "busy: max concurrent remote jobs reached".to_string())
 }
 
 /// v2 live admission: a free slot or a bounded place in line.
-fn admit_live_slot(slots: &Arc<SlotQueue>, caller: QueueCaller) -> Result<Admission, String> {
+fn admit_live_slot(
+    slots: &Arc<SlotQueue>,
+    caller: QueueCaller,
+    model: &str,
+) -> Result<Admission, String> {
     slots
-        .admit(caller)
+        .admit_model(caller, model)
         .map_err(|rejection| rejection.to_string())
 }
 

@@ -3160,6 +3160,46 @@ async fn local_dispatch_waits_in_fifo_order_and_reports_its_position() {
 }
 
 #[tokio::test]
+async fn a_profiled_model_dispatches_four_local_jobs_at_once_and_queues_the_fifth() {
+    let worker = HeldWorker::new();
+    let queue = one_slot_queue(SlotQueueConfig::default());
+    queue.set_model_slots(|model| (model == "qwen3-mini").then_some(4));
+    let router = queued_router(Arc::new(worker.clone()), Arc::clone(&queue)).await;
+    let decision = router.route("qwen3-mini", false).await;
+    assert!(matches!(decision.via, RouteVia::Local));
+    let client = NodeIdentity::generate();
+    let manifest = || inference_manifest(&client, &loaded_test_model_cid(), Some(4));
+
+    // Four local jobs start at once; each worker stream holds until released.
+    let mut held: Vec<JobStream> = Vec::new();
+    for _ in 0..4 {
+        let (_handle, stream, _) = router.execute(&decision, manifest()).await.unwrap();
+        held.push(stream);
+    }
+    assert_eq!(worker.calls(), 4, "four jobs must reach the worker together");
+
+    // The fifth waits in line instead of reaching the worker.
+    let (_fifth_handle, mut fifth, _) = router.execute(&decision, manifest()).await.unwrap();
+    assert_eq!(worker.calls(), 4, "the fifth job must wait for a slot");
+    assert_eq!(
+        queue_position_of(&next_job_event(&mut fifth).await),
+        Some((1, 1))
+    );
+    assert_eq!(queue.stats().queued, 1);
+
+    // Freeing one slot dispatches the fifth; polling its stream drives it.
+    drop(held.remove(0));
+    assert!(matches!(
+        next_job_event(&mut fifth).await,
+        JobEvent::Progress(progress) if progress.kind == queue::DISPATCHED_PROGRESS_KIND
+    ));
+    worker.release_one();
+    let _ = drain_to_final(&mut fifth).await;
+    assert_eq!(worker.calls(), 5, "the fifth job starts when a slot frees");
+    drop(held);
+}
+
+#[tokio::test]
 async fn a_full_local_queue_is_a_capacity_error() {
     let worker = HeldWorker::new();
     let queue = one_slot_queue(SlotQueueConfig {
@@ -4067,6 +4107,7 @@ async fn virtual_chat_prefers_warm_generation_then_tools_context_and_alias() {
                 backend: "llama.cpp",
                 kind,
                 trusted_circle_sharded: false,
+                parallel_slots: None,
                 loaded_since: std::time::SystemTime::now(),
             }]
         })
