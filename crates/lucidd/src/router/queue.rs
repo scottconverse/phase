@@ -188,11 +188,15 @@ pub enum Admission {
 }
 
 type RemoteLimit = Arc<dyn Fn() -> usize + Send + Sync>;
+/// Per-model concurrent-slot limit from `[[model_profiles]]`. `None` means the
+/// model has no profile and keeps the global `max_active_slots` rule.
+type ModelSlotLimit = Arc<dyn Fn(&str) -> Option<usize> + Send + Sync>;
 
 /// The shared slot table and waiting line. See the module docs.
 pub struct SlotQueue {
     config: SlotQueueConfig,
     remote_limit: RemoteLimit,
+    model_slots: std::sync::OnceLock<ModelSlotLimit>,
     state: Mutex<QueueState>,
     preempt_notify: tokio::sync::Notify,
 }
@@ -223,24 +227,52 @@ struct QueueState {
     /// Active higher-tier callers awaiting public preemption; while non-zero,
     /// `promote_eligible_locked` never promotes queued PublicPool waiters.
     preempt_waiters: usize,
+    /// Active executions per model key (empty key = unkeyed caller). Only
+    /// consulted for models with a launch profile, whose limit replaces the
+    /// global `max_active_slots` check.
+    active_by_model: HashMap<String, usize>,
 }
 
 struct Waiter {
     id: u64,
     caller: QueueCaller,
+    model: String,
     grant: oneshot::Sender<SlotPermit>,
     status: watch::Sender<QueueStatus>,
 }
 
 impl QueueState {
-    fn can_activate(&self, caller: QueueCaller, max_active: usize, remote_limit: usize) -> bool {
-        !self.exclusive
-            && self.active_total < max_active
-            && (!caller.is_remote() || self.active_remote < remote_limit)
+    fn can_activate(
+        &self,
+        caller: QueueCaller,
+        model: &str,
+        model_limit: Option<usize>,
+        max_active: usize,
+        remote_limit: usize,
+    ) -> bool {
+        // A profiled model gets its own slot count (its llama-server runs
+        // `--parallel N`); every other model keeps the global cap, so its
+        // behaviour is byte-for-byte what it was before profiles existed.
+        let slots_ok = match model_limit {
+            Some(limit) => self.active_for_model(model) < limit,
+            None => self.active_total < max_active,
+        };
+        !self.exclusive && slots_ok && (!caller.is_remote() || self.active_remote < remote_limit)
     }
 
-    fn activate(&mut self, caller: QueueCaller) -> Option<(u64, watch::Receiver<bool>)> {
+    fn active_for_model(&self, model: &str) -> usize {
+        self.active_by_model.get(model).copied().unwrap_or(0)
+    }
+
+    fn activate(
+        &mut self,
+        caller: QueueCaller,
+        model: &str,
+    ) -> Option<(u64, watch::Receiver<bool>)> {
         self.active_total += 1;
+        if !model.is_empty() {
+            *self.active_by_model.entry(model.to_string()).or_default() += 1;
+        }
         if caller.is_remote() {
             self.active_remote += 1;
         }
@@ -258,6 +290,14 @@ impl QueueState {
     fn deactivate(&mut self, permit: &SlotPermit) {
         debug_assert!(self.active_total > 0, "slot permit underflow");
         self.active_total = self.active_total.saturating_sub(1);
+        if !permit.model.is_empty() {
+            if let Some(count) = self.active_by_model.get_mut(&permit.model) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    self.active_by_model.remove(&permit.model);
+                }
+            }
+        }
         if permit.remote {
             debug_assert!(self.active_remote > 0, "remote slot permit underflow");
             self.active_remote = self.active_remote.saturating_sub(1);
@@ -326,9 +366,23 @@ impl SlotQueue {
         Arc::new(Self {
             config,
             remote_limit: Arc::new(remote_limit),
+            model_slots: std::sync::OnceLock::new(),
             state: Mutex::new(QueueState::default()),
             preempt_notify: tokio::sync::Notify::new(),
         })
+    }
+
+    /// Attach the per-model slot resolver (from `[[model_profiles]]`). Called
+    /// once at startup, before the queue admits anything.
+    pub fn set_model_slots(
+        &self,
+        limit: impl Fn(&str) -> Option<usize> + Send + Sync + 'static,
+    ) {
+        let _ = self.model_slots.set(Arc::new(limit));
+    }
+
+    fn model_limit(&self, model: &str) -> Option<usize> {
+        self.model_slots.get().and_then(|limit| limit(model))
     }
 
     /// A queue whose remote ceiling follows the live policy.
@@ -360,12 +414,28 @@ impl SlotQueue {
     /// non-queueing callers. A higher tier can request public cancellation,
     /// but must retry to acquire a slot if it does not wait with a ticket.
     pub fn try_acquire(self: &Arc<Self>, caller: QueueCaller) -> Option<SlotPermit> {
+        self.try_acquire_model(caller, "")
+    }
+
+    /// [`Self::try_acquire`] for one model, honouring its launch profile's
+    /// `parallel_slots` when it has one.
+    pub fn try_acquire_model(
+        self: &Arc<Self>,
+        caller: QueueCaller,
+        model: &str,
+    ) -> Option<SlotPermit> {
         let mut state = self.lock_state();
         self.promote_eligible_locked(&mut state, caller.priority());
         let remote_limit = self.remote_limit();
         let permit = state
-            .can_activate(caller, self.config.max_active_slots, remote_limit)
-            .then(|| self.permit(&mut state, caller));
+            .can_activate(
+                caller,
+                model,
+                self.model_limit(model),
+                self.config.max_active_slots,
+                remote_limit,
+            )
+            .then(|| self.permit(&mut state, caller, model));
         self.promote_locked(&mut state);
         if permit.is_none() {
             self.signal_preemption_locked(&state, Some(caller));
@@ -383,7 +453,13 @@ impl SlotQueue {
         let mut state = self.lock_state();
         self.promote_eligible_locked(&mut state, caller.priority());
         if state.active_total != 0
-            || !state.can_activate(caller, self.config.max_active_slots, self.remote_limit())
+            || !state.can_activate(
+                caller,
+                "",
+                None,
+                self.config.max_active_slots,
+                self.remote_limit(),
+            )
         {
             self.promote_locked(&mut state);
             // An exclusive caller needs every public lease to finish, not
@@ -397,7 +473,7 @@ impl SlotQueue {
             }
             return None;
         }
-        let mut permit = self.permit(&mut state, caller);
+        let mut permit = self.permit(&mut state, caller, "");
         state.exclusive = true;
         permit.exclusive = true;
         Some(permit)
@@ -488,8 +564,18 @@ impl SlotQueue {
     /// [`QueueCaller::Local`] path of [`Self::admit`] so the router can hand
     /// the job to an authorized peer instead of answering busy.
     pub fn local_admission_available(&self) -> bool {
+        self.local_admission_available_for("")
+    }
+
+    /// [`Self::local_admission_available`] for one model, honouring its
+    /// launch profile's `parallel_slots` when it has one.
+    pub fn local_admission_available_for(&self, model: &str) -> bool {
         let state = self.lock_state();
-        if state.active_total < self.config.max_active_slots {
+        let has_slot = match self.model_limit(model) {
+            Some(limit) => state.active_for_model(model) < limit,
+            None => state.active_total < self.config.max_active_slots,
+        };
+        if has_slot {
             return true;
         }
         state.waiters.len() < self.config.max_queue_depth
@@ -500,7 +586,18 @@ impl SlotQueue {
     /// caller's share of it is full, or for a remote caller while the remote
     /// ceiling is `0`.
     pub fn admit(self: &Arc<Self>, caller: QueueCaller) -> Result<Admission, QueueRejection> {
-        self.admit_inner(caller, true)
+        self.admit_inner(caller, true, "")
+    }
+
+    /// [`Self::admit`] for one model, honouring its launch profile's
+    /// `parallel_slots` when it has one. A model without a profile keeps the
+    /// global `max_active_slots` rule unchanged.
+    pub fn admit_model(
+        self: &Arc<Self>,
+        caller: QueueCaller,
+        model: &str,
+    ) -> Result<Admission, QueueRejection> {
+        self.admit_inner(caller, true, model)
     }
 
     /// Legacy batch calls normally refuse rather than queue (the wire
@@ -508,13 +605,23 @@ impl SlotQueue {
     /// wait when active public work can release sufficient capacity; it
     /// then receives the same ordered handoff as live calls.
     pub fn admit_batch(self: &Arc<Self>, caller: QueueCaller) -> Result<Admission, QueueRejection> {
-        self.admit_inner(caller, false)
+        self.admit_batch_model(caller, "")
+    }
+
+    /// [`Self::admit_batch`] for one model, honouring its launch profile.
+    pub fn admit_batch_model(
+        self: &Arc<Self>,
+        caller: QueueCaller,
+        model: &str,
+    ) -> Result<Admission, QueueRejection> {
+        self.admit_inner(caller, false, model)
     }
 
     fn admit_inner(
         self: &Arc<Self>,
         caller: QueueCaller,
         allow_general_queue: bool,
+        model: &str,
     ) -> Result<Admission, QueueRejection> {
         let mut state = self.lock_state();
         let remote_limit = self.remote_limit();
@@ -526,8 +633,14 @@ impl SlotQueue {
         // Earlier waiters of the same or higher tier that became eligible
         // (for example on a policy reload) go first.
         self.promote_eligible_locked(&mut state, caller.priority());
-        if state.can_activate(caller, self.config.max_active_slots, remote_limit) {
-            let permit = self.permit(&mut state, caller);
+        if state.can_activate(
+            caller,
+            model,
+            self.model_limit(model),
+            self.config.max_active_slots,
+            remote_limit,
+        ) {
+            let permit = self.permit(&mut state, caller, model);
             self.promote_locked(&mut state);
             return Ok(Admission::Ready(permit));
         }
@@ -589,6 +702,7 @@ impl SlotQueue {
             Waiter {
                 id,
                 caller,
+                model: model.to_string(),
                 grant: grant_tx,
                 status: status_tx,
             },
@@ -633,12 +747,18 @@ impl SlotQueue {
             .saturating_sub(self.config.max_queued_local)
     }
 
-    fn permit(self: &Arc<Self>, state: &mut QueueState, caller: QueueCaller) -> SlotPermit {
+    fn permit(
+        self: &Arc<Self>,
+        state: &mut QueueState,
+        caller: QueueCaller,
+        model: &str,
+    ) -> SlotPermit {
         SlotPermit {
             queue: Some(Arc::clone(self)),
             remote: caller.is_remote(),
+            model: model.to_string(),
             exclusive: false,
-            public_lease: state.activate(caller),
+            public_lease: state.activate(caller, model),
         }
     }
 
@@ -668,12 +788,18 @@ impl SlotQueue {
             .position(|waiter| {
                 waiter.caller.priority() <= through_priority
                     && (!waiter.caller.is_public() || state.preempt_waiters == 0)
-                    && state.can_activate(waiter.caller, max_active, remote_limit)
+                    && state.can_activate(
+                        waiter.caller,
+                        &waiter.model,
+                        self.model_limit(&waiter.model),
+                        max_active,
+                        remote_limit,
+                    )
             })
             .and_then(|index| state.waiters.remove(index))
         {
             state.release_queued(waiter.caller);
-            let permit = self.permit(state, waiter.caller);
+            let permit = self.permit(state, waiter.caller, &waiter.model);
             if let Err(mut returned) = waiter.grant.send(permit) {
                 // The waiter went away between being chosen and the handoff.
                 // Undo the activation here, under the lock (dropping an armed
@@ -742,6 +868,8 @@ impl SlotQueue {
 pub struct SlotPermit {
     queue: Option<Arc<SlotQueue>>,
     remote: bool,
+    /// Model key this permit was taken for (per-profile slot counting).
+    model: String,
     exclusive: bool,
     public_lease: Option<(u64, watch::Receiver<bool>)>,
 }
@@ -1364,6 +1492,38 @@ mod tests {
             queue.admit(QueueCaller::Peer(peer)).err(),
             Some(QueueRejection::CallerLimit)
         );
+    }
+
+    #[test]
+    fn a_profiled_model_runs_parallel_slots_and_others_keep_the_old_limit() {
+        let queue = one_slot();
+        queue.set_model_slots(|model| (model == "many-users").then_some(4));
+        let mut permits: Vec<SlotPermit> = (0..4)
+            .map(|_| ready(queue.admit_model(QueueCaller::Local, "many-users")))
+            .collect();
+        assert_eq!(queue.stats().active_slots, 4);
+        assert!(queue.local_admission_available_for("many-users"));
+        let mut late = queued(queue.admit_model(QueueCaller::Local, "many-users"));
+        assert_eq!(queue.stats().queued, 1);
+
+        // Freeing one profiled slot hands it to that model's waiter.
+        drop(permits.remove(0));
+        let granted = futures::executor::block_on(late.granted()).expect("fifth job starts");
+        assert_eq!(queue.stats().active_slots, 4);
+        assert_eq!(queue.stats().queued, 0);
+        drop(granted);
+        assert_eq!(queue.stats().active_slots, 3);
+
+        // A model without a profile keeps the historical single global slot.
+        let other = one_slot();
+        let _running = ready(other.admit_model(QueueCaller::Local, "single-slot"));
+        assert!(other
+            .try_acquire_model(QueueCaller::Local, "single-slot")
+            .is_none());
+        assert!(matches!(
+            other.admit_model(QueueCaller::Local, "single-slot"),
+            Ok(Admission::Queued(_)),
+        ));
     }
 
     #[test]

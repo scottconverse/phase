@@ -2683,6 +2683,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     rpc_peer_offload,
                     tensor_split: effective_tensor_split.clone(),
                     kv_cache_q8: cli.llama_kv_cache_q8,
+                    model_profiles: Some(lucidd::worker_llama::ModelProfileResolver::new({
+                        let store = node_config_store.clone();
+                        let registry = registry.clone();
+                        // `node.toml` is read once at startup, so a profile
+                        // change takes effect on the next daemon start.
+                        move |key: &str| {
+                            let profiles = store.snapshot().model_profiles;
+                            let caps = registry.local_models();
+                            let alias = caps
+                                .iter()
+                                .find(|caps| caps.model_cid.to_hex() == key)
+                                .map(|caps| caps.model_id.clone());
+                            lucidd::node_config::select_model_profile(&profiles, key, |_| {
+                                alias.clone()
+                            })
+                            .cloned()
+                        }
+                    })),
                     cluster_quorum: cluster_quorum.clone(),
                     slice_hydration: Some(lucidd::worker_llama::SliceHydrationContext {
                         cache_dir: cli
@@ -2847,6 +2865,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 policy.clone(),
             )
         });
+
+    // A model with a `[[model_profiles]]` entry runs one llama-server with
+    // `parallel_slots` slots, so the shared queue lets that many local (and
+    // relay) jobs run at once for it. Every other model keeps the global cap.
+    if let Some(queue) = slot_queue.as_ref() {
+        let store = node_config_store.clone();
+        let registry = registry.clone();
+        queue.set_model_slots(move |model: &str| {
+            let profiles = store.snapshot().model_profiles;
+            let caps = registry.local_models();
+            let alias = caps
+                .iter()
+                .find(|caps| caps.model_cid.to_hex() == model)
+                .map(|caps| caps.model_id.clone());
+            lucidd::node_config::select_model_profile(&profiles, model, |_| alias.clone())
+                .map(|profile| profile.parallel_slots as usize)
+        });
+    }
 
     // Metadata-only Activity Monitor telemetry shared across local HTTP calls
     // and inbound Trusted Circle relay jobs. Never records prompts or PeerIds.

@@ -428,6 +428,7 @@ fn resident_models_of(inner: &Inner) -> Vec<ResidentModelInfo> {
             kind: ResidentModelKind::Generation,
             // This adapter never offloads layers to other machines.
             trusted_circle_sharded: false,
+            parallel_slots: None,
             loaded_since: ready.since,
         }],
         _ => Vec::new(),
