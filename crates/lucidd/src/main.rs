@@ -1969,9 +1969,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         move |key: &str| {
                             let profiles = store.snapshot().model_profiles;
                             let caps = registry.local_models();
+                            // The worker keys loads by content id; `/api/tags`
+                            // shows the registered display name (lower-case,
+                            // `:latest`). Resolve either back to the profile.
+                            let wanted = lucidd::node_config::normalize_model_name(key);
                             let alias = caps
                                 .iter()
-                                .find(|caps| caps.model_cid.to_hex() == key)
+                                .find(|caps| {
+                                    caps.model_cid.to_hex() == key
+                                        || lucidd::node_config::normalize_model_name(&caps.model_id)
+                                            == wanted
+                                })
                                 .map(|caps| caps.model_id.clone());
                             lucidd::node_config::select_model_profile(&profiles, key, |_| {
                                 alias.clone()
@@ -2098,9 +2106,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         queue.set_model_slots(move |model: &str| {
             let profiles = store.snapshot().model_profiles;
             let caps = registry.local_models();
+            // The queue admits by the name the client asked for (a cid, or a
+            // lower-case tagged alias). Resolve it to the registered display
+            // name so a mixed-case `node.toml` profile still applies.
+            let wanted = lucidd::node_config::normalize_model_name(model);
             let alias = caps
                 .iter()
-                .find(|caps| caps.model_cid.to_hex() == model)
+                .find(|caps| {
+                    caps.model_cid.to_hex() == model
+                        || lucidd::node_config::normalize_model_name(&caps.model_id) == wanted
+                })
                 .map(|caps| caps.model_id.clone());
             lucidd::node_config::select_model_profile(&profiles, model, |_| alias.clone())
                 .map(|profile| profile.parallel_slots as usize)

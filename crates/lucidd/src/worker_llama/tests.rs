@@ -996,6 +996,64 @@ fn spawn_command_applies_every_profile_flag_and_keeps_security_flags() {
         .all(|arg| !arg.contains(key.as_str())));
 }
 
+/// The router hands the worker a content id; the profile is written with the
+/// mixed-case `node.toml` name while the registry shows a lower-case tagged
+/// alias. The resolver must still find the profile, and its `parallel_slots`
+/// must reach the llama-server argv.
+#[test]
+fn router_key_resolves_to_profile_argv_parallel_slots() {
+    let cid = "cd".repeat(32);
+    let registry_model_id = "qwen4-35b-a3b-ud-q3_k_xl:latest";
+    let profiles = vec![ModelLaunchProfile {
+        model: "Qwen4-35B-A3B-UD-Q3_K_XL".to_string(),
+        parallel_slots: 8,
+        ctx_per_slot: 4096,
+        n_cpu_moe: None,
+        lazy_table: false,
+        moe_cache_mib: None,
+        threads: None,
+        batch: None,
+        reasoning: None,
+        keep_loaded: false,
+        kv_q8: false,
+        gpu_reserve_mib: crate::node_config::DEFAULT_GPU_RESERVE_MIB,
+        ram_reserve_gib: crate::node_config::DEFAULT_RAM_RESERVE_GIB,
+    }];
+    let resolver = ModelProfileResolver::new({
+        let profiles = profiles.clone();
+        let cid = cid.clone();
+        move |key: &str| {
+            let alias = (key == cid).then(|| registry_model_id.to_string());
+            crate::node_config::select_model_profile(&profiles, key, |_| alias.clone()).cloned()
+        }
+    });
+    let selected = resolver
+        .lookup(&cid)
+        .expect("the content id the router sends resolves to the profile");
+
+    let key = LlamaApiKey::generate().expect("key");
+    let cmd = llama_server_command(
+        test_llama_binary(),
+        Path::new("/models/m.gguf"),
+        18080,
+        &key,
+        0,
+        4096,
+        &[],
+        false,
+        &[],
+        None,
+        false,
+        Some(&selected),
+    )
+    .expect("command builds");
+    let joined = command_args(&cmd).join(" ");
+    assert!(
+        joined.contains("--ctx-size 32768 --parallel 8"),
+        "profile slots must reach the argv: {joined}"
+    );
+}
+
 #[test]
 fn spawn_command_quantizes_the_kv_cache_only_when_asked() {
     let key = LlamaApiKey::generate().expect("key");

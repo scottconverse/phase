@@ -2082,17 +2082,18 @@ pub fn local_model_offer_for_gguf(
     path: Option<&std::path::Path>,
     size_bytes: u64,
 ) -> LocalModelOffer {
-    let profile = model_id
-        .and_then(|model_id| node_cfg.model_profiles.iter().find(|p| p.model == model_id))
-        .or_else(|| {
-            let stem = path
-                .and_then(|path| path.file_stem())
-                .and_then(|s| s.to_str())?;
-            node_cfg
-                .model_profiles
-                .iter()
-                .find(|profile| profile.model == stem)
-        });
+    // Match with the shared resolver: the import key may be the registered
+    // display name (lower-case, `:latest`) while the profile was written with
+    // the GGUF file stem's mixed case, or vice versa.
+    let stem = path
+        .and_then(|path| path.file_stem())
+        .and_then(|s| s.to_str());
+    let profile = model_id.or(stem).and_then(|key| {
+        let alias = if model_id == Some(key) { stem } else { None };
+        crate::node_config::select_model_profile(&node_cfg.model_profiles, key, |_| {
+            alias.map(str::to_owned)
+        })
+    });
     let Some(profile) = profile else {
         return local_model_offer_formula(hardware, node_cfg, size_bytes);
     };

@@ -233,20 +233,43 @@ impl ModelLaunchProfile {
     }
 }
 
+/// Normalise a model name for launch-profile matching: trim surrounding
+/// whitespace, ASCII lower-case, and drop one trailing `:latest`. `/api/tags`
+/// lists models as lower-case tagged names (`qwen4-...:latest`) while
+/// `node.toml` profiles and GGUF file stems keep their original case and no
+/// tag, so every profile lookup compares these normalised forms.
+pub fn normalize_model_name(name: &str) -> String {
+    let trimmed = name.trim().to_ascii_lowercase();
+    match trimmed.strip_suffix(":latest") {
+        Some(stem) => stem.to_string(),
+        None => trimmed,
+    }
+}
+
 /// Select the launch profile for `key`, which may be the name LUCID shows or
-/// the content id. `alias_for_cid` maps a content id back to the display
-/// alias so a profile written with the display name still matches a request
-/// that arrives keyed by content id (the worker only ever sees the cid).
+/// the content id. `alias_for_key` maps a key back to the registered display
+/// name (or GGUF file stem) so a profile written with the display name still
+/// matches a request that arrives keyed by content id or a lower-case tagged
+/// alias (the worker only ever sees the cid).
+///
+/// Both sides are compared with [`normalize_model_name`], so
+/// `"Qwen4-35B-A3B-UD-Q3_K_XL"`, `"qwen4-35b-a3b-ud-q3_k_xl"` and
+/// `"qwen4-35b-a3b-ud-q3_k_xl:latest"` are the same model. Everything else
+/// keeps the historical exact-name behaviour.
 pub fn select_model_profile<'a>(
     profiles: &'a [ModelLaunchProfile],
     key: &str,
-    alias_for_cid: impl Fn(&str) -> Option<String>,
+    alias_for_key: impl Fn(&str) -> Option<String>,
 ) -> Option<&'a ModelLaunchProfile> {
-    if let Some(profile) = profiles.iter().find(|profile| profile.model == key) {
-        return Some(profile);
-    }
-    let alias = alias_for_cid(key)?;
-    profiles.iter().find(|profile| profile.model == alias)
+    let wanted = normalize_model_name(key);
+    let alias = alias_for_key(key)
+        .as_deref()
+        .map(normalize_model_name)
+        .filter(|alias| *alias != wanted);
+    profiles.iter().find(|profile| {
+        let name = normalize_model_name(&profile.model);
+        name == wanted || alias.as_deref() == Some(name.as_str())
+    })
 }
 
 /// A local model file explicitly approved by the user for serving.
@@ -974,9 +997,9 @@ ram_reserve_gib = 8
     }
 
     #[test]
-    fn select_model_profile_matches_display_name_or_content_id() {
+    fn select_model_profile_matches_normalised_names_alias_and_content_id() {
         let mut profile = ModelLaunchProfile {
-            model: "Qwen4-35B".to_string(),
+            model: "Qwen4-35B-A3B-UD-Q3_K_XL".to_string(),
             parallel_slots: 8,
             ctx_per_slot: 8192,
             n_cpu_moe: Some(99),
@@ -992,20 +1015,39 @@ ram_reserve_gib = 8
         };
         let profiles = vec![profile.clone()];
         let cid = "ab".repeat(32);
+        // The exact node.toml name still matches.
         assert_eq!(
-            select_model_profile(&profiles, "Qwen4-35B", |_| None),
+            select_model_profile(&profiles, "Qwen4-35B-A3B-UD-Q3_K_XL", |_| None),
             Some(&profile)
         );
+        // A lower-case / tagged alias from /api/tags matches directly.
+        for key in [
+            "qwen4-35b-a3b-ud-q3_k_xl",
+            "qwen4-35b-a3b-ud-q3_k_xl:latest",
+        ] {
+            assert_eq!(
+                select_model_profile(&profiles, key, |_| None),
+                Some(&profile),
+                "{key}"
+            );
+        }
+        // A content-id key matches through its registry entry's model_id.
         assert_eq!(
             select_model_profile(&profiles, &cid, |key| {
-                (key == cid).then(|| "Qwen4-35B".to_string())
+                (key == cid).then(|| "qwen4-35b-a3b-ud-q3_k_xl:latest".to_string())
             }),
             Some(&profile)
         );
-        assert!(select_model_profile(&profiles, "other", |_| None).is_none());
+        // A different shard/size variant and an unrelated model do not match.
+        for key in ["qwen4-35b-a3b-ud-q3_k_xl-00001-of-00002", "other"] {
+            assert!(
+                select_model_profile(&profiles, key, |_| None).is_none(),
+                "{key}"
+            );
+        }
         profile.parallel_slots = 2;
         assert_ne!(
-            select_model_profile(&profiles, "Qwen4-35B", |_| None),
+            select_model_profile(&profiles, "Qwen4-35B-A3B-UD-Q3_K_XL", |_| None),
             Some(&profile)
         );
     }
