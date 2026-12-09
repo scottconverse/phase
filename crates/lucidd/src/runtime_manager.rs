@@ -1259,10 +1259,17 @@ fn probe_hardware_blocking(llama_server: Option<&Path>) -> HardwareCapability {
         detect_gpu_blocking(&os, &arch, llama_server);
     let device_name = detect_device_name_blocking(&os);
     let free_disk_bytes = detect_free_disk_bytes_blocking();
+    // On Linux an APU reports shared system memory as VRAM; never budget more
+    // than 75% of RAM (the Metal unified-memory limit) for a Vulkan device.
+    let profile_vram_bytes = if os == "linux" && gpu_backend == "vulkan" && total_memory_bytes > 0 {
+        gpu_vram_bytes.map(|v| v.min((total_memory_bytes as f64 * 0.75) as u64))
+    } else {
+        gpu_vram_bytes
+    };
     let profile = evaluate_contribution_profile(
         &gpu_backend,
         total_memory_bytes,
-        gpu_vram_bytes,
+        profile_vram_bytes,
         free_disk_bytes,
     );
 
@@ -1580,6 +1587,15 @@ fn summarize_llama_devices(
     ))
 }
 
+/// Linux fallback when nvidia-smi finds nothing: the managed llama-server's
+/// device list, if a binary is given and it lists a GPU.
+fn linux_llama_gpu_summary(
+    llama_server: Option<&Path>,
+) -> Option<(String, Option<String>, Option<u64>, u32)> {
+    let devices = llama_list_devices_cached(llama_server?)?;
+    summarize_llama_devices(&devices)
+}
+
 /// `(backend, first GPU name, its VRAM, GPU device count)`.
 fn detect_gpu_blocking(
     os: &str,
@@ -1634,6 +1650,11 @@ fn detect_gpu_blocking(
                     }
                 }
             }
+        }
+        // No NVIDIA GPU: AMD/Intel GPUs (including APUs) are visible only
+        // through the managed llama-server's Vulkan device list.
+        if let Some(summary) = linux_llama_gpu_summary(llama_server) {
+            return summary;
         }
     }
 
@@ -2424,6 +2445,25 @@ mod tests {
         assert_eq!(name, "AMD Radeon 780M Graphics");
         assert_eq!(vram, None);
         assert_eq!(devices, 1);
+    }
+
+    #[test]
+    fn linux_amd_apu_vulkan_device_is_summarized() {
+        let output = "Available devices:
+  Vulkan0: AMD Radeon 780M Graphics (RADV PHOENIX) (17999 MiB, 17674 MiB free)
+";
+        let (backend, name, vram, count) =
+            summarize_llama_devices(&parse_llama_list_devices(output)).unwrap();
+        assert_eq!(backend, "vulkan");
+        assert_eq!(
+            name.as_deref(),
+            Some("AMD Radeon 780M Graphics (RADV PHOENIX)")
+        );
+        assert_eq!(vram, Some(17999 * 1024 * 1024));
+        assert_eq!(count, 1);
+        let p = evaluate_contribution_profile("vulkan", 32 * GIB, vram, 500 * GIB);
+        assert!(p.can_contribute);
+        assert!(p.max_memory_budget_bytes <= 17999 * 1024 * 1024);
     }
 
     #[test]
