@@ -612,6 +612,69 @@ async fn advertise_emits_exactly_one_put() {
 }
 
 #[tokio::test]
+async fn refused_serve_model_is_not_advertised_until_the_policy_allows_it() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let identity = NodeIdentity::generate();
+    let transport = Arc::new(MockTransport::default());
+    let registry = ModelRegistry::new(identity, transport.clone() as _);
+
+    let allow = Arc::new(AtomicBool::new(false));
+    {
+        let allow = Arc::clone(&allow);
+        registry.set_serve_policy(Arc::new(move |_model_id: &str| {
+            if allow.load(Ordering::SeqCst) {
+                None
+            } else {
+                Some("policy.toml".to_string())
+            }
+        }));
+    }
+
+    let caps = sample_caps();
+    let key = caps.model_cid.dht_key();
+    registry.advertise_loaded(caps.clone()).await.unwrap();
+    assert_eq!(
+        transport.put_count_with_key(&key),
+        0,
+        "a model the serve policy refuses must not be advertised"
+    );
+    // It stays loaded so this node's own requests still route to it.
+    assert!(registry
+        .local_models_async()
+        .await
+        .iter()
+        .any(|loaded| loaded.model_cid == caps.model_cid));
+
+    // The provide API allowing the model re-advertises it.
+    allow.store(true, Ordering::SeqCst);
+    registry.reapply_serve_policy().await;
+    assert_eq!(
+        transport.put_count_with_key(&key),
+        1,
+        "the newly allowed model is advertised"
+    );
+
+    // Refusing it again withdraws the advertisement.
+    allow.store(false, Ordering::SeqCst);
+    registry.reapply_serve_policy().await;
+    assert!(
+        registry
+            .local_models_async()
+            .await
+            .iter()
+            .any(|loaded| loaded.model_cid == caps.model_cid),
+        "withdrawal stops advertising but keeps the model loaded locally"
+    );
+    assert!(registry
+        .refresh_tasks
+        .lock()
+        .await
+        .get(&caps.model_cid)
+        .is_none());
+}
+
+#[tokio::test]
 async fn local_models_reflects_advertise_and_withdraw() {
     let identity = NodeIdentity::generate();
     let transport = Arc::new(MockTransport::default());

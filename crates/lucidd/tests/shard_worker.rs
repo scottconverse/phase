@@ -63,6 +63,7 @@ async fn start_loopback_node(identity: NodeIdentity) -> (Arc<Discovery>, Multiad
         capabilities: PeerCapabilities::default(),
         listen_addr: "/ip4/127.0.0.1/tcp/0".to_string(),
         bootstrap_peers: Vec::new(),
+        max_inbound_streams_per_peer: phase_net::discovery::MAX_INBOUND_STREAMS_PER_PEER,
     })
     .expect("create discovery");
     disc.listen("/ip4/127.0.0.1/tcp/0")
@@ -139,6 +140,7 @@ async fn three_node_trusted_circle_pipeline_executes_and_enforces_authz_and_poli
             capabilities: PeerCapabilities::default(),
             listen_addr: "/ip4/127.0.0.1/tcp/0".to_string(),
             bootstrap_peers: vec![addr_m1.to_string(), addr_5060.to_string()],
+            max_inbound_streams_per_peer: phase_net::discovery::MAX_INBOUND_STREAMS_PER_PEER,
         })
         .expect("create coordinator discovery"),
     );
@@ -291,6 +293,7 @@ async fn three_node_trusted_circle_pipeline_executes_and_enforces_authz_and_poli
             capabilities: PeerCapabilities::default(),
             listen_addr: "/ip4/127.0.0.1/tcp/0".to_string(),
             bootstrap_peers: vec![addr_m1.to_string()],
+            max_inbound_streams_per_peer: phase_net::discovery::MAX_INBOUND_STREAMS_PER_PEER,
         })
         .expect("create intruder discovery"),
     );

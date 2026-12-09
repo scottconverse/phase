@@ -369,7 +369,10 @@ pub fn make_inbound_shard_stage_handler(
             }
 
             // 3. Enforce operator policy (manual pause, battery, thermal, model allowlist).
-            match policy.should_serve(&envelope.signed_plan.plan.model_alias, 0) {
+            match policy.should_serve(
+                &envelope.signed_plan.plan.model_alias,
+                policy.remote_jobs_in_flight(),
+            ) {
                 PolicyDecision::Allow => {}
                 PolicyDecision::Pause { reason } => {
                     return reject(format!("node policy paused shard execution: {reason:?}"));
@@ -395,6 +398,8 @@ pub fn make_inbound_shard_stage_handler(
             }
 
             // 5. Execute the assigned layer slice and commit exact wire bytes.
+            //    Hold the in-flight remote-job guard for the execution only.
+            let _remote_job = policy.begin_remote_job();
             let input_commitment_hex = sha256_hex(&request.input_payload);
             let ctx =
                 ShardStageContext::from_plan_stage(&envelope.signed_plan, stage, &envelope.job_id);

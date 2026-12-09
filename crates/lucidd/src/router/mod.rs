@@ -4453,6 +4453,12 @@ async fn prepare_inbound_relay<S>(
     if tier == PeerTier::PublicPool && !crate::registry::public_text_capabilities(local_model) {
         return Err("public donation requires a text-generation backend".into());
     }
+    if let PolicyDecision::Pause { reason } = context.policy.should_serve(
+        &local_model.model_id,
+        context.policy.remote_jobs_in_flight(),
+    ) {
+        return Err(remote_admission_refusal(&reason));
+    }
     if tier == PeerTier::PublicPool
         && !public_model_approved(
             context,
@@ -4608,6 +4614,17 @@ fn inbound_policy_allows(
     Ok(())
 }
 
+/// Refusal reason for an inbound job refused at admission. A full remote
+/// concurrency ceiling is a transient "try later" condition, so it is reported
+/// as busy (the requesting side retries elsewhere); the other policy pauses
+/// read as themselves.
+fn remote_admission_refusal(reason: &PauseReason) -> String {
+    match reason {
+        PauseReason::ConcurrencyLimit => "busy: concurrency limit reached".to_string(),
+        other => pause_reason_string(other),
+    }
+}
+
 /// Prefix for refusals decided by operator policy after a queue wait, so
 /// the requester records them as policy refusals, not transport faults.
 const POLICY_REFUSAL_PREFIX: &str = "policy: ";
@@ -4649,6 +4666,15 @@ fn recheck_queued_inbound(
     if matches!(&job.payload, JobSpec::Inference(spec) if spec.max_tokens.is_none_or(|n| n == 0 || n > context.policy.config().remote_max_tokens_ceiling()))
     {
         return Err("policy: remote max_tokens ceiling changed".into());
+    }
+    if let PolicyDecision::Pause { reason } = context
+        .policy
+        .should_serve(model_id, context.policy.remote_jobs_in_flight())
+    {
+        return Err(format!(
+            "{POLICY_REFUSAL_PREFIX}{}",
+            pause_reason_string(&reason)
+        ));
     }
     if holding_slot && !context.slots.remote_dispatch_allowed() {
         return Err(queue::REMOTE_CLOSED_REASON.to_string());
@@ -5087,6 +5113,12 @@ fn make_inbound_relay_stream_handler_with_context(
                     return;
                 }
             }
+            // The job now holds an execution slot and has passed the final
+            // pre-dispatch policy check: count it as an in-flight remote job
+            // for the concurrency ceiling until the stream ends. The guard is
+            // taken after the recheck above so a queued job never counts
+            // itself against the ceiling.
+            let _remote_job = context.policy.begin_remote_job();
 
             // Keep the usual rejection behavior for fast dispatch failures.
             // If cold loading takes longer, accept once and then send progress
@@ -5561,6 +5593,9 @@ fn make_inbound_relay_handler_with_context_and_timeout(
                     }
                 };
                 recheck_queued_inbound(&context, &job, delivering_peer, &model_id, tier, true)?;
+                // Counted as an in-flight remote job until the batch response
+                // is encoded (the guard rides in the returned tuple).
+                let remote_job = context.policy.begin_remote_job();
                 let route_label = context.route_label(tier);
                 let telemetry_guard = context.telemetry.as_ref().map(|tracker| {
                     let guard = tracker.begin(if tier == PeerTier::PublicPool { "public" } else { "circle" }, &model_id);
@@ -5582,17 +5617,26 @@ fn make_inbound_relay_handler_with_context_and_timeout(
                         return Err(if tier == PeerTier::PublicPool { "public inference dispatch failed".into() } else { format!("local worker dispatch failed: {error}") });
                     }
                 };
-                Ok((permit, handle, stream, telemetry_guard, tier, public_admission))
+                Ok((
+                    permit,
+                    remote_job,
+                    handle,
+                    stream,
+                    telemetry_guard,
+                    tier,
+                    public_admission,
+                ))
             })
             .await;
             let execution = match execution {
                 Ok(execution) => execution,
                 Err(_) => Err("remote batch job deadline reached before dispatch".to_string()),
             };
-            // Keep the shared validator's permit alive through the entire v1
-            // batch drain and receipt/response encoding, matching the legacy
-            // handler's semaphore lifetime.
-            let (permit, handle, mut stream, telemetry_guard, tier, public_admission) =
+            // Keep the shared validator's permit (and the in-flight remote-job
+            // guard) alive through the entire v1 batch drain and
+            // receipt/response encoding, matching the legacy handler's
+            // semaphore lifetime.
+            let (permit, _remote_job, handle, mut stream, telemetry_guard, tier, public_admission) =
                 match execution {
                     Ok(execution) => execution,
                     Err(reason) => {

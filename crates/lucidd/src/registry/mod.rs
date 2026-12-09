@@ -64,7 +64,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock as StdRwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -1379,6 +1379,27 @@ fn merge_catalog_models(records: &[CachedCatalogModel], now: u64) -> Vec<Network
 // ModelRegistry — public API.
 // ---------------------------------------------------------------------------
 
+/// Returns `None` when the operator policy permits serving `model_id` to
+/// remote peers, or `Some(<policy file>)` naming the source of the refusal.
+/// Registry code logs that name in the one warning line it emits per refused
+/// model, so an operator can find the file to edit.
+pub type ServePolicyPredicate = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
+/// Process-wide serving policy installed by the daemon's [`PolicyEngine`]
+/// (see `crate::policy::PolicyEngine::load_or_default`). `main` builds the
+/// registry before the policy engine, so the engine registers itself here and
+/// the registry consults this fallback when no per-registry predicate is set.
+/// The predicate reads the live config, so reloads take effect immediately.
+static PROCESS_SERVE_POLICY: StdRwLock<Option<ServePolicyPredicate>> = StdRwLock::new(None);
+
+/// Install the process-wide serving predicate. Intended to be called once at
+/// daemon start-up; a later call replaces the previous predicate.
+pub fn install_process_serve_policy(predicate: ServePolicyPredicate) {
+    if let Ok(mut slot) = PROCESS_SERVE_POLICY.write() {
+        *slot = Some(predicate);
+    }
+}
+
 /// Tracks locally loaded models, advertises them onto the DHT on a
 /// refresh cadence, and answers peer-discovery queries.
 ///
@@ -1455,6 +1476,11 @@ pub struct ModelRegistry {
     /// used as a local route, keyed by normalized alias, with a plain-language
     /// reason (for example, the model does not fit this computer).
     unoffered: Arc<RwLock<HashMap<String, String>>>,
+
+    /// Per-registry serving predicate (tests and embedders). Takes precedence
+    /// over the process-wide predicate installed by the daemon's policy
+    /// engine. `None` → consult [`PROCESS_SERVE_POLICY`].
+    serve_policy: StdRwLock<Option<ServePolicyPredicate>>,
 
     /// Serializes alias conflict checks with installed-catalog insertion so
     /// concurrent pulls cannot both pass the check and race to rebind a name.
@@ -2576,6 +2602,7 @@ impl ModelRegistry {
             loaded: Arc::new(RwLock::new(HashMap::new())),
             installed: Arc::new(RwLock::new(HashMap::new())),
             unoffered: Arc::new(RwLock::new(HashMap::new())),
+            serve_policy: StdRwLock::new(None),
             install_registration: Arc::new(Mutex::new(())),
             refresh_tasks: Arc::new(Mutex::new(HashMap::new())),
             alias_refresh_tasks: Arc::new(Mutex::new(HashMap::new())),
@@ -2667,6 +2694,7 @@ impl ModelRegistry {
             loaded: Arc::new(RwLock::new(HashMap::new())),
             installed: Arc::new(RwLock::new(HashMap::new())),
             unoffered: Arc::new(RwLock::new(HashMap::new())),
+            serve_policy: StdRwLock::new(None),
             install_registration: Arc::new(Mutex::new(())),
             refresh_tasks: Arc::new(Mutex::new(HashMap::new())),
             alias_refresh_tasks: Arc::new(Mutex::new(HashMap::new())),
@@ -3050,9 +3078,75 @@ impl ModelRegistry {
         }
     }
 
+    /// Install a per-registry serving predicate. Overrides the process-wide
+    /// predicate installed by the daemon's policy engine. Used by tests and by
+    /// embedders that want an explicit policy source.
+    pub fn set_serve_policy(&self, predicate: ServePolicyPredicate) {
+        if let Ok(mut slot) = self.serve_policy.write() {
+            *slot = Some(predicate);
+        }
+    }
+
+    /// Why `model_id` must not be advertised, or `None` when serving it is
+    /// allowed. The returned string names the policy file.
+    fn serve_refusal(&self, model_id: &str) -> Option<String> {
+        let installed = self.serve_policy.read().ok().and_then(|slot| slot.clone());
+        let predicate = installed.or_else(|| {
+            PROCESS_SERVE_POLICY
+                .read()
+                .ok()
+                .and_then(|slot| slot.clone())
+        });
+        predicate.and_then(|predicate| predicate(model_id))
+    }
+
+    /// Re-evaluate every loaded model against the current serving policy.
+    /// Models the policy now allows are advertised; models it now refuses are
+    /// withdrawn from the network (they stay loaded locally, so the operator
+    /// can still chat with them). Called after the provide API changes
+    /// `serve_models`.
+    pub async fn reapply_serve_policy(&self) {
+        let loaded: Vec<ModelCapabilities> = self.loaded.read().await.values().cloned().collect();
+        for mut caps in loaded {
+            match self.serve_refusal(&caps.model_id) {
+                Some(policy) => {
+                    if let Some(task) = self.refresh_tasks.lock().await.remove(&caps.model_cid) {
+                        task.abort();
+                    }
+                    warn!(
+                        model = %caps.model_id,
+                        policy = %policy,
+                        "model withdrawn: operator serve_models no longer allows it"
+                    );
+                }
+                None => {
+                    let advertised = self
+                        .refresh_tasks
+                        .lock()
+                        .await
+                        .contains_key(&caps.model_cid);
+                    if !advertised {
+                        caps.advertised_at = unix_ms_now();
+                        caps.valid_until =
+                            caps.advertised_at + ADVERTISEMENT_TTL.as_millis() as u64;
+                        if let Err(error) = self.advertise_loaded(caps).await {
+                            warn!(%error, "model registry: re-advertisement after policy change failed");
+                        }
+                    }
+                }
+            }
+        }
+        self.refresh_network_catalog().await;
+    }
+
     /// Mark `caps.model_cid` as loaded and start advertising. Returns
     /// when the first publish has completed (so a caller that turns
     /// around and immediately queries the DHT won't race the first put).
+    ///
+    /// A model the operator's serve policy refuses is kept in the local loaded
+    /// set (so it still routes this node's own requests) but is never
+    /// published to the network; one warning line names the model and policy
+    /// file.
     ///
     /// Calling twice for the same `model_cid` replaces the existing
     /// advertisement and restarts the refresh task — fine, since the
@@ -3080,6 +3174,25 @@ impl ModelRegistry {
         if !self.is_model_dht_publishable(&caps.model_id) {
             let mut loaded = self.loaded.write().await;
             loaded.insert(cid, caps);
+            return Ok(());
+        }
+        // 0. Never advertise a model the operator's serve policy refuses.
+        //    Keep it loaded so this node's own requests still route to it, but
+        //    publish nothing and cancel any previous advertisement.
+        if let Some(policy) = self.serve_refusal(&caps.model_id) {
+            {
+                let mut loaded = self.loaded.write().await;
+                loaded.insert(cid, caps.clone());
+            }
+            if let Some(task) = self.refresh_tasks.lock().await.remove(&cid) {
+                task.abort();
+            }
+            warn!(
+                model = %caps.model_id,
+                policy = %policy,
+                "model not advertised: operator serve_models refuses it"
+            );
+            self.refresh_network_catalog().await;
             return Ok(());
         }
 

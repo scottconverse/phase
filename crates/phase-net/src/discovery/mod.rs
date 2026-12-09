@@ -120,7 +120,11 @@ const JOB_OFFER_PROTOCOL: &str = "/phase/job-offer/1.0.0";
 const JOB_RELAY_PROTOCOL: &str = "/phase/job-relay/1.0.0";
 
 const MAX_INBOUND_STREAM_TASKS: usize = 64;
-const MAX_INBOUND_STREAMS_PER_PEER: usize = 4;
+/// phase-net's own default for the per-peer inbound stream cap. Workloads
+/// that pool relayed chats behind one peer (lucidd's hub) override it through
+/// [`DiscoveryConfig::max_inbound_streams_per_peer`] so the cap follows their
+/// operator policy.
+pub const MAX_INBOUND_STREAMS_PER_PEER: usize = 4;
 /// Shard-rpc tunnels are long-lived, so they get their own admission pools:
 /// a quiet tunnel can neither starve request/response-shaped substreams nor
 /// be starved by them. A session slot is taken only once the workload handler
@@ -628,11 +632,20 @@ impl std::fmt::Debug for ShardRpcTunnel {
     }
 }
 
+/// Per-peer inbound stream cap source. A fixed value is the crate default;
+/// lucidd installs a dynamic provider so the cap follows the operator's
+/// `max_concurrent_remote_jobs` live, re-read on every admission.
+#[derive(Clone)]
+enum PerPeerLimit {
+    Fixed(usize),
+    Dynamic(Arc<dyn Fn() -> usize + Send + Sync>),
+}
+
 struct InboundStreamAdmission {
     global: Arc<Semaphore>,
     per_peer: StdMutex<HashMap<PeerId, usize>>,
     blob_bandwidth: StdMutex<HashMap<PeerId, BlobBandwidthWindow>>,
-    per_peer_limit: usize,
+    per_peer_limit: StdMutex<PerPeerLimit>,
 }
 
 impl InboundStreamAdmission {
@@ -642,15 +655,39 @@ impl InboundStreamAdmission {
             global: Arc::new(Semaphore::new(global_limit)),
             per_peer: StdMutex::new(HashMap::new()),
             blob_bandwidth: StdMutex::new(HashMap::new()),
-            per_peer_limit,
+            per_peer_limit: StdMutex::new(PerPeerLimit::Fixed(per_peer_limit)),
         })
+    }
+
+    /// Replace the fixed cap with a live provider. Values below one are
+    /// treated as one so a zero policy ceiling does not silently disable the
+    /// transport gate.
+    fn set_limit_provider(&self, provider: Arc<dyn Fn() -> usize + Send + Sync>) {
+        if let Ok(mut slot) = self.per_peer_limit.lock() {
+            *slot = PerPeerLimit::Dynamic(provider);
+        }
+    }
+
+    fn per_peer_limit(&self) -> usize {
+        match self.per_peer_limit.lock() {
+            Ok(slot) => match &*slot {
+                PerPeerLimit::Fixed(limit) => (*limit).max(1),
+                PerPeerLimit::Dynamic(provider) => provider().max(1),
+            },
+            // A poisoned limit lock must not admit unbounded streams.
+            Err(poisoned) => match &*poisoned.into_inner() {
+                PerPeerLimit::Fixed(limit) => (*limit).max(1),
+                PerPeerLimit::Dynamic(provider) => provider().max(1),
+            },
+        }
     }
 
     fn try_acquire(self: &Arc<Self>, peer: PeerId) -> Option<InboundStreamPermit> {
         let global_permit = self.global.clone().try_acquire_owned().ok()?;
+        let per_peer_limit = self.per_peer_limit();
         let mut counts = self.per_peer.lock().ok()?;
         let count = counts.entry(peer).or_default();
-        if *count >= self.per_peer_limit {
+        if *count >= per_peer_limit {
             return None;
         }
         *count += 1;
@@ -1657,6 +1694,13 @@ pub struct DiscoveryConfig {
     /// generated (matches the legacy ephemeral behaviour and is appropriate
     /// for tests that don't care about identity continuity).
     pub identity: Option<NodeIdentity>,
+
+    /// Initial per-peer cap on concurrent inbound relay streams. A workload
+    /// that multiplexes many chats from one peer (for example a hub) sets
+    /// this from its own operator policy, and may replace it at runtime with
+    /// [`Discovery::set_inbound_streams_per_peer_limit_provider`]. The
+    /// crate-level default is [`MAX_INBOUND_STREAMS_PER_PEER`].
+    pub max_inbound_streams_per_peer: usize,
 }
 
 impl Default for DiscoveryConfig {
@@ -1666,6 +1710,7 @@ impl Default for DiscoveryConfig {
             bootstrap_peers: Vec::new(),
             capabilities: PeerCapabilities::default(),
             identity: None,
+            max_inbound_streams_per_peer: MAX_INBOUND_STREAMS_PER_PEER,
         }
     }
 }
@@ -1797,6 +1842,9 @@ pub struct Discovery {
     job_relay_stream_control: libp2p_stream::Control,
     job_relay_stream_handler: Arc<RwLock<Option<JobRelayStreamHandler>>>,
     blob_stream_handler: Arc<RwLock<Option<BlobStreamHandler>>>,
+    /// Shared per-peer inbound admission for job-relay, blob and shard-stage
+    /// streams. Exposed so a workload can make its cap follow live policy.
+    inbound_stream_admission: Arc<InboundStreamAdmission>,
     /// Notified for every newly established connection. `None` → no callback.
     peer_connect_handler: Arc<std::sync::RwLock<Option<PeerConnectHandler>>>,
     shard_stage_handler: Arc<RwLock<Option<ShardStageHandler>>>,
@@ -2086,6 +2134,10 @@ impl Discovery {
             Arc::new(std::sync::RwLock::new(None));
         let shard_stage_handler: Arc<RwLock<Option<ShardStageHandler>>> =
             Arc::new(RwLock::new(None));
+        let inbound_stream_admission = InboundStreamAdmission::new(
+            MAX_INBOUND_STREAM_TASKS,
+            config.max_inbound_streams_per_peer.max(1),
+        );
         let shard_rpc_handler: Arc<RwLock<Option<ShardRpcHandler>>> = Arc::new(RwLock::new(None));
         let (shard_rpc_generation, shard_rpc_generation_rx) = tokio::sync::watch::channel(0_u64);
         let shard_rpc_dedup_handler: Arc<RwLock<Option<ShardRpcHandler>>> =
@@ -2143,8 +2195,6 @@ impl Discovery {
                     MAX_INBOUND_SHARD_HYDRATE_PER_PEER,
                 ),
             ));
-            let inbound_stream_admission =
-                InboundStreamAdmission::new(MAX_INBOUND_STREAM_TASKS, MAX_INBOUND_STREAMS_PER_PEER);
             incoming_tasks.spawn(run_incoming_job_relay_streams(
                 incoming_job_relay_streams,
                 job_relay_stream_handler.clone(),
@@ -2158,7 +2208,7 @@ impl Discovery {
             incoming_tasks.spawn(run_incoming_shard_stage_streams(
                 incoming_shard_stage_streams,
                 shard_stage_handler.clone(),
-                inbound_stream_admission,
+                inbound_stream_admission.clone(),
             ));
             incoming_tasks.spawn(run_incoming_shard_rpc_streams(
                 incoming_shard_rpc_streams,
@@ -2306,6 +2356,7 @@ impl Discovery {
             job_relay_stream_control,
             job_relay_stream_handler,
             blob_stream_handler,
+            inbound_stream_admission,
             peer_connect_handler,
             shard_stage_handler,
             shard_rpc_handler,
@@ -2348,6 +2399,25 @@ impl Discovery {
     /// Get the local libp2p peer ID.
     pub fn local_peer_id(&self) -> &PeerId {
         &self.local_peer_id
+    }
+
+    /// Replace the per-peer inbound stream cap with a live provider. Reads the
+    /// value on every admission, so a workload's policy reload changes the cap
+    /// without a restart. Applies to the shared job-relay, blob and
+    /// shard-stage admission pool; the global task cap is unchanged.
+    pub fn set_inbound_streams_per_peer_limit_provider(
+        &self,
+        provider: Arc<dyn Fn() -> usize + Send + Sync>,
+    ) {
+        self.inbound_stream_admission.set_limit_provider(provider);
+    }
+
+    /// Replace the per-peer inbound stream cap with a fixed value. Values
+    /// below one are treated as one.
+    pub fn set_inbound_streams_per_peer_limit(&self, limit: usize) {
+        let limit = limit.max(1);
+        self.inbound_stream_admission
+            .set_limit_provider(Arc::new(move || limit));
     }
 
     /// Get local advertised capabilities.

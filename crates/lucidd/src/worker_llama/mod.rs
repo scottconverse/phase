@@ -2954,6 +2954,7 @@ struct ManagedLlamaChild {
 
 impl ManagedLlamaChild {
     #[cfg(test)]
+    #[allow(dead_code)]
     fn unmanaged(child: Child) -> Self {
         Self {
             child,

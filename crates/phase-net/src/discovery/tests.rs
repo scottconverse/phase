@@ -29,6 +29,51 @@ fn inbound_stream_admission_is_combined_global_and_per_peer_bounded() {
     assert_eq!(admission.global.available_permits(), 2);
 }
 
+#[test]
+fn inbound_stream_admission_per_peer_cap_can_follow_a_live_provider() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let admission = InboundStreamAdmission::new(MAX_INBOUND_STREAM_TASKS, 8);
+    let peer = PeerId::random();
+    let eight: Vec<_> = (0..8)
+        .map(|_| admission.try_acquire(peer).expect("admitted within cap"))
+        .collect();
+    assert!(
+        admission.try_acquire(peer).is_none(),
+        "the configured cap of 8 is enforced"
+    );
+    drop(eight);
+
+    // A workload installs its policy value as a live provider.
+    let limit = Arc::new(AtomicUsize::new(4));
+    let live = Arc::clone(&limit);
+    admission.set_limit_provider(Arc::new(move || live.load(Ordering::SeqCst)));
+
+    let four: Vec<_> = (0..4)
+        .map(|_| {
+            admission
+                .try_acquire(peer)
+                .expect("admitted within live cap")
+        })
+        .collect();
+    assert!(
+        admission.try_acquire(peer).is_none(),
+        "the provider's value is read on admission"
+    );
+
+    // Raising the policy value is picked up without rebuilding the pool.
+    limit.store(8, Ordering::SeqCst);
+    let more: Vec<_> = (0..4)
+        .map(|_| admission.try_acquire(peer).expect("admitted after raise"))
+        .collect();
+    assert!(
+        admission.try_acquire(peer).is_none(),
+        "the raised cap of 8 is enforced"
+    );
+    drop((four, more));
+    assert!(admission.per_peer.lock().unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn blob_bandwidth_budget_is_shared_across_same_peer_streams() {
     let admission = InboundStreamAdmission::new(4, 2);

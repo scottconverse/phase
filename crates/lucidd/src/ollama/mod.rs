@@ -1354,6 +1354,17 @@ fn build_router(
         )),
         _ => None,
     };
+    // The per-peer inbound relay cap follows the operator's
+    // `max_concurrent_remote_jobs` live: phase-net re-reads this provider on
+    // every inbound stream, so a policy reload takes effect without a restart.
+    {
+        let policy = state.policy.clone();
+        state
+            .discovery
+            .set_inbound_streams_per_peer_limit_provider(std::sync::Arc::new(move || {
+                crate::policy::remote_stream_limit(&policy.config())
+            }));
+    }
     let monitor = MonitorState {
         loopback_bind,
         telemetry: telemetry.unwrap_or_else(|| Arc::new(TelemetryTracker::default())),
@@ -4559,6 +4570,9 @@ async fn handle_control_provide(
     {
         tracing::warn!(error = %err, "failed to sync DHT model publication after provide toggle");
     }
+    // Re-advertise loaded models so newly allowed ones appear and refused
+    // ones are withdrawn, matching the just-updated `serve_models`.
+    state.registry.reapply_serve_policy().await;
     // Release the config mutation lock before slow GGUF hashing/hot-import so
     // concurrent Revoke, Pause, or Sharing-OFF requests are never blocked.
     drop(_mutation_guard);
