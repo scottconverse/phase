@@ -1132,6 +1132,17 @@ fn build_router(
     rpc_traffic: Option<Arc<crate::worker_llama::rpc_peers::RpcTrafficTracker>>,
     telemetry: Option<Arc<TelemetryTracker>>,
 ) -> Router {
+    // The per-peer inbound relay cap follows the operator's
+    // `max_concurrent_remote_jobs` live: phase-net re-reads this provider on
+    // every inbound stream, so a policy reload takes effect without a restart.
+    {
+        let policy = state.policy.clone();
+        state
+            .discovery
+            .set_inbound_streams_per_peer_limit_provider(std::sync::Arc::new(move || {
+                crate::policy::remote_stream_limit(&policy.config())
+            }));
+    }
     let monitor = MonitorState {
         telemetry: telemetry.unwrap_or_else(|| Arc::new(TelemetryTracker::default())),
         rpc_traffic,
@@ -2800,6 +2811,9 @@ async fn handle_control_provide(
     }) {
         tracing::warn!(error = %err, "failed to sync policy after provide toggle");
     }
+    // Re-advertise loaded models so newly allowed ones appear and refused
+    // ones are withdrawn, matching the just-updated `serve_models`.
+    state.registry.reapply_serve_policy().await;
 
     // Import a newly approved model in the background, exactly like the
     // startup import. A 30 GB GGUF takes minutes to hash; the HTTP reply must

@@ -16,7 +16,7 @@
 //! - Serve all models (`["*"]`) — operators narrow this themselves.
 //! - No time-of-day window — always allowed by clock.
 //! - Reserve 4 GiB VRAM headroom (informational; enforcement is M5's job).
-//! - 4 concurrent remote jobs max.
+//! - 8 concurrent remote jobs max.
 //!
 //! All of these live in a TOML file at `~/.config/lucidd/policy.toml` that
 //! the engine watches for changes (notify-rs file events + SIGHUP on Unix)
@@ -27,6 +27,7 @@
 //! (M7) for the wider framing.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -133,7 +134,7 @@ impl Default for PolicyConfig {
             serve_models: vec!["*".to_string()],
             time_of_day_window: None,
             manual_pause: false,
-            max_concurrent_remote_jobs: 4,
+            max_concurrent_remote_jobs: 8,
             // SEC-01: default-deny. Operator must explicitly list keys, or
             // flip `allow_unauthenticated_jobs` for local dev.
             authorized_submitters: Vec::new(),
@@ -143,6 +144,30 @@ impl Default for PolicyConfig {
             max_tokens_ceiling: 8192,
         }
     }
+}
+
+/// RAII guard for one remote job in flight. See
+/// [`PolicyEngine::begin_remote_job`]. Dropping it decrements the counter, so
+/// no early return, error path or cancelled future can leak a slot.
+pub struct RemoteJobGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl Drop for RemoteJobGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// How many relayed chats one peer (typically the hub) may run on this node at
+/// once. phase-net applies this as its per-peer inbound stream cap; it follows
+/// the operator's `max_concurrent_remote_jobs`, floored at one so a `0`
+/// ceiling still closes remote admission through the policy gate rather than
+/// silently disabling the transport cap.
+pub fn remote_stream_limit(config: &PolicyConfig) -> usize {
+    usize::try_from(config.max_concurrent_remote_jobs)
+        .unwrap_or(usize::MAX)
+        .max(1)
 }
 
 /// Hour-of-day window in the host's local timezone.
@@ -297,6 +322,11 @@ pub struct PolicyEngine {
     state: Arc<RwLock<PolicyState>>,
     enrollment: RwLock<Option<Arc<crate::consumer::EnrollmentStore>>>,
     config_path: Option<PathBuf>,
+    /// Remote (relayed / shard) jobs this node is serving right now. The
+    /// inbound handlers hold a [`RemoteJobGuard`] for each job's lifetime and
+    /// pass this count into [`PolicyEngine::should_serve`], so the operator's
+    /// `max_concurrent_remote_jobs` ceiling is enforced against real traffic.
+    remote_jobs: Arc<AtomicUsize>,
     _watcher_handle: Option<JoinHandle<()>>,
 }
 
@@ -334,11 +364,36 @@ impl PolicyEngine {
 
         let watcher_handle = spawn_watcher(policy.clone(), state.clone(), resolved.clone());
 
+        // Production wiring: the model registry must never advertise a model
+        // this policy refuses to serve. The predicate is process-wide because
+        // main constructs the registry before the policy engine; installing it
+        // here (before the first advertisement) closes that ordering gap. It
+        // reads the live config, so a policy reload is reflected on the next
+        // advertisement decision.
+        #[cfg(not(test))]
+        {
+            let policy_for_serve = policy.clone();
+            let policy_file = resolved
+                .as_ref()
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|| "in-memory policy".to_string());
+            crate::registry::install_process_serve_policy(Arc::new(move |model_id: &str| {
+                let compiled =
+                    Arc::clone(&policy_for_serve.read().unwrap_or_else(|e| e.into_inner()));
+                if compiled.matches_model(model_id) {
+                    None
+                } else {
+                    Some(policy_file.clone())
+                }
+            }));
+        }
+
         Ok(Self {
             policy,
             state,
             enrollment: RwLock::new(None),
             config_path: resolved,
+            remote_jobs: Arc::new(AtomicUsize::new(0)),
             _watcher_handle: Some(watcher_handle),
         })
     }
@@ -459,6 +514,23 @@ impl PolicyEngine {
         decide_self(&compiled.config, model_id)
     }
 
+    /// Remote jobs this node is serving right now.
+    pub fn remote_jobs_in_flight(&self) -> u32 {
+        let count = self.remote_jobs.load(Ordering::SeqCst);
+        u32::try_from(count).unwrap_or(u32::MAX)
+    }
+
+    /// Register one remote job in flight. The returned guard decrements the
+    /// count when dropped, on every exit path (success, error, cancellation).
+    /// The caller must hold it only for the job's execution, not while the job
+    /// waits in line, so the count means "being served", not "accepted".
+    pub fn begin_remote_job(&self) -> RemoteJobGuard {
+        self.remote_jobs.fetch_add(1, Ordering::SeqCst);
+        RemoteJobGuard {
+            counter: Arc::clone(&self.remote_jobs),
+        }
+    }
+
     /// Flip the operator-controlled manual pause. The change is durable for
     /// the lifetime of the process; persisting to disk is handled by
     /// [`PolicyEngine::update_config`].
@@ -542,6 +614,7 @@ impl PolicyEngine {
             state: Arc::new(RwLock::new(state)),
             enrollment: RwLock::new(None),
             config_path: None,
+            remote_jobs: Arc::new(AtomicUsize::new(0)),
             _watcher_handle: None,
         }
     }
@@ -733,7 +806,7 @@ manual_pause = false
 
 # Hard ceiling on concurrent remote jobs. Past this, fresh requests are
 # refused with a structured reason. Local requests are not counted.
-max_concurrent_remote_jobs = 4
+max_concurrent_remote_jobs = 8
 
 # --- SEC-01: signer authorization (default-DENY) ---------------------------
 #
@@ -1199,6 +1272,81 @@ mod tests {
 
     fn st() -> PolicyState {
         PolicyState::default()
+    }
+
+    // --- remote job counter ------------------------------------------------
+
+    #[test]
+    fn remote_job_guard_enforces_the_ceiling_and_releases_on_every_path() {
+        let mut c = cfg();
+        c.max_concurrent_remote_jobs = 2;
+        let engine = PolicyEngine::new_for_tests(c, st());
+        assert_eq!(engine.remote_jobs_in_flight(), 0);
+
+        let first = engine.begin_remote_job();
+        let second = engine.begin_remote_job();
+        assert_eq!(engine.remote_jobs_in_flight(), 2);
+        assert_eq!(
+            engine.should_serve("any-model", engine.remote_jobs_in_flight()),
+            PolicyDecision::Pause {
+                reason: PauseReason::ConcurrencyLimit
+            }
+        );
+
+        // Finishing one in-flight job admits the next.
+        drop(first);
+        assert_eq!(engine.remote_jobs_in_flight(), 1);
+        assert_eq!(
+            engine.should_serve("any-model", engine.remote_jobs_in_flight()),
+            PolicyDecision::Allow
+        );
+
+        // An error path drops the guard too (scope exit), so nothing leaks.
+        let result: Result<(), &str> = {
+            let _third = engine.begin_remote_job();
+            assert_eq!(engine.remote_jobs_in_flight(), 2);
+            Err("job failed")
+        };
+        assert!(result.is_err());
+        assert_eq!(engine.remote_jobs_in_flight(), 1);
+        drop(second);
+        assert_eq!(engine.remote_jobs_in_flight(), 0);
+    }
+
+    #[tokio::test]
+    async fn remote_stream_limit_follows_an_existing_policy_file() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("policy.toml");
+        let old_template = DEFAULT_CONFIG_TOML.replace(
+            "max_concurrent_remote_jobs = 8",
+            "max_concurrent_remote_jobs = 4",
+        );
+        std::fs::write(&path, old_template).expect("seed old policy file");
+        let engine = PolicyEngine::load_or_default(Some(path))
+            .await
+            .expect("load_or_default");
+        assert_eq!(engine.config().max_concurrent_remote_jobs, 4);
+        assert_eq!(remote_stream_limit(&engine.config()), 4);
+    }
+
+    #[test]
+    fn remote_stream_limit_defaults_to_eight_and_honours_a_configured_value() {
+        assert_eq!(PolicyConfig::default().max_concurrent_remote_jobs, 8);
+        assert_eq!(remote_stream_limit(&PolicyConfig::default()), 8);
+
+        let old = PolicyConfig {
+            max_concurrent_remote_jobs: 4,
+            ..PolicyConfig::default()
+        };
+        assert_eq!(remote_stream_limit(&old), 4);
+
+        // A zero ceiling still yields a positive transport cap; the policy
+        // gate is what closes remote admission.
+        let closed = PolicyConfig {
+            max_concurrent_remote_jobs: 0,
+            ..PolicyConfig::default()
+        };
+        assert_eq!(remote_stream_limit(&closed), 1);
     }
 
     // --- decision branches -------------------------------------------------
