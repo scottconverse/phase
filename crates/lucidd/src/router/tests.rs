@@ -5276,6 +5276,109 @@ async fn overflow_switch_off_keeps_local_execution_when_the_queue_is_full() {
     ));
 }
 #[tokio::test]
+async fn overflow_never_routes_to_the_public_pool() {
+    use crate::node_config::{NodeConfig, NodeConfigStore};
+
+    let identity = NodeIdentity::generate();
+    let transport = Arc::new(MockDht::default());
+
+    // A stranger in the Public Pool serves the same model alias.
+    let public_identity = NodeIdentity::generate();
+    let public_peer = peer_id_of(&public_identity);
+    let public = ModelRegistry::new(public_identity, transport.clone());
+    public.set_dht_publish_enabled(false);
+    let caps = sample_caps("qwen3-mini", 1);
+    public.advertise_loaded(caps.clone()).await.unwrap();
+    assert!(public
+        .publish_public_catalog(&NodeConfig {
+            public_donate_enabled: true,
+            approved_provide_models: vec!["qwen3-mini".into()],
+            ..Default::default()
+        })
+        .await
+        .unwrap());
+
+    let registry = Arc::new(ModelRegistry::new(identity.clone(), transport.clone()));
+    registry.advertise_loaded(caps.clone()).await.unwrap();
+    registry
+        .refresh_public_pool_peers(
+            PeerId::random(),
+            vec![phase_net::discovery::RendezvousPeer {
+                namespace: phase_net::discovery::PUBLIC_POOL_NAMESPACE.into(),
+                peer_id: public_peer,
+                addresses: vec!["/ip4/127.0.0.1/tcp/4001".parse().unwrap()],
+                ttl_seconds: 120,
+            }],
+        )
+        .await;
+    assert!(registry.is_public_pool_peer(&public_peer));
+
+    let discovery = discovery_for(&identity);
+    let controller = Arc::new(EphemeralPublicTransport::dedicated(
+        *discovery.local_peer_id(),
+    ));
+    controller.reconcile(true).await.unwrap();
+
+    let policy = Arc::new(PolicyEngine::new_for_tests(
+        PolicyConfig::default(),
+        PolicyState::default(),
+    ));
+    let queue = SlotQueue::new(
+        SlotQueueConfig {
+            max_active_slots: 1,
+            max_queued_local: 0,
+            ..SlotQueueConfig::default()
+        },
+        || 4,
+    );
+    let permit = queue
+        .try_acquire(QueueCaller::Local)
+        .expect("test holds the only active slot");
+    let config = NodeConfigStore::in_memory(NodeConfig {
+        public_consume_enabled: true,
+        overflow_to_peers: true,
+        ..Default::default()
+    });
+    let router = Router::new(
+        Some(Arc::new(EchoWorker::new())),
+        registry.clone(),
+        policy,
+        identity,
+        discovery,
+    )
+    .with_public_config(config.clone())
+    .with_public_transport(controller.clone())
+    .with_slot_queue(queue.clone())
+    .with_node_config(config);
+    assert!(!queue.local_admission_available());
+
+    // The pool peer really is eligible: an explicit public request reaches it.
+    let (public_decision, _) = router.route_public_only("qwen3-mini").await;
+    assert!(
+        matches!(public_decision.via, RouteVia::PublicPool { peer_id } if peer_id == public_peer),
+        "fixture requires an eligible public pool peer, got {:?}",
+        public_decision.via
+    );
+
+    // Local slot queue is full and no authorized trusted-circle peer serves
+    // the model. Overflow may only use the circle; it must never fall
+    // through to the Public Pool.
+    let decision = router.route("qwen3-mini", false).await;
+    assert!(
+        !matches!(decision.via, RouteVia::PublicPool { .. }),
+        "overflow must never route to the public pool, got {:?}",
+        decision.via
+    );
+    assert!(
+        matches!(decision.via, RouteVia::Local),
+        "expected the local busy path, got {:?}",
+        decision.via
+    );
+    drop(permit);
+    controller.shutdown().await;
+}
+
+#[tokio::test]
 async fn unoffered_local_model_refuses_with_circle_capacity_explanation() {
     let identity = NodeIdentity::generate();
     let transport: Arc<dyn DhtTransport> = Arc::new(MockDht::default());

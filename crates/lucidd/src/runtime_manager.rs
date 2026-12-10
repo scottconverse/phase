@@ -2991,6 +2991,17 @@ mod tests {
     }
 
     #[test]
+    fn windows_nvidia_uses_pinned_cuda_while_cpu_and_arm64_stay_unpinned() {
+        let cuda = select_pinned_asset("windows", "x86_64", "cuda")
+            .expect("windows NVIDIA hosts use the pinned CUDA flavor");
+        assert_eq!(cuda.platform_id, "windows-x86_64-cuda");
+        assert_eq!(cuda.backend, "cuda");
+        assert_eq!(cuda.filename, "llama-b12994-bin-win-cuda-13.5-x64.zip");
+        assert!(select_pinned_asset("windows", "x86_64", "cpu").is_none());
+        assert!(select_pinned_asset("windows", "aarch64", "vulkan").is_none());
+    }
+
+    #[test]
     fn windows_cpu_and_arm64_still_have_no_pinned_download() {
         assert!(select_pinned_asset("windows", "x86_64", "cpu").is_none());
         assert!(select_pinned_asset("windows", "aarch64", "vulkan").is_none());
