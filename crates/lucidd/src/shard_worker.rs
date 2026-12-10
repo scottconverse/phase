@@ -3973,10 +3973,34 @@ export PHASE_FAKE_GGML_RPC_BIND_DELAY_MS={bind_delay}
                     }
                 }
             }
-            newest.map(|(_, path)| path).expect(
-                "the fake_ggml_rpc_server test target is not built; run `cargo test -p lucidd` \
-                 (all targets) or build it with `cargo test -p lucidd --test fake_ggml_rpc_server --no-run`",
-            )
+            if let Some((_, path)) = newest {
+                return path;
+            }
+            // Under `cargo test --lib` cargo does not build integration-test
+            // targets. Compile the std-only stand-in once per process on
+            // demand so the Windows managed-server tests still run from a
+            // lib-only invocation. `OnceLock` serializes concurrent tests.
+            static FALLBACK: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+            FALLBACK
+                .get_or_init(|| {
+                    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+                    let source = manifest_dir.join("tests").join("fake_ggml_rpc_server.rs");
+                    let out_dir = std::env::temp_dir()
+                        .join(format!("lucidd-fake-rpc-{}", std::process::id()));
+                    std::fs::create_dir_all(&out_dir).expect("create fake rpc build dir");
+                    let output = out_dir.join("fake_ggml_rpc_server.exe");
+                    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+                    let status = std::process::Command::new(rustc)
+                        .arg("--edition=2021")
+                        .arg(&source)
+                        .arg("-o")
+                        .arg(&output)
+                        .status()
+                        .expect("run rustc for the fake ggml-rpc-server");
+                    assert!(status.success(), "compile the fake ggml-rpc-server");
+                    output
+                })
+                .clone()
         }
 
         /// A server spawned on Windows, waited ready, and then killed by

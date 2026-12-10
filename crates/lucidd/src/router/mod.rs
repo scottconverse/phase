@@ -4457,7 +4457,14 @@ async fn prepare_inbound_relay<S>(
         &local_model.model_id,
         context.policy.remote_jobs_in_flight(),
     ) {
-        return Err(remote_admission_refusal(&reason));
+        // The public model allowlist is independent of the circle's
+        // serve_models (see `inbound_policy_allows`); every other pause,
+        // including the remote concurrency ceiling, still applies.
+        let public_allowlist_bypass = tier == PeerTier::PublicPool
+            && matches!(reason, PauseReason::ModelNotInAllowlist { .. });
+        if !public_allowlist_bypass {
+            return Err(remote_admission_refusal(&reason));
+        }
     }
     if tier == PeerTier::PublicPool
         && !public_model_approved(
@@ -4671,10 +4678,14 @@ fn recheck_queued_inbound(
         .policy
         .should_serve(model_id, context.policy.remote_jobs_in_flight())
     {
-        return Err(format!(
-            "{POLICY_REFUSAL_PREFIX}{}",
-            pause_reason_string(&reason)
-        ));
+        let public_allowlist_bypass =
+            tier == PeerTier::PublicPool && matches!(reason, PauseReason::ModelNotInAllowlist { .. });
+        if !public_allowlist_bypass {
+            return Err(format!(
+                "{POLICY_REFUSAL_PREFIX}{}",
+                pause_reason_string(&reason)
+            ));
+        }
     }
     if holding_slot && !context.slots.remote_dispatch_allowed() {
         return Err(queue::REMOTE_CLOSED_REASON.to_string());

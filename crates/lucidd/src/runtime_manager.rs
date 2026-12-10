@@ -3354,10 +3354,11 @@ mod tests {
             Path::new("/tmp/lucid/runtime/b12651-macos-arm64-metal/llama-b12651/llama-server"),
             rt_dir
         ));
-        assert!(!is_outdated_managed_runtime(
-            Path::new("/tmp/lucid/runtime/b12977-macos-arm64-metal/llama-b12977/llama-server"),
-            rt_dir
-        ));
+        let pinned = format!(
+            "/tmp/lucid/runtime/{tag}-macos-arm64-metal/llama-{tag}/llama-server",
+            tag = PINNED_LLAMA_CPP_TAG
+        );
+        assert!(!is_outdated_managed_runtime(Path::new(&pinned), rt_dir));
         assert!(!is_outdated_managed_runtime(
             Path::new("/opt/homebrew/bin/llama-server"),
             rt_dir
