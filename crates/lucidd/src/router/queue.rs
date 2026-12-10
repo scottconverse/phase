@@ -1235,31 +1235,6 @@ mod tests {
         assert_eq!(queue.stats().active_slots, 0);
     }
 
-    /// Same-tier waiters are served strictly in arrival order (FIFO).
-    #[tokio::test]
-    async fn waiters_are_served_in_arrival_order() {
-        let queue = one_slot();
-        let running = ready(queue.admit(QueueCaller::Local));
-        let mut first = queued(queue.admit(QueueCaller::Local));
-        let mut second = queued(queue.admit(QueueCaller::Local));
-        let mut third = queued(queue.admit(QueueCaller::Local));
-        assert_eq!(
-            positions(&[&first, &second, &third]),
-            [(1, 3), (2, 3), (3, 3)]
-        );
-
-        drop(running);
-        let running = first.granted().await.expect("first waiter is served first");
-        assert_eq!(positions(&[&second, &third]), [(1, 2), (2, 2)]);
-        drop(running);
-        let running = second.granted().await.expect("then the second");
-        drop(running);
-        let running = third.granted().await.expect("then the third");
-        assert_eq!(queue.stats().queued, 0);
-        drop(running);
-        assert_eq!(queue.stats().active_slots, 0);
-    }
-
     #[tokio::test]
     async fn all_three_tiers_are_ordered_with_fifo_inside_each_tier() {
         let queue = one_slot();

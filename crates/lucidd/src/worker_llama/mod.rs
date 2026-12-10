@@ -729,7 +729,7 @@ struct LoadedModel {
     /// What this instance is and whether its child is healthy right now;
     /// shared with the supervisor, which keeps it current.
     residency: Arc<Residency>,
-    /// Operator `launch_profile` this instance was launched with, if any. A
+    /// Operator profile this instance was launched with, if any. A
     /// `keep_loaded` profile is never idle-unloaded and never the LRU
     /// eviction victim; its `parallel_slots` is reported as residency.
     profile: Option<ModelLaunchProfile>,

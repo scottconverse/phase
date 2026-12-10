@@ -2338,8 +2338,6 @@ mod win_job {
         }
     }
 
-    /// Create the Windows `CreateJobObject` (the `W` variant) that gives the
-    /// managed `ggml-rpc-server` a kill-on-close lifeline.
     pub(super) fn create_kill_on_close_job() -> Result<ManagedRpcJob> {
         use windows_sys::Win32::System::JobObjects::{
             CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,

@@ -2088,13 +2088,6 @@ mod tests {
         }
     }
 
-    /// The v1 mixed-evidence log still round-trips and a spot-check
-    /// disagreement is corroborated before it penalizes both peers.
-    #[test]
-    fn verified_disagreement_round_trips_with_v1_records_and_penalizes_both_peers() {
-        spot_check_disagreement_needs_corroboration_and_never_blindly_penalizes_both_peers();
-    }
-
     #[test]
     fn spot_check_disagreement_needs_corroboration_and_never_blindly_penalizes_both_peers() {
         let dir = tempdir().unwrap();
