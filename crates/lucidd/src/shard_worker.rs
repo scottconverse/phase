@@ -2642,10 +2642,9 @@ async fn spawn_managed_rpc_server(config: &ManagedRpcServerConfig) -> Result<Man
     for (key, value) in &config.extra_env {
         cmd.env(key, value);
     }
-    cmd.env("GUARD_PID_PREFIX", GUARD_PID_LINE_PREFIX);
-    cmd.env("LLAMA_CACHE", &config.cache_dir);
     // Set after `env_clear` (it wipes everything): the guard's first stderr
     // line is `<prefix> <server pid>`, and the drain parses it with this.
+    // Windows runs the server directly under a Job Object, with no guard.
     #[cfg(not(windows))]
     cmd.env("GUARD_PID_PREFIX", GUARD_PID_LINE_PREFIX);
     // ggml also searches the working directory for backend plugins; keep it
