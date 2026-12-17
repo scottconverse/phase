@@ -1,3 +1,5 @@
+> This is Scott Converse's fork of [msitarzewski/phase](https://github.com/msitarzewski/phase) (LUCID). TownCompute builds its pinned LUCID from this fork; see [towncompute-third-party](https://github.com/forkcommons/towncompute-third-party). For LUCID downloads and support, use the original project.
+
 # Phase & LUCID
 
 **Private, peer-to-peer AI on hardware you trust — built on an open verifiable compute protocol.**
