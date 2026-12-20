@@ -3566,9 +3566,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             continue;
                         }
                         let size_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-                        let offer = lucidd::ollama::local_model_offer(
+                        let offer = lucidd::ollama::startup_import_offer(
                             &probe.hardware,
                             &hydration_cfg,
+                            &model_id,
+                            &path,
                             size_bytes,
                         );
                         match registry_for_hydration
@@ -3667,9 +3669,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let size_bytes = std::fs::metadata(&approved.path)
                         .map(|m| m.len())
                         .unwrap_or(0);
-                    let offer = lucidd::ollama::local_model_offer(
+                    let offer = lucidd::ollama::startup_import_offer(
                         &probe.hardware,
                         &hydration_cfg,
+                        &approved.name,
+                        &approved.path,
                         size_bytes,
                     );
                     match registry_for_hydration
@@ -3845,7 +3849,6 @@ fn startup_import_sources(
     }
     (scan_dirs, node_cfg.approved_model_sources.clone())
 }
-
 
 async fn shutdown_signal(exit_on_stdin_eof: bool) {
     let ctrl_c = async {

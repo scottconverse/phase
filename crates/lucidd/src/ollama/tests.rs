@@ -5586,3 +5586,136 @@ fn pool_fit_only_widens_the_rule_when_cluster_is_enabled() {
     };
     assert!(!local_model_offer(&hardware, &cfg, 16u64 * 1024 * 1024 * 1024).offer);
 }
+
+fn write_gguf_string(buf: &mut Vec<u8>, s: &str) {
+    buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+    buf.extend_from_slice(s.as_bytes());
+}
+
+fn write_gguf_u32(buf: &mut Vec<u8>, name: &str, value: u32) {
+    write_gguf_string(buf, name);
+    buf.extend_from_slice(&4_u32.to_le_bytes());
+    buf.extend_from_slice(&value.to_le_bytes());
+}
+
+fn write_tensor_info(buf: &mut Vec<u8>, name: &str, dims: &[u64], dtype: u32, offset: u64) {
+    write_gguf_string(buf, name);
+    buf.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+    for dim in dims {
+        buf.extend_from_slice(&dim.to_le_bytes());
+    }
+    buf.extend_from_slice(&dtype.to_le_bytes());
+    buf.extend_from_slice(&offset.to_le_bytes());
+}
+
+/// Tiny MoE GGUF with an expert tensor (`*_exps`), a lazy lookup table
+/// (`per_layer_token_embd`) and a GPU-part tensor, mirroring the Qwen4 layout
+/// at toy scale.
+fn write_moe_gguf_fixture(dir: &std::path::Path) -> std::path::PathBuf {
+    let path = dir.join("Qwen4-35B-A3B-UD-Q3_K_XL.gguf");
+    let mut file = Vec::new();
+    file.extend_from_slice(b"GGUF");
+    file.extend_from_slice(&3_u32.to_le_bytes());
+    file.extend_from_slice(&3_u64.to_le_bytes()); // tensor count
+    file.extend_from_slice(&2_u64.to_le_bytes()); // metadata count
+    write_gguf_string(&mut file, "general.architecture");
+    file.extend_from_slice(&8_u32.to_le_bytes());
+    write_gguf_string(&mut file, "qwen2");
+    write_gguf_u32(&mut file, "qwen2.block_count", 2);
+    write_tensor_info(&mut file, "blk.0.ffn_gate_exps.weight", &[8], 0, 0);
+    write_tensor_info(&mut file, "per_layer_token_embd.weight", &[16], 0, 32);
+    write_tensor_info(&mut file, "blk.0.attn_q.weight", &[4], 0, 96);
+    let data_offset = file.len().div_ceil(32) * 32;
+    file.resize(data_offset + 112, 0);
+    std::fs::write(&path, &file).unwrap();
+    path
+}
+
+#[test]
+fn startup_import_offer_offers_a_profiled_moe_gguf_the_formula_refuses() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_moe_gguf_fixture(dir.path());
+    // 4 GiB GPU budget: the exact check sees the toy fixture's tiny tensors
+    // (3 GiB usable after the 1 GiB headroom, 2 GiB reserve still fits).
+    let hardware = profiled_hardware(4 << 30, 32 << 30, "cuda", 1);
+    let cfg = crate::node_config::NodeConfig {
+        model_profiles: vec![moe_profile(None)],
+        ..Default::default()
+    };
+    // The fixture is a tiny stand-in for the real model file: the exact check
+    // sums its toy tensor table, while the plain size formula is given the
+    // real model's 30 GiB file size, which is far over this 4 GiB machine.
+    let size_bytes = 30 << 30;
+
+    let plain = local_model_offer(&hardware, &cfg, size_bytes);
+    assert!(!plain.offer, "the plain size formula must refuse");
+
+    let offer = startup_import_offer(
+        &hardware,
+        &cfg,
+        "Qwen4-35B-A3B-UD-Q3_K_XL",
+        &path,
+        size_bytes,
+    );
+    assert!(
+        offer.offer,
+        "the exact profiled MoE check must offer: {:?}",
+        offer.reason
+    );
+}
+
+#[test]
+fn startup_import_offer_keeps_the_formula_for_an_unprofiled_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_moe_gguf_fixture(dir.path());
+    let hardware = profiled_hardware(4 << 30, 32 << 30, "cuda", 1);
+    let cfg = crate::node_config::NodeConfig::default();
+
+    for size_bytes in [30u64 << 30, 512 << 20] {
+        let via_startup = startup_import_offer(
+            &hardware,
+            &cfg,
+            "Qwen4-35B-A3B-UD-Q3_K_XL",
+            &path,
+            size_bytes,
+        );
+        let plain = local_model_offer(&hardware, &cfg, size_bytes);
+        assert_eq!(via_startup.offer, plain.offer);
+        assert_eq!(via_startup.reason, plain.reason);
+    }
+    assert!(
+        !startup_import_offer(&hardware, &cfg, "Qwen4-35B-A3B-UD-Q3_K_XL", &path, 30 << 30).offer
+    );
+}
+
+#[test]
+fn startup_import_offer_hub_numbers_fit() {
+    let hardware: crate::runtime_manager::HardwareCapability =
+        serde_json::from_value(serde_json::json!({
+            "os": "windows",
+            "arch": "x86_64",
+            "cpu_cores": 8,
+            "total_memory_bytes": 33_947_557_888u64,
+            "available_memory_bytes": 33_947_557_888u64 / 2,
+            "gpu_backend": "cuda",
+            "gpu_name": "Test GPU",
+            "gpu_vram_bytes": 17_065_574_400u64,
+            "gpu_count": 1,
+            "recommended_max_model_bytes": 13_652_459_520u64,
+            "max_memory_budget_bytes": 15_032_385_536u64,
+            "summary": "test"
+        }))
+        .expect("decode hub hardware");
+    let cfg = crate::node_config::NodeConfig::default();
+    let split = crate::shard_plan::GgufMoeMemorySplit {
+        file_size_bytes: 30_881_001_632,
+        expert_bytes: 16_592_666_624,
+        table_bytes: 11_520_258_048,
+    };
+    let fit = evaluate_profiled_moe_fit(&hardware, &cfg, &moe_profile(Some(7000)), split);
+    assert_eq!(fit.gpu_usable_bytes, 12_578_717_696);
+    assert_eq!(fit.gpu_need_bytes, 12_255_592_608);
+    assert_eq!(fit.ram_need_bytes, 16_592_666_624);
+    assert_eq!(fit.ram_usable_bytes, 25_357_623_296);
+    assert!(fit.fits);
+}

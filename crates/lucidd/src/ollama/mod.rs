@@ -3404,7 +3404,10 @@ pub struct LocalModelOffer {
 /// computer's own budget. `fits_pool` therefore only widens the rule when the
 /// trusted circle is enabled; quorum planning advertises sharded models on its
 /// own once helpers are online.
-pub fn local_model_offer(
+// Only crate tests call the plain formula now; startup import must go through
+// `startup_import_offer` so profiled MoE models get the exact check.
+#[allow(dead_code)]
+pub(crate) fn local_model_offer(
     hardware: &crate::runtime_manager::HardwareCapability,
     node_cfg: &crate::node_config::NodeConfig,
     size_bytes: u64,
@@ -3488,6 +3491,21 @@ pub fn local_model_offer_for_gguf(
         offer: fit.fits,
         reason,
     }
+}
+
+/// Offer rule for a local model imported at startup (folder scan or an
+/// admin-approved source). Startup import must use the exact check for
+/// profiled MoE models: a `[[model_profiles]]` entry with `n_cpu_moe` keeps
+/// its expert tensors in system RAM and only the non-expert weights on the
+/// GPU, so the plain size formula would wrongly withhold it.
+pub fn startup_import_offer(
+    hardware: &crate::runtime_manager::HardwareCapability,
+    node_cfg: &crate::node_config::NodeConfig,
+    model_id: &str,
+    path: &std::path::Path,
+    size_bytes: u64,
+) -> LocalModelOffer {
+    local_model_offer_for_gguf(hardware, node_cfg, Some(model_id), Some(path), size_bytes)
 }
 
 /// Exact memory figures for a profiled MoE launch (see
