@@ -5475,7 +5475,7 @@ async fn attach_serving_trusted_peer(
     let evidence = Arc::new(
         EvidenceRuntime::open(
             temp.path().join("evidence.log"),
-            *router.phase_net.local_peer_id(),
+            peer_id_of(&router.identity),
         )
         .unwrap(),
     );
@@ -5488,7 +5488,12 @@ async fn attach_serving_trusted_peer(
             },
         )
         .unwrap();
-    (router.with_evidence_runtime(evidence), serving_peer, temp)
+    let router = router.with_evidence_runtime(evidence);
+    assert!(
+        router.evidence.is_some(),
+        "pinned serving-peer evidence must attach to the router"
+    );
+    (router, serving_peer, temp)
 }
 
 #[tokio::test]
