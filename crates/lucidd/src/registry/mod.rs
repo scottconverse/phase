@@ -2999,6 +2999,61 @@ impl ModelRegistry {
         self.unoffered.read().await.get(&alias).cloned()
     }
 
+    /// Every locally installed model withheld from plain local serving, with
+    /// the explanation recorded by [`Self::mark_model_unoffered`].
+    pub async fn withheld_installed_models(&self) -> Vec<(InstalledModel, String)> {
+        let installed = self.installed.read().await;
+        let unoffered = self.unoffered.read().await;
+        let mut records: Vec<(InstalledModel, String)> = installed
+            .values()
+            .filter_map(|model| {
+                unoffered
+                    .get(&model.model_id)
+                    .map(|reason| (model.clone(), reason.clone()))
+            })
+            .collect();
+        records.sort_by(|left, right| {
+            left.0
+                .model_id
+                .cmp(&right.0.model_id)
+                .then_with(|| left.0.model_cid.0.cmp(&right.0.model_cid.0))
+        });
+        records
+    }
+
+    /// One locally installed model withheld from plain local serving, looked
+    /// up by alias (including an Ollama `:latest` tag) or immutable CID, with
+    /// the explanation recorded by [`Self::mark_model_unoffered`].
+    pub async fn withheld_installed_model(
+        &self,
+        model_id: &str,
+    ) -> Option<(InstalledModel, String)> {
+        let requested_cid = ModelCid::from_hex(model_id).ok();
+        let requested_alias = normalize_model_alias(model_id).ok();
+        let installed = self.installed.read().await;
+        let record = if let Some(cid) = requested_cid {
+            installed.values().find(|model| model.model_cid == cid)?
+        } else {
+            let alias = requested_alias?;
+            installed
+                .get(&alias)
+                .or_else(|| {
+                    alias
+                        .strip_suffix(":latest")
+                        .and_then(|bare| installed.get(bare))
+                })
+                .or_else(|| {
+                    if alias.contains(':') {
+                        None
+                    } else {
+                        installed.get(&format!("{alias}:latest"))
+                    }
+                })?
+        };
+        let reason = self.unoffered.read().await.get(&record.model_id)?.clone();
+        Some((record.clone(), reason))
+    }
+
     /// Resolve a request-facing alias to the exact immutable content CID.
     /// Direct CIDs and locally verified aliases take precedence; otherwise a
     /// signed network alias must resolve without publisher conflict. This API

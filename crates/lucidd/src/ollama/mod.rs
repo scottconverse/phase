@@ -3408,14 +3408,16 @@ pub struct LocalModelOffer {
 }
 
 /// True when a local GGUF of `size_bytes` should be offered to the network and
-/// used as a local route. This is the same fit rule `/api/lucid/models` reports:
-/// a model that does not fit this computer is imported and listed but never
-/// advertised, so a chat for it routes to a peer or fails clearly.
+/// used as a plain local route. This is the same fit rule `/api/lucid/models`
+/// reports: a model that does not fit this computer is imported and listed but
+/// never advertised as loaded, so a chat for it routes to a peer or fails
+/// clearly.
 ///
 /// At startup no helper offers have been counted yet, so the pool is this
 /// computer's own budget. `fits_pool` therefore only widens the rule when the
-/// trusted circle is enabled; quorum planning advertises sharded models on its
-/// own once helpers are online.
+/// trusted circle is enabled. A model withheld here stays installed and listed;
+/// when the trusted circle's slice planner has a ready plan for it, the router
+/// pools it across helpers as a sharded route, never as a plain local route.
 pub fn local_model_offer(
     hardware: &crate::runtime_manager::HardwareCapability,
     node_cfg: &crate::node_config::NodeConfig,

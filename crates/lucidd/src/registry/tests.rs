@@ -2500,3 +2500,89 @@ async fn unoffered_gguf_is_imported_and_listed_but_not_advertised() {
     let reason = registry.unoffered_reason("GEMMA4-26B").await.unwrap();
     assert!(reason.contains("short by"), "unexpected reason: {reason}");
 }
+
+#[tokio::test]
+async fn withheld_installed_model_lookup_matches_alias_tag_and_cid() {
+    let temp = tempfile::tempdir().unwrap();
+    let source_root = temp.path().join("source");
+    let artifact_root = temp.path().join("artifacts");
+    let verified_root = artifact_root.join("verified-models");
+    fs::create_dir_all(&source_root).unwrap();
+    let store = Arc::new(ArtifactStore::new(artifact_root).unwrap());
+    let transport = Arc::new(MockTransport::default());
+    let registry = ModelRegistry::new(NodeIdentity::generate(), transport.clone() as _);
+
+    let withheld_source = source_root.join("gemma4-26b.gguf");
+    fs::write(&withheld_source, b"withheld bytes").unwrap();
+    let withheld = registry
+        .import_verified_gguf(
+            store.clone(),
+            source_root.clone(),
+            withheld_source,
+            verified_root.clone(),
+            "gemma4-26b",
+            4096,
+            1,
+            "llama.cpp",
+            false,
+        )
+        .await
+        .unwrap();
+    let installed_only_source = source_root.join("other-model.gguf");
+    fs::write(&installed_only_source, b"installed only bytes").unwrap();
+    let installed_only = registry
+        .import_verified_gguf(
+            store,
+            source_root,
+            installed_only_source,
+            verified_root,
+            "other-model",
+            4096,
+            1,
+            "llama.cpp",
+            false,
+        )
+        .await
+        .unwrap();
+
+    registry
+        .mark_model_unoffered(
+            "gemma4-26b",
+            "it needs about 20 GiB but this computer is short by 10 GiB".to_string(),
+        )
+        .await;
+
+    let listed = registry.withheld_installed_models().await;
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].0.model_id, "gemma4-26b");
+    assert_eq!(listed[0].0.model_cid, withheld.model_cid);
+
+    let by_cid = registry
+        .withheld_installed_model(&withheld.model_cid.to_hex())
+        .await
+        .expect("withheld lookup by CID");
+    assert_eq!(by_cid.0.model_id, "gemma4-26b");
+    assert!(by_cid.1.contains("short by"), "{}", by_cid.1);
+    let by_tag = registry
+        .withheld_installed_model("GEMMA4-26B:latest")
+        .await
+        .expect("withheld lookup by tagged alias");
+    assert_eq!(by_tag.0.model_cid, withheld.model_cid);
+    assert!(registry
+        .withheld_installed_model("other-model")
+        .await
+        .is_none());
+    assert!(registry
+        .withheld_installed_model(&installed_only.model_cid.to_hex())
+        .await
+        .is_none());
+
+    // Once the model is actually offered/loaded, the note is dropped and it is
+    // no longer reported as withheld.
+    registry.advertise_loaded(withheld.clone()).await.unwrap();
+    assert!(registry.withheld_installed_models().await.is_empty());
+    assert!(registry
+        .withheld_installed_model("gemma4-26b")
+        .await
+        .is_none());
+}
