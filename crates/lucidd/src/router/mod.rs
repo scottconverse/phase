@@ -1349,6 +1349,10 @@ impl Router {
         // model withheld from plain local serving. It can still run sharded
         // across trusted-circle helpers when its slice plan is ready.
         let mut withheld_model: Option<(ModelCid, String, String)> = None;
+        // Refusal reason kept when a withheld model's quorum plan cannot run
+        // it. A peer that serves the model may still take the request; this
+        // reason is returned only if the peer lookup finds none.
+        let mut withheld_fallback_refusal: Option<(String, String)> = None;
         let local_model = match local_model {
             Some(caps) => {
                 let reason = match self.registry.unoffered_reason(&caps.model_id).await {
@@ -1473,35 +1477,19 @@ impl Router {
                         uses_helpers: false,
                         ..
                     } => {
-                        return (
-                            RouteDecision {
-                                local_only,
-                                via: RouteVia::Refused {
-                                    reason: format!(
-                                        "no computer in the circle can run model '{model_id}': {shortfall}, and no peer serves it"
-                                    ),
-                                },
-                                model_id: model_id.to_string(),
-                                fallback_peers: Vec::new(),
-                                explanation:
-                                    "the model is withheld from plain local serving and its slice plan uses no helpers"
-                                        .to_string(),
-                            },
-                            None,
-                        );
+                        withheld_fallback_refusal = Some((
+                            format!(
+                                "no computer in the circle can run model '{model_id}': {shortfall}, and no peer serves it"
+                            ),
+                            "the model is withheld from plain local serving and its slice plan uses no helpers"
+                                .to_string(),
+                        ));
                     }
                     crate::cluster::quorum::RouteQuorum::NotReady { reason } => {
-                        return (
-                            RouteDecision {
-                                local_only,
-                                via: RouteVia::Refused { reason },
-                                model_id: model_id.to_string(),
-                                fallback_peers: Vec::new(),
-                                explanation: "the model's trusted-circle slices are not all online"
-                                    .to_string(),
-                            },
-                            None,
-                        );
+                        withheld_fallback_refusal = Some((
+                            reason,
+                            "the model's trusted-circle slices are not all online".to_string(),
+                        ));
                     }
                     crate::cluster::quorum::RouteQuorum::Unmanaged => {}
                 }
@@ -1856,6 +1844,22 @@ impl Router {
                     Some(local_model.model_cid),
                 );
             }
+        }
+        // A withheld model whose quorum plan cannot run it keeps that plan's
+        // refusal reason here, once the peer lookup found no serving peer.
+        // (A withheld model is never `local_model_for_job`, so the overflow
+        // branch above never fires for it.)
+        if let Some((reason, explanation)) = withheld_fallback_refusal {
+            return (
+                RouteDecision {
+                    local_only,
+                    via: RouteVia::Refused { reason },
+                    model_id: model_id.to_string(),
+                    fallback_peers: Vec::new(),
+                    explanation,
+                },
+                None,
+            );
         }
         // A locally installed model withheld because it does not fit this
         // computer and that no peer serves gets an explicit explanation,
