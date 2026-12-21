@@ -4849,6 +4849,11 @@ async fn public_pool_catalog_excludes_private_dht_models_and_preserves_public_po
         .advertise_loaded(private_caps.clone())
         .await
         .unwrap();
+    // Each advertise republishes the signed catalog. Consumers pick the newest
+    // catalog by a strictly greater millisecond `issued_at`, so make sure the
+    // second publish lands in a later millisecond than the first; otherwise the
+    // private-only catalog can win the tie when tests run in parallel.
+    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
     provider_registry
         .advertise_loaded(public_caps.clone())
         .await
