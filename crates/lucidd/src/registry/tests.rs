@@ -410,10 +410,20 @@ async fn catalog_discovery_between_real_nodes_needs_no_model_name() {
     use phase_net::{Discovery, DiscoveryConfig, ReachabilityConfig};
     let identity = NodeIdentity::generate();
     let serving = Arc::new(
-        Discovery::new(DiscoveryConfig {
-            identity: Some(identity.clone()),
-            ..DiscoveryConfig::default()
-        })
+        Discovery::new_with_reachability(
+            DiscoveryConfig {
+                identity: Some(identity.clone()),
+                ..DiscoveryConfig::default()
+            },
+            ReachabilityConfig {
+                // Keep this loopback pair off the host's LAN mDNS network.
+                // Otherwise libp2p mDNS joins the test node to live peers on
+                // the same network, whose catalogs can advertise the same
+                // sample CID or stall this provider lookup.
+                mdns_enabled: false,
+                ..ReachabilityConfig::default()
+            },
+        )
         .unwrap(),
     );
     serving.listen("/ip4/127.0.0.1/tcp/0").await.unwrap();
