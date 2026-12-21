@@ -1345,6 +1345,10 @@ impl Router {
         // path left it in the loaded snapshot. Look it up by both the loaded
         // alias and its CID so tagged aliases resolve too.
         let mut withheld_local_reason = None;
+        // (cid, installed alias, recorded reason) of a locally installed
+        // model withheld from plain local serving. It can still run sharded
+        // across trusted-circle helpers when its slice plan is ready.
+        let mut withheld_model: Option<(ModelCid, String, String)> = None;
         let local_model = match local_model {
             Some(caps) => {
                 let reason = match self.registry.unoffered_reason(&caps.model_id).await {
@@ -1355,8 +1359,9 @@ impl Router {
                             .await
                     }
                 };
-                if reason.is_some() {
-                    withheld_local_reason = reason;
+                if let Some(reason) = reason {
+                    withheld_local_reason = Some(reason.clone());
+                    withheld_model = Some((caps.model_cid, caps.model_id.clone(), reason));
                     None
                 } else {
                     Some(caps)
@@ -1364,6 +1369,17 @@ impl Router {
             }
             None => None,
         };
+        // The usual withheld case: the model is installed and listed but is
+        // not in the loaded snapshot at all.
+        let withheld_installed = if local_model.is_none() && withheld_model.is_none() {
+            self.registry.withheld_installed_model(model_id).await
+        } else {
+            None
+        };
+        if let Some((installed, reason)) = withheld_installed {
+            withheld_local_reason = Some(reason.clone());
+            withheld_model = Some((installed.model_cid, installed.model_id, reason));
+        }
         let local_has_model = local_model.is_some();
         let local_vision_filtered =
             requires_vision && local_model.is_some_and(|caps| !caps.supports_vision());
@@ -1395,6 +1411,109 @@ impl Router {
                 (self.local_worker_uses_rpc_offload, None)
             }
         };
+
+        // 0. A locally installed model withheld from plain local serving (it
+        //    does not fit this computer) is never a Local route. Under slice
+        //    planning it may still run sharded across trusted-circle helpers;
+        //    decide that at route time from its quorum plan.
+        if let Some((withheld_cid, withheld_alias, shortfall)) = &withheld_model {
+            if local_only {
+                let reason = local_only_offload_refusal(model_id);
+                return (
+                    RouteDecision {
+                        local_only,
+                        via: RouteVia::Refused { reason },
+                        model_id: model_id.to_string(),
+                        fallback_peers: Vec::new(),
+                        explanation:
+                            "local-only privacy policy refused trusted-circle sharded routing"
+                                .to_string(),
+                    },
+                    None,
+                );
+            }
+            if let (Some(quorum), true) = (&self.cluster_quorum, has_local_worker) {
+                match quorum.route_quorum(&withheld_cid.to_hex()) {
+                    crate::cluster::quorum::RouteQuorum::Ready {
+                        uses_helpers: true, ..
+                    } => {
+                        match self.policy.should_serve_self(withheld_alias) {
+                            PolicyDecision::Allow => {}
+                            PolicyDecision::Pause { reason } => {
+                                return (
+                                    RouteDecision {
+                                        local_only,
+                                        via: RouteVia::Refused {
+                                            reason: pause_reason_string(&reason),
+                                        },
+                                        model_id: model_id.to_string(),
+                                        fallback_peers: Vec::new(),
+                                        explanation:
+                                            "operator policy refused local execution while paused"
+                                                .to_string(),
+                                    },
+                                    None,
+                                );
+                            }
+                        }
+                        return (
+                            RouteDecision {
+                                local_only,
+                                via: RouteVia::TrustedCircleSharded,
+                                model_id: model_id.to_string(),
+                                fallback_peers: Vec::new(),
+                                explanation:
+                                    "this model does not fit this computer alone; the local coordinator offloads layers to trusted-circle RPC peers"
+                                        .to_string(),
+                            },
+                            Some(*withheld_cid),
+                        );
+                    }
+                    crate::cluster::quorum::RouteQuorum::Ready {
+                        uses_helpers: false,
+                        ..
+                    } => {
+                        return (
+                            RouteDecision {
+                                local_only,
+                                via: RouteVia::Refused {
+                                    reason: format!(
+                                        "no computer in the circle can run model '{model_id}': {shortfall}, and no peer serves it"
+                                    ),
+                                },
+                                model_id: model_id.to_string(),
+                                fallback_peers: Vec::new(),
+                                explanation:
+                                    "the model is withheld from plain local serving and its slice plan uses no helpers"
+                                        .to_string(),
+                            },
+                            None,
+                        );
+                    }
+                    crate::cluster::quorum::RouteQuorum::NotReady { reason } => {
+                        return (
+                            RouteDecision {
+                                local_only,
+                                via: RouteVia::Refused { reason },
+                                model_id: model_id.to_string(),
+                                fallback_peers: Vec::new(),
+                                explanation: "the model's trusted-circle slices are not all online"
+                                    .to_string(),
+                            },
+                            None,
+                        );
+                    }
+                    crate::cluster::quorum::RouteQuorum::Unmanaged => {}
+                }
+            }
+            // `overflow_to_peers` only fires for a locally eligible model in
+            // step 2 (the busy local slot queue). A withheld model is never
+            // `local_model_for_job`, so it can never take a Local route through
+            // overflow: with no quorum plan (or an Unmanaged one, e.g. cluster
+            // off) it falls through to the peer lookup below — a peer that
+            // serves it may run it — and if none does, refuses with the
+            // capacity explanation in step 5.
+        }
 
         // 1. Local-only privacy posture wins over everything else.
         //    A local worker using Tier-1 RPC layer offload ships prompt-derived

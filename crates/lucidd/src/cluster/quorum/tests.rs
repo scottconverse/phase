@@ -1189,3 +1189,165 @@ async fn v2_peer_device_names_and_v1_fallback_work_together_with_local_label_ove
         "Studio iMac"
     );
 }
+
+struct NoopDht;
+
+#[async_trait::async_trait]
+impl crate::registry::DhtTransport for NoopDht {
+    async fn put_record(&self, _key: Vec<u8>, _value: Vec<u8>) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    async fn get_record(&self, _key: Vec<u8>) -> anyhow::Result<Vec<Vec<u8>>> {
+        Ok(Vec::new())
+    }
+
+    async fn start_providing_key(&self, _key: Vec<u8>) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    async fn get_provider_peers(&self, _key: Vec<u8>) -> anyhow::Result<Vec<PeerId>> {
+        Ok(Vec::new())
+    }
+}
+
+/// Minimal valid GGUF 3 header: two layers, valid KV geometry, no tensors
+/// (layer weights fall back to the file size). Distinct sizes give distinct
+/// content CIDs.
+fn minimal_qwen2_gguf(extra_bytes: usize) -> Vec<u8> {
+    fn write_string(buf: &mut Vec<u8>, value: &str) {
+        buf.extend_from_slice(&(value.len() as u64).to_le_bytes());
+        buf.extend_from_slice(value.as_bytes());
+    }
+    fn write_u32_kv(buf: &mut Vec<u8>, key: &str, value: u32) {
+        write_string(buf, key);
+        buf.extend_from_slice(&4_u32.to_le_bytes());
+        buf.extend_from_slice(&value.to_le_bytes());
+    }
+    let mut file = b"GGUF".to_vec();
+    file.extend_from_slice(&3_u32.to_le_bytes());
+    file.extend_from_slice(&0_u64.to_le_bytes());
+    file.extend_from_slice(&5_u64.to_le_bytes());
+    write_string(&mut file, "general.architecture");
+    file.extend_from_slice(&8_u32.to_le_bytes());
+    write_string(&mut file, "qwen2");
+    write_u32_kv(&mut file, "qwen2.block_count", 2);
+    write_u32_kv(&mut file, "qwen2.embedding_length", 32);
+    write_u32_kv(&mut file, "qwen2.attention.head_count", 4);
+    write_u32_kv(&mut file, "qwen2.attention.head_count_kv", 2);
+    file.resize(4096 + extra_bytes, 0);
+    file
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn import_gguf_model(
+    registry: &crate::registry::ModelRegistry,
+    store: std::sync::Arc<phase_artifact_server::ArtifactStore>,
+    source_root: &std::path::Path,
+    verified_dir: &std::path::Path,
+    alias: &str,
+    extra_bytes: usize,
+    advertise: bool,
+) -> crate::registry::ModelCapabilities {
+    let path = source_root.join(format!("{alias}.gguf"));
+    std::fs::write(&path, minimal_qwen2_gguf(extra_bytes)).unwrap();
+    registry
+        .import_verified_gguf(
+            store,
+            source_root.to_path_buf(),
+            path,
+            verified_dir.to_path_buf(),
+            alias,
+            8192,
+            1,
+            "llama.cpp",
+            advertise,
+        )
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn registry_models_plans_withheld_ggufs_beside_loaded_models() {
+    use crate::registry::ModelRegistry;
+
+    let temp = tempfile::tempdir().unwrap();
+    let source_root = temp.path().join("source");
+    let artifact_root = temp.path().join("artifacts");
+    let verified_dir = artifact_root.join("verified-models");
+    std::fs::create_dir_all(&source_root).unwrap();
+    let store =
+        std::sync::Arc::new(phase_artifact_server::ArtifactStore::new(artifact_root).unwrap());
+    let registry = std::sync::Arc::new(ModelRegistry::new(
+        phase_identity::NodeIdentity::generate(),
+        std::sync::Arc::new(NoopDht),
+    ));
+
+    let loaded = import_gguf_model(
+        &registry,
+        store.clone(),
+        &source_root,
+        &verified_dir,
+        "fits-here",
+        0,
+        true,
+    )
+    .await;
+    let withheld = import_gguf_model(
+        &registry,
+        store.clone(),
+        &source_root,
+        &verified_dir,
+        "gemma4-26b",
+        256,
+        false,
+    )
+    .await;
+    registry
+        .mark_model_unoffered(
+            "gemma4-26b",
+            "it needs about 20 GiB but this computer is short by 10 GiB".to_string(),
+        )
+        .await;
+    let installed_only = import_gguf_model(
+        &registry,
+        store,
+        &source_root,
+        &verified_dir,
+        "content-only",
+        512,
+        false,
+    )
+    .await;
+
+    let models = RegistryModels::new(registry.clone(), verified_dir)
+        .sliceable_models()
+        .await;
+    assert_eq!(
+        models.len(),
+        2,
+        "only the loaded and the withheld models are planned: {:?}",
+        models.iter().map(|model| &model.alias).collect::<Vec<_>>()
+    );
+
+    let loaded_entry = models
+        .iter()
+        .find(|model| model.cid == loaded.model_cid.to_hex())
+        .expect("loaded model is planned");
+    assert_eq!(loaded_entry.alias, "fits-here");
+    assert_eq!(loaded_entry.spec.as_ref().unwrap().model.total_layers, 2);
+
+    let withheld_entry = models
+        .iter()
+        .find(|model| model.cid == withheld.model_cid.to_hex())
+        .expect("withheld model is planned");
+    assert_eq!(withheld_entry.alias, "gemma4-26b");
+    assert_eq!(withheld_entry.spec.as_ref().unwrap().model.total_layers, 2);
+
+    assert!(
+        models
+            .iter()
+            .all(|model| model.cid != installed_only.model_cid.to_hex()),
+        "installed-only content is not planned"
+    );
+}

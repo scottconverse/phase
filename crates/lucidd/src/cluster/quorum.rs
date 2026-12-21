@@ -1506,37 +1506,59 @@ impl RegistryModels {
             specs: tokio::sync::Mutex::new(HashMap::new()),
         }
     }
+
+    /// Inspect (once, then cache) the layer layout of verified model `cid`.
+    async fn sliceable_model(&self, cid: String, alias: String) -> SliceableModel {
+        let mut specs = self.specs.lock().await;
+        if !specs.contains_key(&cid) {
+            let path = self.verified_model_dir.join(format!("{cid}.gguf"));
+            let (cid_arg, alias_arg) = (cid.clone(), alias.clone());
+            let spec = tokio::task::spawn_blocking(move || {
+                inspect_gguf_shard_spec(&path, cid_arg, alias_arg).map_err(|error| {
+                    tracing::warn!(%error, "could not read a model's layer layout for slicing");
+                    "this model's layer layout could not be read".to_string()
+                })
+            })
+            .await
+            .unwrap_or_else(|_| Err("layer layout inspection failed".to_string()));
+            specs.insert(cid.clone(), spec);
+        }
+        SliceableModel {
+            spec: specs[&cid].clone(),
+            cid,
+            alias,
+        }
+    }
 }
 
 #[async_trait]
 impl ModelSource for RegistryModels {
     async fn sliceable_models(&self) -> Vec<SliceableModel> {
         let mut models = Vec::new();
+        let mut seen = std::collections::HashSet::new();
         for caps in self.registry.local_models_async().await {
             if !crate::router::tools::backend_supports_tool_calling(&caps.backend) {
                 // Only llama.cpp models are split across RPC helpers.
                 continue;
             }
             let cid = caps.model_cid.to_hex();
-            let mut specs = self.specs.lock().await;
-            if !specs.contains_key(&cid) {
-                let path = self.verified_model_dir.join(format!("{cid}.gguf"));
-                let (cid_arg, alias) = (cid.clone(), caps.model_id.clone());
-                let spec = tokio::task::spawn_blocking(move || {
-                    inspect_gguf_shard_spec(&path, cid_arg, alias).map_err(|error| {
-                        tracing::warn!(%error, "could not read a model's layer layout for slicing");
-                        "this model's layer layout could not be read".to_string()
-                    })
-                })
-                .await
-                .unwrap_or_else(|_| Err("layer layout inspection failed".to_string()));
-                specs.insert(cid.clone(), spec);
+            if !seen.insert(cid.clone()) {
+                continue;
             }
-            models.push(SliceableModel {
-                spec: specs[&cid].clone(),
-                cid,
-                alias: caps.model_id.clone(),
-            });
+            models.push(self.sliceable_model(cid, caps.model_id.clone()).await);
+        }
+        // A verified local GGUF withheld from plain local serving (it does not
+        // fit this computer alone) can still be pooled across the trusted
+        // circle, so plan it whenever slice planning is running.
+        for (installed, _reason) in self.registry.withheld_installed_models().await {
+            if !installed.format.eq_ignore_ascii_case("gguf") {
+                continue;
+            }
+            let cid = installed.model_cid.to_hex();
+            if !seen.insert(cid.clone()) {
+                continue;
+            }
+            models.push(self.sliceable_model(cid, installed.model_id).await);
         }
         models
     }

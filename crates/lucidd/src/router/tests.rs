@@ -5532,3 +5532,226 @@ fn failover_non_transient_relay_error_is_unchanged() {
         "the first error is surfaced unchanged: {err}"
     );
 }
+
+const WITHHELD_REASON: &str = "it needs about 20 GiB but this computer is short by 10 GiB";
+
+/// Build a registry holding one locally installed GGUF that was withheld
+/// because it does not fit this computer: listed in `installed`, absent from
+/// the loaded snapshot, with the fit reason recorded.
+async fn registry_with_withheld_gguf(
+    alias: &str,
+) -> (tempfile::TempDir, Arc<ModelRegistry>, ModelCid) {
+    let temp = tempfile::tempdir().unwrap();
+    let source_root = temp.path().join("source");
+    let artifact_root = temp.path().join("artifacts");
+    let verified_root = artifact_root.join("verified-models");
+    std::fs::create_dir_all(&source_root).unwrap();
+    let source_path = source_root.join(format!("{alias}.gguf"));
+    std::fs::write(&source_path, format!("withheld model bytes for {alias}")).unwrap();
+    let store = Arc::new(phase_artifact_server::ArtifactStore::new(artifact_root).unwrap());
+    let registry = Arc::new(ModelRegistry::new(
+        NodeIdentity::generate(),
+        Arc::new(MockDht::default()),
+    ));
+    let caps = registry
+        .import_verified_gguf(
+            store,
+            source_root,
+            source_path,
+            verified_root,
+            alias,
+            8192,
+            1,
+            "llama.cpp",
+            false,
+        )
+        .await
+        .unwrap();
+    registry
+        .mark_model_unoffered(alias, WITHHELD_REASON.to_string())
+        .await;
+    assert!(
+        registry.local_models_async().await.is_empty(),
+        "a withheld model must not be in the loaded snapshot"
+    );
+    (temp, registry, caps.model_cid)
+}
+
+fn withheld_router(registry: Arc<ModelRegistry>) -> Router {
+    let identity = NodeIdentity::generate();
+    let policy = Arc::new(PolicyEngine::new_for_tests(
+        PolicyConfig::default(),
+        PolicyState::default(),
+    ));
+    Router::new(
+        Some(Arc::new(EchoWorker::new())),
+        registry,
+        policy,
+        identity,
+        build_test_discovery(),
+    )
+    .with_local_rpc_offload(true)
+}
+
+#[tokio::test]
+async fn withheld_model_with_ready_helper_plan_routes_trusted_circle_sharded() {
+    let (_temp, registry, cid) = registry_with_withheld_gguf("gemma4-26b").await;
+    let cid_hex = cid.to_hex();
+    let cluster = crate::cluster::quorum::test_support::cluster(&cid_hex, 3, &[4, 4]);
+    let router = withheld_router(registry).with_cluster_quorum(cluster.handle.clone());
+    cluster.poll().await;
+    cluster.poll().await;
+    assert!(
+        matches!(
+            cluster.handle.route_quorum(&cid_hex),
+            crate::cluster::quorum::RouteQuorum::Ready {
+                uses_helpers: true,
+                ..
+            }
+        ),
+        "helper plan should be ready before routing"
+    );
+
+    for requested in ["gemma4-26b", "GEMMA4-26B:latest", cid_hex.as_str()] {
+        let (decision, returned_cid) = router.route_with_cid(requested, false).await;
+        assert!(
+            matches!(decision.via, RouteVia::TrustedCircleSharded),
+            "{requested}: {:?}",
+            decision.via
+        );
+        assert_eq!(returned_cid, Some(cid), "{requested}");
+    }
+}
+
+#[tokio::test]
+async fn withheld_model_with_unready_quorum_refuses_retryably_and_never_routes_local() {
+    let (_temp, registry, cid) = registry_with_withheld_gguf("gemma4-26b").await;
+    let cid_hex = cid.to_hex();
+    let cluster = crate::cluster::quorum::test_support::cluster(&cid_hex, 3, &[4, 4]);
+    let router = withheld_router(registry).with_cluster_quorum(cluster.handle.clone());
+    // First poll: helpers are still warming, so the plan is not ready.
+    cluster.poll().await;
+    assert!(
+        matches!(
+            cluster.handle.route_quorum(&cid_hex),
+            crate::cluster::quorum::RouteQuorum::NotReady { .. }
+        ),
+        "plan should be waiting before routing"
+    );
+
+    let (decision, returned_cid) = router.route_with_cid("gemma4-26b", false).await;
+    assert!(
+        !matches!(decision.via, RouteVia::Local),
+        "withheld model must never route local: {:?}",
+        decision.via
+    );
+    let RouteVia::Refused { reason } = &decision.via else {
+        panic!("expected quorum refusal, got {:?}", decision.via);
+    };
+    assert!(
+        reason.starts_with(crate::cluster::quorum::QUORUM_REFUSAL_PREFIX),
+        "{reason}"
+    );
+    assert!(returned_cid.is_none());
+}
+
+#[tokio::test]
+async fn withheld_model_with_local_only_plan_refuses_with_capacity_explanation() {
+    let (_temp, registry, cid) = registry_with_withheld_gguf("gemma4-26b").await;
+    let cid_hex = cid.to_hex();
+    // This computer holds every slice: the plan is ready without helpers.
+    let cluster = crate::cluster::quorum::test_support::cluster(&cid_hex, 64, &[]);
+    let router = withheld_router(registry).with_cluster_quorum(cluster.handle.clone());
+    cluster.poll().await;
+    assert!(
+        matches!(
+            cluster.handle.route_quorum(&cid_hex),
+            crate::cluster::quorum::RouteQuorum::Ready {
+                uses_helpers: false,
+                ..
+            }
+        ),
+        "local-only plan should be ready before routing"
+    );
+
+    let (decision, returned_cid) = router.route_with_cid("gemma4-26b", false).await;
+    assert!(
+        !matches!(decision.via, RouteVia::Local),
+        "withheld model must never route local: {:?}",
+        decision.via
+    );
+    let RouteVia::Refused { reason } = &decision.via else {
+        panic!("expected capacity refusal, got {:?}", decision.via);
+    };
+    assert!(
+        reason.contains("no computer in the circle can run model 'gemma4-26b'"),
+        "{reason}"
+    );
+    assert!(reason.contains("short by 10 GiB"), "{reason}");
+    assert!(returned_cid.is_none());
+}
+
+#[tokio::test]
+async fn withheld_model_without_cluster_refuses_with_capacity_explanation() {
+    let (_temp, registry, _cid) = registry_with_withheld_gguf("gemma4-26b").await;
+    let router = withheld_router(registry);
+    let (decision, returned_cid) = router.route_with_cid("gemma4-26b", false).await;
+    assert!(
+        !matches!(decision.via, RouteVia::Local),
+        "withheld model must never route local: {:?}",
+        decision.via
+    );
+    let RouteVia::Refused { reason } = &decision.via else {
+        panic!("expected capacity refusal, got {:?}", decision.via);
+    };
+    assert!(
+        reason.contains("no computer in the circle can run model 'gemma4-26b'"),
+        "{reason}"
+    );
+    assert!(reason.contains("short by 10 GiB"), "{reason}");
+    assert!(returned_cid.is_none());
+}
+
+#[tokio::test]
+async fn withheld_model_refuses_local_only_with_offload_refusal() {
+    let (_temp, registry, cid) = registry_with_withheld_gguf("gemma4-26b").await;
+    let cid_hex = cid.to_hex();
+    let cluster = crate::cluster::quorum::test_support::cluster(&cid_hex, 3, &[4, 4]);
+    let router = withheld_router(registry).with_cluster_quorum(cluster.handle.clone());
+
+    // Even while the plan is still waiting...
+    cluster.poll().await;
+    let waiting = router.route("gemma4-26b", true).await;
+    assert!(
+        matches!(
+            &waiting.via,
+            RouteVia::Refused { reason } if reason == &local_only_offload_refusal("gemma4-26b")
+        ),
+        "{:?}",
+        waiting.via
+    );
+
+    // ...and once helpers make the sharded plan ready.
+    cluster.poll().await;
+    assert!(
+        matches!(
+            cluster.handle.route_quorum(&cid_hex),
+            crate::cluster::quorum::RouteQuorum::Ready {
+                uses_helpers: true,
+                ..
+            }
+        ),
+        "helper plan should be ready before routing"
+    );
+    let (decision, returned_cid) = router.route_with_cid("gemma4-26b", true).await;
+    assert!(
+        !matches!(decision.via, RouteVia::Local),
+        "withheld model must never route local: {:?}",
+        decision.via
+    );
+    let RouteVia::Refused { reason } = &decision.via else {
+        panic!("expected local-only refusal, got {:?}", decision.via);
+    };
+    assert_eq!(reason, &local_only_offload_refusal("gemma4-26b"));
+    assert!(returned_cid.is_none());
+}
