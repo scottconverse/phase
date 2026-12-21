@@ -5541,6 +5541,13 @@ const WITHHELD_REASON: &str = "it needs about 20 GiB but this computer is short 
 async fn registry_with_withheld_gguf(
     alias: &str,
 ) -> (tempfile::TempDir, Arc<ModelRegistry>, ModelCid) {
+    registry_with_withheld_gguf_on_transport(alias, Arc::new(MockDht::default())).await
+}
+
+async fn registry_with_withheld_gguf_on_transport(
+    alias: &str,
+    transport: Arc<MockDht>,
+) -> (tempfile::TempDir, Arc<ModelRegistry>, ModelCid) {
     let temp = tempfile::tempdir().unwrap();
     let source_root = temp.path().join("source");
     let artifact_root = temp.path().join("artifacts");
@@ -5549,10 +5556,7 @@ async fn registry_with_withheld_gguf(
     let source_path = source_root.join(format!("{alias}.gguf"));
     std::fs::write(&source_path, format!("withheld model bytes for {alias}")).unwrap();
     let store = Arc::new(phase_artifact_server::ArtifactStore::new(artifact_root).unwrap());
-    let registry = Arc::new(ModelRegistry::new(
-        NodeIdentity::generate(),
-        Arc::new(MockDht::default()),
-    ));
+    let registry = Arc::new(ModelRegistry::new(NodeIdentity::generate(), transport));
     let caps = registry
         .import_verified_gguf(
             store,
@@ -5754,4 +5758,113 @@ async fn withheld_model_refuses_local_only_with_offload_refusal() {
     };
     assert_eq!(reason, &local_only_offload_refusal("gemma4-26b"));
     assert!(returned_cid.is_none());
+}
+
+/// Publish a signed advertisement in `transport` for a trusted peer serving
+/// the withheld model's exact CID, and pin that peer on `router`. Returns the
+/// serving peer's id.
+async fn attach_serving_trusted_peer(
+    router: Router,
+    transport: &MockDht,
+    alias: &str,
+    cid: ModelCid,
+) -> (Router, PeerId, tempfile::TempDir) {
+    let peer_identity = NodeIdentity::generate();
+    let serving_peer = peer_id_of(&peer_identity);
+    let mut caps = sample_caps(alias, 9);
+    caps.model_cid = cid;
+    let ad = crate::registry::SignedModelAdvertisement::sign(caps, &peer_identity).unwrap();
+    transport
+        .put_record(cid.dht_key(), ad.encode().unwrap())
+        .await
+        .unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let evidence = Arc::new(
+        EvidenceRuntime::open(
+            temp.path().join("evidence.log"),
+            *router.phase_net.local_peer_id(),
+        )
+        .unwrap(),
+    );
+    evidence
+        .set_operator_override(
+            serving_peer,
+            OperatorOverride {
+                pinned: true,
+                blocked: false,
+            },
+        )
+        .unwrap();
+    (router.with_evidence_runtime(evidence), serving_peer, temp)
+}
+
+#[tokio::test]
+async fn withheld_model_with_unready_quorum_routes_to_a_peer_that_serves_it() {
+    let transport = Arc::new(MockDht::default());
+    let (_temp, registry, cid) =
+        registry_with_withheld_gguf_on_transport("gemma4-26b", transport.clone()).await;
+    let cid_hex = cid.to_hex();
+    let cluster = crate::cluster::quorum::test_support::cluster(&cid_hex, 3, &[4, 4]);
+    let router = withheld_router(registry).with_cluster_quorum(cluster.handle.clone());
+    // First poll: helpers are still warming, so the plan is not ready.
+    cluster.poll().await;
+    assert!(
+        matches!(
+            cluster.handle.route_quorum(&cid_hex),
+            crate::cluster::quorum::RouteQuorum::NotReady { .. }
+        ),
+        "plan should be waiting before routing"
+    );
+    let (router, serving_peer, _evidence_temp) =
+        attach_serving_trusted_peer(router, &transport, "gemma4-26b", cid).await;
+
+    let (decision, returned_cid) = router.route_with_cid("gemma4-26b", false).await;
+    assert!(
+        !matches!(decision.via, RouteVia::Local),
+        "withheld model must never route local: {:?}",
+        decision.via
+    );
+    assert!(
+        matches!(decision.via, RouteVia::Peer { peer_id } if peer_id == serving_peer),
+        "expected route to serving peer {serving_peer}, got {:?}",
+        decision.via
+    );
+    assert_eq!(returned_cid, Some(cid));
+}
+
+#[tokio::test]
+async fn withheld_model_with_local_only_plan_routes_to_a_peer_that_serves_it() {
+    let transport = Arc::new(MockDht::default());
+    let (_temp, registry, cid) =
+        registry_with_withheld_gguf_on_transport("gemma4-26b", transport.clone()).await;
+    let cid_hex = cid.to_hex();
+    // This computer holds every slice: the plan is ready without helpers.
+    let cluster = crate::cluster::quorum::test_support::cluster(&cid_hex, 64, &[]);
+    let router = withheld_router(registry).with_cluster_quorum(cluster.handle.clone());
+    cluster.poll().await;
+    assert!(
+        matches!(
+            cluster.handle.route_quorum(&cid_hex),
+            crate::cluster::quorum::RouteQuorum::Ready {
+                uses_helpers: false,
+                ..
+            }
+        ),
+        "local-only plan should be ready before routing"
+    );
+    let (router, serving_peer, _evidence_temp) =
+        attach_serving_trusted_peer(router, &transport, "gemma4-26b", cid).await;
+
+    let (decision, returned_cid) = router.route_with_cid("gemma4-26b", false).await;
+    assert!(
+        !matches!(decision.via, RouteVia::Local),
+        "withheld model must never route local: {:?}",
+        decision.via
+    );
+    assert!(
+        matches!(decision.via, RouteVia::Peer { peer_id } if peer_id == serving_peer),
+        "expected route to serving peer {serving_peer}, got {:?}",
+        decision.via
+    );
+    assert_eq!(returned_cid, Some(cid));
 }
