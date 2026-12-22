@@ -2458,6 +2458,22 @@ mod win_job {
         }
         Ok(())
     }
+
+    /// Test helper: a real handle that is not a Job Object, so
+    /// `AssignProcessToJobObject` fails the way an unusable job would.
+    #[cfg(test)]
+    pub(super) fn non_job_handle_for_test() -> Result<ManagedRpcJob> {
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        let handle =
+            unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, std::process::id()) };
+        if handle.is_null() {
+            return Err(std::io::Error::last_os_error())
+                .context("open a non-job handle for the assignment failure test");
+        }
+        Ok(ManagedRpcJob(handle as isize))
+    }
 }
 
 enum StartOutcome {
@@ -2643,6 +2659,39 @@ async fn cluster_enabled_becomes(node_config: &NodeConfigStore, enabled: bool, e
     }
 }
 
+/// Assign the freshly spawned server to its kill-on-close job. If the job
+/// cannot take it, the server must not be left running outside the lifeline:
+/// kill it and wait (bounded) for it to be reaped before returning the error,
+/// so its loopback port and GPU context are released.
+#[cfg(windows)]
+async fn assign_spawned_rpc_child_to_job(
+    job: &win_job::ManagedRpcJob,
+    child: &mut Child,
+    port: u16,
+) -> Result<()> {
+    if let Err(error) = win_job::assign_to_rpc_job(job, child) {
+        if let Err(kill_error) = child.start_kill() {
+            tracing::warn!(
+                %kill_error,
+                port,
+                "failed to stop ggml-rpc-server after a failed job assignment"
+            );
+        }
+        if tokio::time::timeout(MANAGED_RPC_REAP_TIMEOUT, child.wait())
+            .await
+            .is_err()
+        {
+            tracing::warn!(
+                port,
+                "ggml-rpc-server did not exit after a failed job assignment"
+            );
+            // `kill_on_drop` terminates it when `child` drops on return.
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
 /// Re-verify the pinned binary, then spawn it on a fresh ephemeral loopback
 /// port inside a cleared environment, under the Unix lifeline guard or, on
 /// Windows, directly inside a kill-on-close Job Object.
@@ -2692,11 +2741,16 @@ async fn spawn_managed_rpc_server(config: &ManagedRpcServerConfig) -> Result<Man
     #[cfg(windows)]
     {
         // `env_clear` also removed what Winsock and the C runtime need to
-        // start, so give the child the system directories back.
-        let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
-        cmd.env("PATH", format!("{root}\\System32;{root}"))
-            .env("SystemRoot", &root)
-            .env("WINDIR", &root);
+        // start, so give it the same minimal Windows environment as
+        // `llama-server.exe`: an absolute `SystemRoot`/`WINDIR`, system-only
+        // `PATH`, and `TEMP`/`TMP` for GPU/Vulkan shader caches.
+        for (key, value) in crate::worker_llama::windows_child_env(
+            std::env::var_os("SystemRoot"),
+            std::env::var_os("TEMP"),
+            std::env::var_os("TMP"),
+        ) {
+            cmd.env(key, value);
+        }
     }
     for (key, value) in &config.extra_env {
         cmd.env(key, value);
@@ -2736,13 +2790,18 @@ async fn spawn_managed_rpc_server(config: &ManagedRpcServerConfig) -> Result<Man
         config.binary.path().display()
     );
     let mut child = cmd.spawn().with_context(|| spawn_error)?;
+    // Narrow crash window: the child starts runnable before it is assigned
+    // below, so a lucidd crash or SIGKILL in this one-call gap can leave the
+    // server outside the job. Creation-time association
+    // (`PROC_THREAD_ATTRIBUTE_JOB_LIST`) would close it, but neither std nor
+    // tokio's `Command` exposes a `STARTUPINFOEX` attribute list on stable
+    // Rust, and `CREATE_SUSPENDED` would need the primary thread handle to
+    // resume, which they do not expose either.
+    //
     // The job must own the server for its whole life; a failure here would
     // leave it outside the kill-on-close lifeline, so refuse to run it.
     #[cfg(windows)]
-    if let Err(error) = win_job::assign_to_rpc_job(&job, &child) {
-        let _ = child.start_kill();
-        return Err(error);
-    }
+    assign_spawned_rpc_child_to_job(&job, &mut child, port).await?;
     let lifeline = child.stdin.take();
     let (accepted_tx, accepted) = tokio::sync::watch::channel(0_u64);
     let (server_pid_tx, server_pid) = tokio::sync::watch::channel(None);
@@ -2861,8 +2920,8 @@ async fn wait_managed_rpc_server_ready(
 /// Stop the server and wait for it, so its port and GPU context are released
 /// before this returns: on Unix closing the lifeline makes the guard SIGKILL
 /// the server, reap it, and exit; on Windows the child is the server, so it is
-/// killed directly (the job is the crash-time lifeline, not the stop path).
-/// Killing both directly is only the fallback.
+/// killed directly and its kill-on-close job is closed so any descendants it
+/// started are terminated too. Killing both directly is only the fallback.
 async fn reap_managed_rpc_server(server: &mut ManagedRpcServer) {
     drop(server.lifeline.take());
     // Windows has no lifeline to close: stop the direct child now, then wait.
@@ -2896,21 +2955,16 @@ async fn reap_managed_rpc_server(server: &mut ManagedRpcServer) {
                     .await;
             }
         }
-        // Closing the kill-on-close job terminates the server and anything
-        // it started, which is also what a lucidd crash does.
-        #[cfg(windows)]
-        {
-            tracing::debug!(
-                pid = ?*server.server_pid.borrow(),
-                port = server.port,
-                "closing the ggml-rpc-server job after a reap timeout"
-            );
-            drop(server.job.take());
-        }
         if let Err(error) = server.child.kill().await {
             tracing::warn!(%error, port = server.port, "failed to kill ggml-rpc-server");
         }
     }
+    // Close the kill-on-close job on every stop path, not only after a reap
+    // timeout: descendants the server started are terminated with it (the
+    // job is also the crash-time lifeline), and the handle is released before
+    // returning to backoff/idle.
+    #[cfg(windows)]
+    drop(server.job.take());
 }
 
 /// Wire envelope carried inside `ShardStageRequest::plan_bytes` (opaque to `phase-net`).
@@ -3995,26 +4049,7 @@ export PHASE_FAKE_GGML_RPC_BIND_DELAY_MS={bind_delay}
         #[cfg(windows)]
         fn fake_rpc_server_exe() -> PathBuf {
             let test_exe = std::env::current_exe().unwrap();
-            // Walk up to the profile directory (`.../<target>/debug`), which
-            // holds test binaries in `deps/` or, on newer cargo layouts, in
-            // `build/lucidd/<hash>/out/`.
-            let mut search_dirs: Vec<PathBuf> = Vec::new();
-            for ancestor in test_exe.ancestors().skip(1) {
-                search_dirs.push(ancestor.to_path_buf());
-                let name = ancestor.file_name().map(|name| name.to_os_string());
-                if matches!(
-                    name.as_deref().and_then(|name| name.to_str()),
-                    Some("debug" | "release")
-                ) {
-                    search_dirs.push(ancestor.join("deps"));
-                    if let Ok(entries) = std::fs::read_dir(ancestor.join("build").join("lucidd")) {
-                        for entry in entries.flatten() {
-                            search_dirs.push(entry.path().join("out"));
-                        }
-                    }
-                    break;
-                }
-            }
+            let search_dirs = fake_rpc_server_search_dirs(&test_exe);
             let mut newest: Option<(std::time::SystemTime, PathBuf)> = None;
             for dir in search_dirs {
                 let Ok(entries) = std::fs::read_dir(&dir) else {
@@ -4039,6 +4074,55 @@ export PHASE_FAKE_GGML_RPC_BIND_DELAY_MS={bind_delay}
                 "the fake_ggml_rpc_server test target is not built; run `cargo test -p lucidd` \
                  (all targets) or build it with `cargo test -p lucidd --test fake_ggml_rpc_server --no-run`",
             )
+        }
+
+        /// Directories that can hold the `fake_ggml_rpc_server` test binary
+        /// for the cargo profile that built `test_exe`.
+        #[cfg(windows)]
+        fn fake_rpc_server_search_dirs(test_exe: &Path) -> Vec<PathBuf> {
+            // Walk up to the profile directory (whatever name cargo gave it:
+            // `debug`, `release`, or a custom `--profile`), identified by the
+            // `deps/` directory that holds the integration-test binaries. The
+            // same profile also holds build-script output under
+            // `build/<pkg>/<hash>/out/`.
+            let mut search_dirs: Vec<PathBuf> = Vec::new();
+            for ancestor in test_exe.ancestors().skip(1) {
+                search_dirs.push(ancestor.to_path_buf());
+                let deps = ancestor.join("deps");
+                if deps.is_dir() {
+                    search_dirs.push(deps);
+                    if let Ok(entries) = std::fs::read_dir(ancestor.join("build").join("lucidd")) {
+                        for entry in entries.flatten() {
+                            search_dirs.push(entry.path().join("out"));
+                        }
+                    }
+                    break;
+                }
+            }
+            search_dirs
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn fake_rpc_server_search_dirs_accepts_any_profile_name() {
+            let dir = tempfile::tempdir().unwrap();
+            let profile = dir.path().join("release-lto");
+            let deps = profile.join("deps");
+            let out = profile
+                .join("build")
+                .join("lucidd")
+                .join("abc123")
+                .join("out");
+            std::fs::create_dir_all(&deps).unwrap();
+            std::fs::create_dir_all(&out).unwrap();
+            let test_exe = deps.join("lucidd-0123abcdef.exe");
+            std::fs::write(&test_exe, b"").unwrap();
+            let dirs = fake_rpc_server_search_dirs(&test_exe);
+            assert!(dirs.contains(&deps), "{dirs:?}");
+            assert!(
+                dirs.contains(&out),
+                "a custom profile's build output directory is searched: {dirs:?}"
+            );
         }
 
         /// A server spawned on Windows, waited ready, and then killed by
@@ -4116,6 +4200,118 @@ export PHASE_FAKE_GGML_RPC_BIND_DELAY_MS={bind_delay}
                 );
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
+        }
+
+        /// The Windows server starts from a cleared environment with only the
+        /// Winsock prerequisites and the temp directories GPU/Vulkan shader
+        /// caches need: the same minimal environment as `llama-server.exe`.
+        #[cfg(windows)]
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn windows_managed_server_keeps_a_hardened_child_environment() {
+            let fixture = WindowsFixture::new();
+            let pid_file = fixture.dir.path().join("server.pid");
+            let env_file = fixture.dir.path().join("server.env");
+            let mut config = fixture.config(&pid_file);
+            config.extra_env.push((
+                "PHASE_FAKE_GGML_RPC_ENV_FILE".into(),
+                env_file.display().to_string(),
+            ));
+            let mut server = spawn_managed_rpc_server(&config)
+                .await
+                .expect("spawn the stand-in without /bin/sh");
+            wait_managed_rpc_server_ready(&mut server, Duration::from_secs(15))
+                .await
+                .expect("the direct child becomes ready");
+            let dump =
+                std::fs::read_to_string(&env_file).expect("the stand-in records its environment");
+            let variable = |key: &str| {
+                dump.lines()
+                    .find_map(|line| line.strip_prefix(&format!("{key}=")).map(str::to_string))
+            };
+            let root = variable("SystemRoot").expect("SystemRoot is set");
+            assert!(
+                Path::new(&root).is_absolute(),
+                "SystemRoot must be absolute, got {root:?}"
+            );
+            assert_eq!(variable("WINDIR").as_deref(), Some(root.as_str()));
+            assert!(
+                variable("PATH").is_some_and(|path| path.contains("System32")),
+                "PATH keeps the system directories"
+            );
+            let temp = std::env::var_os("TEMP")
+                .expect("the test process has TEMP on Windows")
+                .to_string_lossy()
+                .into_owned();
+            assert_eq!(
+                variable("TEMP").as_deref(),
+                Some(temp.as_str()),
+                "TEMP is preserved for GPU/Vulkan shader caches"
+            );
+            let tmp = std::env::var_os("TMP")
+                .expect("the test process has TMP on Windows")
+                .to_string_lossy()
+                .into_owned();
+            assert_eq!(
+                variable("TMP").as_deref(),
+                Some(tmp.as_str()),
+                "TMP is preserved for GPU/Vulkan shader caches"
+            );
+            reap_managed_rpc_server(&mut server).await;
+        }
+
+        /// Reaping closes the kill-on-close job handle on the normal stop path
+        /// too, so descendants of the server cannot outlive it.
+        #[cfg(windows)]
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn windows_reap_closes_the_job_even_when_the_server_exits_in_time() {
+            let fixture = WindowsFixture::new();
+            let pid_file = fixture.dir.path().join("server.pid");
+            let mut server = spawn_managed_rpc_server(&fixture.config(&pid_file))
+                .await
+                .expect("spawn the stand-in without /bin/sh");
+            wait_managed_rpc_server_ready(&mut server, Duration::from_secs(15))
+                .await
+                .expect("the direct child becomes ready");
+            assert!(server.job.is_some(), "the server starts inside its job");
+            reap_managed_rpc_server(&mut server).await;
+            assert!(
+                server.job.is_none(),
+                "reap closes the job handle so no descendant survives the server"
+            );
+            assert!(
+                server.child.id().is_none(),
+                "reap waited for the direct child to exit"
+            );
+        }
+
+        /// If the job cannot take the freshly spawned server, the server is
+        /// stopped and reaped before the spawn returns an error, so it cannot
+        /// keep the loopback port or a GPU handle.
+        #[cfg(windows)]
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn windows_assign_failure_kills_and_reaps_the_server() {
+            let job = crate::shard_worker::win_job::non_job_handle_for_test()
+                .expect("open a non-job handle");
+            let mut command = Command::new(fake_rpc_server_exe());
+            command
+                .arg("-p")
+                .arg("0")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .kill_on_drop(true);
+            let mut child = command.spawn().expect("spawn the stand-in");
+            let error = assign_spawned_rpc_child_to_job(&job, &mut child, 0)
+                .await
+                .expect_err("a non-job handle cannot take the process");
+            assert!(
+                format!("{error:#}").contains("assign ggml-rpc-server"),
+                "{error:#}"
+            );
+            assert!(
+                child.id().is_none(),
+                "a failed assignment waits for the child to be reaped before returning"
+            );
         }
 
         #[cfg(unix)]
