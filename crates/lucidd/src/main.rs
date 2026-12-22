@@ -800,6 +800,13 @@ fn relay_reservation_target(raw: &str) -> Result<(PeerId, String), String> {
     Ok((peer_id, format!("{candidate}/p2p-circuit")))
 }
 
+/// Whether this node installs the connection-triggered DHT re-announcement
+/// hook. Nodes whose DHT publication is permanently off (Tor Join-Only,
+/// ConsumeOnly, Infrastructure) never publish, so they skip it entirely.
+fn installs_peer_republisher(tor_socks5_active: bool, mode: NodeMode) -> bool {
+    !tor_socks5_active && !matches!(mode, NodeMode::ConsumeOnly | NodeMode::Infrastructure)
+}
+
 fn validate_web_gateway_cli(cli: &Cli, tor_socks5_active: bool) -> Result<(), &'static str> {
     if cli.web_gateway_trusted_proxy.is_some() && cli.web_gateway_listen.is_none() {
         return Err("--web-gateway-trusted-proxy requires --web-gateway-listen");
@@ -2365,12 +2372,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // authorized peer connects instead; the registry rate-limits the pass.
     // Nodes whose DHT publication is permanently off (Tor Join-Only,
     // ConsumeOnly, Infrastructure) never install the republisher at all.
-    if !tor_socks5_active
-        && !matches!(
-            effective_mode,
-            NodeMode::ConsumeOnly | NodeMode::Infrastructure
-        )
-    {
+    if installs_peer_republisher(tor_socks5_active, effective_mode) {
         let consumer_for_announce = Arc::downgrade(&consumer);
         let policy_for_announce = policy.clone();
         let republisher = Arc::new(lucidd::registry::PeerRepublisher::new(
@@ -4394,6 +4396,21 @@ fn backfill_legacy_approved_sources(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peer_republisher_install_guard_skips_non_publishing_modes() {
+        for mode in [NodeMode::Auto, NodeMode::Worker] {
+            assert!(installs_peer_republisher(false, mode));
+            assert!(
+                !installs_peer_republisher(true, mode),
+                "Tor Join-Only nodes must not install the republisher"
+            );
+        }
+        for mode in [NodeMode::ConsumeOnly, NodeMode::Infrastructure] {
+            assert!(!installs_peer_republisher(false, mode));
+            assert!(!installs_peer_republisher(true, mode));
+        }
+    }
 
     #[tokio::test]
     async fn public_maintenance_does_not_wait_for_compound_mutation_gate() {

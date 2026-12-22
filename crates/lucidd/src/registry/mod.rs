@@ -64,6 +64,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -1608,71 +1609,71 @@ impl PeerRepublisher {
     }
 
     /// Synchronous callback suitable for
-    /// [`phase_net::discovery::Discovery::set_peer_connect_handler`]. Events
-    /// are queued on a bounded channel to one coalescing worker task, so the
-    /// swarm driver never waits and at most one worker runs per republisher.
-    /// A notification that arrives inside the throttle window arms one
-    /// guaranteed trailing pass at the end of the window.
+    /// [`phase_net::discovery::Discovery::set_peer_connect_handler`]. An
+    /// unauthorized peer returns immediately and cannot occupy shared state.
+    /// Authorized connections set a coalescing pending latch and wake one
+    /// worker task, so the swarm driver never waits and at most one worker
+    /// runs per republisher. A notification that arrives during a pass or
+    /// inside the throttle window is never lost: the worker runs one trailing
+    /// pass when the window ends.
     pub fn callback(self: &Arc<Self>) -> phase_net::discovery::PeerConnectHandler {
-        let (tx, rx) = tokio::sync::mpsc::channel(1);
         let weak_registry = self.registry.clone();
-        let is_authorized = Arc::clone(&self.is_authorized);
         let interval = self.interval;
+        let is_authorized = Arc::clone(&self.is_authorized);
+        let pending = Arc::new(AtomicBool::new(false));
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let worker_pending = Arc::clone(&pending);
+        let worker_notify = Arc::clone(&notify);
         tokio::spawn(async move {
-            peer_republish_worker(weak_registry, is_authorized, interval, rx).await;
+            peer_republish_worker(weak_registry, interval, worker_pending, worker_notify).await;
         });
         Arc::new(move |peer| {
-            let _ = tx.try_send(peer);
+            // Runs on the swarm driver thread only for the first Identify of
+            // a connected peer. `is_authorized_peer` reads local enrollment
+            // and policy state into a small in-memory set (no network I/O).
+            if !is_authorized(peer) {
+                return;
+            }
+            pending.store(true, Ordering::Release);
+            notify.notify_one();
         })
     }
 }
 
 async fn peer_republish_worker(
     registry: std::sync::Weak<ModelRegistry>,
-    is_authorized: Arc<dyn Fn(PeerId) -> bool + Send + Sync>,
     interval: Duration,
-    mut rx: tokio::sync::mpsc::Receiver<PeerId>,
+    pending: Arc<AtomicBool>,
+    notify: Arc<tokio::sync::Notify>,
 ) {
     let mut last_pass: Option<tokio::time::Instant> = None;
-    let mut trailing_armed = false;
     loop {
-        let deadline =
-            trailing_armed.then(|| last_pass.unwrap_or_else(tokio::time::Instant::now) + interval);
-        let received = match deadline {
-            Some(deadline) => tokio::select! {
-                message = rx.recv() => Some(message),
-                _ = tokio::time::sleep_until(deadline) => None,
-            },
-            None => Some(rx.recv().await),
-        };
-        let Some(peer) = received else {
-            // Trailing pass window ended with at least one pending event.
-            trailing_armed = false;
-            let Some(registry) = registry.upgrade() else {
+        // Wait for an authorized connection notification. The latch coalesces
+        // any number of connections between passes and cannot be consumed by
+        // an unauthorized peer.
+        loop {
+            if pending.swap(false, Ordering::AcqRel) {
                 break;
-            };
-            registry.republish_advertisements_now().await;
-            last_pass = Some(tokio::time::Instant::now());
-            continue;
-        };
-        let Some(peer) = peer else {
-            // Callback and its sender were dropped.
-            break;
-        };
-        if !is_authorized(peer) {
-            continue;
+            }
+            notify.notified().await;
+            if pending.swap(false, Ordering::AcqRel) {
+                break;
+            }
         }
-        let now = tokio::time::Instant::now();
-        if last_pass.is_some_and(|at| now.duration_since(at) < interval) {
-            trailing_armed = true;
-            continue;
+        // Run at most one pass per interval. Notifications that arrive while
+        // waiting for the window to end are covered by the pass that follows.
+        if let Some(last) = last_pass {
+            let deadline = last + interval;
+            if tokio::time::Instant::now() < deadline {
+                tokio::time::sleep_until(deadline).await;
+            }
         }
+        let _ = pending.swap(false, Ordering::AcqRel);
         let Some(registry) = registry.upgrade() else {
             break;
         };
         registry.republish_advertisements_now().await;
         last_pass = Some(tokio::time::Instant::now());
-        trailing_armed = false;
     }
 }
 
@@ -3042,6 +3043,9 @@ impl ModelRegistry {
         self.republish_advertisements_now().await;
     }
 
+    /// True when any periodic publication task is active: an alias,
+    /// content-provider, or loaded-model advertisement refresh task, or the
+    /// catalog refresh task.
     async fn has_active_publications(&self) -> bool {
         if !self.alias_refresh_tasks.lock().await.is_empty() {
             return true;
@@ -3049,7 +3053,10 @@ impl ModelRegistry {
         if !self.provider_refresh_tasks.lock().await.is_empty() {
             return true;
         }
-        !self.refresh_tasks.lock().await.is_empty()
+        if !self.refresh_tasks.lock().await.is_empty() {
+            return true;
+        }
+        self.catalog_refresh_task.lock().await.is_some()
     }
 
     async fn republish_advertisements_now(&self) {
@@ -3164,9 +3171,14 @@ impl ModelRegistry {
             refresh_signed_advertisement(self.transport.as_ref(), &self.identity, &caps).await;
         }
 
-        // Signed catalog entry, only while publication is still enabled and
-        // at least one advertisement remains active.
-        if !self.dht_publish_permitted() || !self.has_active_publications().await {
+        // Signed catalog entry: mirror the periodic catalog refresh task,
+        // which publishes the signed catalog (with an empty model list when
+        // every loaded advertisement is paused or withdrawn) on each
+        // CATALOG_REFRESH_INTERVAL tick. Publish only while that task is
+        // running, so the connect-triggered pass does exactly what the timer
+        // does and no more.
+        let catalog_timer_running = self.catalog_refresh_task.lock().await.is_some();
+        if !self.dht_publish_permitted() || !catalog_timer_running {
             return;
         }
         if let Err(error) = publish_model_catalog(
