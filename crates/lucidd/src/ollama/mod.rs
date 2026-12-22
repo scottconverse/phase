@@ -2910,6 +2910,7 @@ async fn handle_consumer_status(State(state): State<AppState>, headers: HeaderMa
             "model_count": cids.len(),
             "enrollment": state.consumer.enrollment_status(),
             "onboarding_completed": node_cfg.onboarding_completed,
+            "auto_discover_local_models": node_cfg.auto_discover_local_models,
             "providing_enabled": if tor_socks5_active { false } else { node_cfg.providing_enabled },
             "cluster_enabled": if tor_socks5_active { false } else { node_cfg.cluster_enabled },
             "public_consume_enabled": node_cfg.public_consume_enabled,
@@ -3160,12 +3161,20 @@ async fn handle_control_telemetry(
         Some(provider) => provider().await.into_iter().map(|m| m.name).collect(),
         None => Vec::new(),
     };
-    // Slice counts and the quorum of the loaded (or first) sliced model.
+    // Prefer actively loading / in-flight request models ahead of resident
+    // models so the Activity Monitor displays the real slice split while a
+    // model is cold-loading instead of falling back to an unrelated idle model.
+    let mut preferred_quorum_models: Vec<String> = active_requests
+        .iter()
+        .map(|req| req.model.clone())
+        .collect();
+    preferred_quorum_models.extend(resident_models.iter().cloned());
+    // Slice counts and the quorum of the active, loaded, or first sliced model.
     // Labels and counts only: never PeerIds or addresses.
     let quorum = state
         .router
         .cluster_quorum()
-        .and_then(|quorum| quorum.telemetry(&resident_models));
+        .and_then(|quorum| quorum.telemetry(&preferred_quorum_models));
 
     let helper_peer_ids: std::collections::HashSet<PeerId> =
         traffic_rows.iter().map(|row| row.peer_id).collect();
@@ -4883,6 +4892,10 @@ struct SettingsUpdateRequest {
     /// Operator-chosen local disk budget (bytes) for storing AI models.
     #[serde(default, deserialize_with = "present_or_null")]
     disk_budget_bytes: Option<Option<u64>>,
+    /// Explicit opt-in ("Discover for me") for extended read-only discovery of
+    /// local inference engines and GGUF stores.
+    #[serde(default)]
+    auto_discover_local_models: Option<bool>,
     /// Friendly device names for paired peers (`PeerId → label`; empty label removes).
     #[serde(default)]
     peer_labels: Option<std::collections::BTreeMap<String, String>>,
@@ -4959,6 +4972,9 @@ async fn handle_control_settings(
     let node_cfg = match state.node_config.update(|cfg| {
         if let Some(done) = req.onboarding_completed {
             cfg.onboarding_completed = done;
+        }
+        if let Some(auto_discover) = req.auto_discover_local_models {
+            cfg.auto_discover_local_models = auto_discover;
         }
         if let Some(serve_content) = req.serve_model_content {
             cfg.serve_model_content = serve_content;
@@ -5120,6 +5136,9 @@ async fn handle_control_settings(
                 if req.onboarding_completed.is_some() {
                     cfg.onboarding_completed = prev_cfg.onboarding_completed;
                 }
+                if req.auto_discover_local_models.is_some() {
+                    cfg.auto_discover_local_models = prev_cfg.auto_discover_local_models;
+                }
                 if req.serve_model_content.is_some() {
                     cfg.serve_model_content = prev_cfg.serve_model_content;
                 }
@@ -5201,6 +5220,9 @@ async fn handle_control_settings(
         }
         state.registry.clear_public_pool();
     }
+    if node_cfg.auto_discover_local_models != prev_cfg.auto_discover_local_models {
+        *state.cached_probe.write().await = None;
+    }
     if node_cfg.providing_enabled != prev_cfg.providing_enabled {
         if let Err(err) = state
             .registry
@@ -5217,6 +5239,7 @@ async fn handle_control_settings(
         StatusCode::OK,
         serde_json::json!({
             "onboarding_completed": node_cfg.onboarding_completed,
+            "auto_discover_local_models": node_cfg.auto_discover_local_models,
             "providing_enabled": node_cfg.providing_enabled,
             "public_consume_enabled": node_cfg.public_consume_enabled,
             "public_donate_enabled": if state.tor_socks5_proxy.is_some() { false } else { node_cfg.public_donate_enabled },

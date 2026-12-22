@@ -3529,7 +3529,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         else {
                             continue;
                         };
-                        if lucidd::runtime_manager::is_mmproj_filename(&model_id) {
+                        if lucidd::runtime_manager::is_mmproj_filename(&model_id)
+                            || lucidd::runtime_manager::is_mtp_draft_filename(&model_id)
+                        {
                             continue;
                         }
                         let size_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
