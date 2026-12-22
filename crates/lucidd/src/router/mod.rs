@@ -355,7 +355,6 @@ pub(crate) fn is_busy_dispatch_error(error: &RouterError) -> bool {
 /// so an offline peer cannot hide them.
 fn is_policy_or_auth_refusal(error: &RouterError) -> bool {
     match error {
-        RouterError::Refused { .. } => true,
         RouterError::Relay(reason) => {
             let Some(refusal) = reason.strip_prefix("peer refused: ") else {
                 return false;
@@ -2073,7 +2072,11 @@ impl Router {
                                     );
                                 }
                                 Err(e) => {
-                                    warn!(peer = %fb, error = %e, "fallback peer also failed");
+                                    warn!(
+                                        peer = %fb,
+                                        error = %failover_log_summary(&e),
+                                        "fallback peer also failed"
+                                    );
                                     errors.push(e);
                                 }
                             }
