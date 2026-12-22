@@ -2933,7 +2933,7 @@ fn llama_server_command(
 /// temp directories, and a `PATH` limited to the system directories.
 /// `SystemRoot` falls back to `C:\Windows` when unset or relative.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn windows_child_env(
+pub(crate) fn windows_child_env(
     system_root: Option<std::ffi::OsString>,
     temp: Option<std::ffi::OsString>,
     tmp: Option<std::ffi::OsString>,
