@@ -4011,9 +4011,9 @@ fn a_peer_queue_timeout_is_recorded_as_load_not_a_transport_fault() {
     );
 }
 
-// --- peer failover surfaces busy, not a final 500 ---------------------
+// --- peer failover error ranking ---------------------------------------
 
-/// (a) The first peer's transport error must not hide later busy refusals:
+/// The first peer's transport error must not hide later busy refusals:
 /// when any attempt said busy, the caller sees a busy error (HTTP 503).
 #[test]
 fn failover_with_any_busy_attempt_surfaces_busy() {
@@ -4027,56 +4027,122 @@ fn failover_with_any_busy_attempt_surfaces_busy() {
         matches!(&err, RouterError::Relay(reason) if reason.contains("peer refused: busy")),
         "the busy attempt itself must be surfaced: {err}"
     );
-}
 
-/// (b) Every attempt failed in the pre-first-frame window (open/frame-length
-/// errors): transient under load, so the caller gets busy, not a 500.
-#[test]
-fn failover_with_only_transient_relay_open_errors_surfaces_busy() {
+    // Order does not matter: a busy refusal first still wins.
     let err = select_failover_error(vec![
-        RouterError::Relay("open live relay: write live relay open envelope: broken pipe".into()),
-        RouterError::Relay("live relay decision: read live relay frame length".into()),
+        RouterError::Relay("peer refused: busy: busy: queue full".into()),
+        RouterError::Relay("open live relay: connection reset by peer".into()),
     ]);
     assert!(is_busy_dispatch_error(&err), "expected busy, got {err}");
-    assert!(
-        matches!(&err, RouterError::Relay(reason)
-            if reason.starts_with("peer refused: busy:")
-                && reason.contains("open live relay")),
-        "busy reason must keep the attempt reasons: {err}"
-    );
 }
 
-/// (c) A relay failure after the first frame was read is not transient and
-/// must never be re-labelled busy.
+/// A dial failure or offline peer is a transport error, never "busy": the
+/// original attempt error is surfaced so clients can tell a dead peer from
+/// queue saturation.
 #[test]
-fn failover_relay_error_after_the_first_frame_is_not_relabelled() {
-    let err = select_failover_error(vec![RouterError::Relay(
-        "write live relay frame body: connection lost mid-stream".into(),
-    )]);
+fn failover_offline_peer_is_not_relabelled_busy() {
+    let offline = "open live relay: dial failed: connection refused";
+    let err = select_failover_error(vec![RouterError::Relay(offline.into())]);
     assert!(
         !is_busy_dispatch_error(&err),
-        "post-output must stay failing: {err}"
+        "an offline peer must not become busy: {err}"
     );
     assert!(
-        matches!(&err, RouterError::Relay(reason) if reason.contains("mid-stream")),
-        "the original error must be kept: {err}"
+        matches!(&err, RouterError::Relay(reason) if reason == offline),
+        "the offline error must be surfaced unchanged: {err}"
+    );
+
+    // Every attempt failing in the pre-first-frame window stays a transport
+    // failure too; the first attempt's error is kept.
+    let first = "open live relay: write live relay open envelope: broken pipe";
+    let err = select_failover_error(vec![
+        RouterError::Relay(first.into()),
+        RouterError::Relay("live relay decision: read live relay frame length".into()),
+    ]);
+    assert!(
+        !is_busy_dispatch_error(&err),
+        "pre-frame transport failures must not become busy: {err}"
+    );
+    assert!(
+        matches!(&err, RouterError::Relay(reason) if reason == first),
+        "the first transport error must be surfaced unchanged: {err}"
     );
 }
 
-/// (d) A non-transient relay refusal (e.g. not authorized) stays as before,
-/// even when another attempt was transient.
+/// A remote peer controls the `Rejected` reason text. A reason that merely
+/// contains relay-open wording must not be relabelled busy.
 #[test]
-fn failover_non_transient_relay_error_is_unchanged() {
-    let first = "open live relay: write live relay open envelope: reset";
-    let err = select_failover_error(vec![
-        RouterError::Relay(first.into()),
-        RouterError::Relay("peer refused: not authorized for this model".into()),
-    ]);
-    assert!(!is_busy_dispatch_error(&err), "must not become busy: {err}");
-    assert!(
-        matches!(&err, RouterError::Relay(reason) if reason == first),
-        "the first error is surfaced unchanged: {err}"
-    );
+fn failover_rejected_reason_cannot_spoof_busy() {
+    for spoof in [
+        "peer refused: open live relay please retry",
+        "peer refused: read live relay frame length is 4",
+        "peer refused: write live relay open envelope later",
+    ] {
+        let err = select_failover_error(vec![RouterError::Relay(spoof.into())]);
+        assert!(
+            !is_busy_dispatch_error(&err),
+            "a peer-controlled reason must not become busy: {err}"
+        );
+        assert!(
+            matches!(&err, RouterError::Relay(reason) if reason == spoof),
+            "the peer's refusal must be kept as sent: {err}"
+        );
+    }
+}
+
+/// A policy or authorization refusal is definitive and outranks an earlier
+/// (or later) offline peer's transport error.
+#[test]
+fn failover_policy_or_auth_refusal_outranks_transport() {
+    let transport = "open live relay: connection reset by peer";
+    let auth = "peer refused: submitter not authorized or signer does not match delivering PeerId";
+    let policy = "peer refused: policy: model 'qwen' not in operator allowlist";
+
+    for (errors, expected) in [
+        (vec![transport, auth], auth),
+        (vec![auth, transport], auth),
+        (vec![transport, policy], policy),
+        (vec![policy, transport], policy),
+    ] {
+        let err = select_failover_error(
+            errors
+                .iter()
+                .map(|reason| RouterError::Relay((*reason).into()))
+                .collect(),
+        );
+        assert!(
+            matches!(&err, RouterError::Relay(reason) if reason == expected),
+            "expected {expected}, got {err}"
+        );
+        assert!(!is_busy_dispatch_error(&err), "must not become busy: {err}");
+    }
+}
+
+/// Busy outranks a policy or authorization refusal in either order.
+#[test]
+fn failover_busy_outranks_policy_or_auth_refusal() {
+    let busy = "peer refused: busy: busy: queue full";
+    let auth = "peer refused: submitter not authorized or signer does not match delivering PeerId";
+    let policy = "peer refused: policy: model 'qwen' not in operator allowlist";
+
+    for (errors, expected) in [
+        (vec![policy, busy], busy),
+        (vec![busy, policy], busy),
+        (vec![auth, busy], busy),
+        (vec![busy, auth], busy),
+    ] {
+        let err = select_failover_error(
+            errors
+                .iter()
+                .map(|reason| RouterError::Relay((*reason).into()))
+                .collect(),
+        );
+        assert!(
+            matches!(&err, RouterError::Relay(reason) if reason == expected),
+            "expected {expected}, got {err}"
+        );
+        assert!(is_busy_dispatch_error(&err), "expected busy, got {err}");
+    }
 }
 
 // --- Admission is re-checked after a queue wait --------------------------
