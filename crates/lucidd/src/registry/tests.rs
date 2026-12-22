@@ -992,7 +992,7 @@ async fn peer_connect_callback_runs_trailing_pass_for_throttled_connection() {
 
     callback(first);
     let first_pass = wait_for(
-        || transport.put_count_with_prefix(ALIAS_KEY_PREFIX) >= alias_before + 1,
+        || transport.put_count_with_prefix(ALIAS_KEY_PREFIX) > alias_before,
         Duration::from_secs(1),
         10,
     )
