@@ -924,11 +924,14 @@ fn validate_local_wasm_cli(
 /// runtime binary. On Linux a CUDA build loads the CUDA 12 runtime libraries
 /// from the host's install, found next to `libggml-cuda.so`, via
 /// `LD_LIBRARY_PATH`. On Windows, when the verified `llama-server --list-devices`
-/// lists several Vulkan adapters, the single device LUCID uses (largest VRAM,
-/// discrete first) is passed as `--device VulkanN` — the listed device name,
-/// not a raw `GGML_VK_VISIBLE_DEVICES` index which ggml maps before filtering
-/// and deduplication, so it can pin the wrong GPU. Both pinned `llama-server`
-/// and `ggml-rpc-server` (b13526) accept `--device`.
+/// lists several Vulkan adapters, the single device LUCID uses (discrete
+/// first, then largest memory) is passed as `--device VulkanN` — the listed
+/// device name, not a raw `GGML_VK_VISIBLE_DEVICES` index which ggml maps
+/// before filtering and deduplication, so it can pin the wrong GPU. The
+/// binary path is resolved (canonicalized) first so `llama-server` and
+/// `ggml-rpc-server` share the same resolved path and probe result; sharded
+/// spawns extend the list with the `RPC0..` helper devices. Both pinned
+/// `llama-server` and `ggml-rpc-server` (b13526) accept `--device`.
 ///
 /// The Windows path runs a subprocess; callers on async threads must call it
 /// from `tokio::task::spawn_blocking`.
@@ -956,10 +959,14 @@ fn llama_runtime_spawn_config(
     }
     #[cfg(target_os = "windows")]
     {
-        let device = lucidd::runtime_manager::windows_vulkan_device_selection(
-            runtime_binary,
-            expected_sha256,
-        );
+        // Resolve symlinks/junctions the same way the llama-server startup
+        // path does, so llama-server and ggml-rpc-server get the same
+        // resolved binary and the same cached probe result.
+        let resolved = runtime_binary
+            .canonicalize()
+            .unwrap_or_else(|_| runtime_binary.to_path_buf());
+        let device =
+            lucidd::runtime_manager::windows_vulkan_device_selection(&resolved, expected_sha256);
         (Vec::new(), device)
     }
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
@@ -4439,15 +4446,71 @@ fn backfill_legacy_approved_sources(
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "windows")]
+    const FAKE_LLAMA_LISTING: &str = "@echo off\r\n\
+echo ggml_vulkan: 0 = Intel^(R^) UHD Graphics 630 ^(Intel^) ^| uma: 1 ^| rebar: 0\r\n\
+echo ggml_vulkan: 1 = NVIDIA GeForce GTX 1660 Ti ^(NVIDIA^) ^| uma: 0 ^| rebar: 1\r\n\
+echo Available devices:\r\n\
+echo   Vulkan0: Intel^(R^) UHD Graphics 630 ^(128000 MiB, 120000 MiB free^)\r\n\
+echo   Vulkan1: NVIDIA GeForce GTX 1660 Ti ^(6144 MiB, 6000 MiB free^)\r\n\
+exit /b 0\r\n";
+
     #[test]
     fn llama_runtime_spawn_config_never_uses_visible_devices_env() {
-        let missing = std::path::Path::new("/nonexistent/llama-server");
-        let (env, device) = llama_runtime_spawn_config(missing, None);
-        assert!(
-            !env.iter().any(|(key, _)| key == "GGML_VK_VISIBLE_DEVICES"),
-            "Windows GPU pinning passes --device VulkanN, never GGML_VK_VISIBLE_DEVICES: {env:?}"
+        #[cfg(not(target_os = "windows"))]
+        {
+            let missing = std::path::Path::new("/nonexistent/llama-server");
+            let (env, device) = llama_runtime_spawn_config(missing, None);
+            assert!(env.is_empty());
+            assert_eq!(device, None);
+        }
+        #[cfg(target_os = "windows")]
+        {
+            // A real runnable fixture: if the probe or the digest check is
+            // removed, this stops returning the listed device name.
+            let dir = tempfile::tempdir().unwrap();
+            let binary = dir.path().join("llama-server.cmd");
+            std::fs::write(&binary, FAKE_LLAMA_LISTING).unwrap();
+            let sha = lucidd::runtime_manager::sha256_file_hex(&binary).unwrap();
+            let (env, device) = llama_runtime_spawn_config(&binary, Some(&sha));
+            assert_eq!(
+                device.as_deref(),
+                Some("Vulkan1"),
+                "the discrete listed Vulkan device must be returned as --device"
+            );
+            assert!(
+                !env.iter().any(|(key, _)| key == "GGML_VK_VISIBLE_DEVICES"),
+                "Windows GPU pinning passes --device VulkanN, never GGML_VK_VISIBLE_DEVICES: {env:?}"
+            );
+            let (_, mismatched) = llama_runtime_spawn_config(&binary, Some(&"0".repeat(64)));
+            assert_eq!(
+                mismatched, None,
+                "a mismatching llama-server_sha256 must produce no device pin"
+            );
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn llama_runtime_spawn_config_resolves_symlinked_runtime_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let real_dir = dir.path().join("real-runtime");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        let binary = real_dir.join("llama-server.cmd");
+        std::fs::write(&binary, FAKE_LLAMA_LISTING).unwrap();
+        let link_dir = dir.path().join("linked-runtime");
+        if std::os::windows::fs::symlink_dir(&real_dir, &link_dir).is_err() {
+            // Without symlink privilege the fixture cannot be built; skip.
+            return;
+        }
+        let sha = lucidd::runtime_manager::sha256_file_hex(&binary).unwrap();
+        let (_, device) =
+            llama_runtime_spawn_config(&link_dir.join("llama-server.cmd"), Some(&sha));
+        assert_eq!(
+            device.as_deref(),
+            Some("Vulkan1"),
+            "the rpc server and llama-server must resolve a symlinked runtime dir to the same path"
         );
-        assert_eq!(device, None);
     }
 
     #[tokio::test]

@@ -2876,11 +2876,6 @@ fn llama_server_command(
     } else {
         cmd.arg("--n-gpu-layers").arg(n_gpu_layers.to_string());
     }
-    if let Some(device) = device {
-        // Exact device name from `--list-devices` (`VulkanN`); the pinned
-        // `llama-server` rejects unknown names with exit status 1.
-        cmd.arg("--device").arg(device);
-    }
     // Embedding loads are a different beast: `--embeddings` turns on the
     // `/embedding` endpoint, and `--pooling mean` makes the server return
     // one fixed-width vector per input rather than per-token states. We
@@ -2926,6 +2921,31 @@ fn llama_server_command(
         if let Some(split) = tensor_split {
             cmd.arg("--tensor-split").arg(split.trim());
         }
+    }
+    if let Some(device) = device {
+        // Exact device name from `--list-devices` (`VulkanN`); the pinned
+        // `llama-server` rejects unknown names with exit status 1.
+        //
+        // `--device` replaces llama.cpp's default device set. That default
+        // set is where `--rpc` devices come from (RPC servers are registered
+        // as `RPC0..`, in `--rpc` endpoint order, ahead of the local GPUs),
+        // so a sharded spawn must name the RPC devices too, in the same
+        // order `--tensor-split` expects: helpers first, this host's device
+        // last. Each RPC endpoint is planned as one single-GPU helper (one
+        // tensor-split weight each; the managed `ggml-rpc-server` is pinned
+        // to one device too). `--device` also has to follow `--rpc`:
+        // llama.cpp parses arguments in order and validates names against
+        // the devices registered so far (b13526 `parse_device_list`).
+        let device_list = if rpc_servers.is_empty() {
+            device.to_string()
+        } else {
+            let mut names: Vec<String> = (0..rpc_servers.len())
+                .map(|index| format!("RPC{index}"))
+                .collect();
+            names.push(device.to_string());
+            names.join(",")
+        };
+        cmd.arg("--device").arg(device_list);
     }
     // Capture stdout/stderr so the supervisor can drain them (otherwise
     // a chatty child fills its pipe and blocks).

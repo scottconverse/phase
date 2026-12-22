@@ -917,6 +917,92 @@ fn spawn_command_passes_pinned_vulkan_device_as_device_argument() {
 }
 
 #[test]
+fn spawn_command_keeps_rpc_devices_in_device_list_for_sharded_split() {
+    let key = LlamaApiKey::generate().expect("key");
+    let rpc = vec!["127.0.0.1:50052".to_string(), " [::1]:50053 ".to_string()];
+    let cmd = llama_server_command(
+        test_llama_binary(),
+        Path::new("/models/m.gguf"),
+        18080,
+        &key,
+        i32::MAX,
+        2048,
+        &[],
+        false,
+        &rpc,
+        Some("30,20,50"),
+        false,
+        Some("Vulkan1"),
+    )
+    .expect("command builds");
+    let args = command_args(&cmd);
+    let joined = args.join(" ");
+    // b13526 `--device` replaces the default device set, which is where the
+    // RPC devices come from. A sharded spawn must keep them, helpers first
+    // (matching the tensor-split weights, coordinator last).
+    assert!(
+        joined.contains(
+            "--rpc 127.0.0.1:50052,[::1]:50053 --split-mode layer --tensor-split 30,20,50 --device RPC0,RPC1,Vulkan1"
+        ),
+        "{joined}"
+    );
+    let rpc_pos = args.iter().position(|arg| arg == "--rpc").unwrap();
+    let device_pos = args.iter().position(|arg| arg == "--device").unwrap();
+    assert!(
+        rpc_pos < device_pos,
+        "--device must follow --rpc so RPC device names are registered: {joined}"
+    );
+
+    // One helper: one RPC device ahead of the local one.
+    let single = llama_server_command(
+        test_llama_binary(),
+        Path::new("/models/m.gguf"),
+        18080,
+        &key,
+        i32::MAX,
+        2048,
+        &[],
+        false,
+        &rpc[..1],
+        Some("20,80"),
+        false,
+        Some("Vulkan1"),
+    )
+    .expect("command builds");
+    assert!(
+        command_args(&single)
+            .join(" ")
+            .contains("--tensor-split 20,80 --device RPC0,Vulkan1"),
+        "{}",
+        command_args(&single).join(" ")
+    );
+
+    // Without a local pin, the default device selection still covers RPC.
+    let unsharded_pin = llama_server_command(
+        test_llama_binary(),
+        Path::new("/models/m.gguf"),
+        18080,
+        &key,
+        i32::MAX,
+        2048,
+        &[],
+        false,
+        &[],
+        None,
+        false,
+        Some("Vulkan1"),
+    )
+    .expect("command builds");
+    assert!(
+        command_args(&unsharded_pin)
+            .join(" ")
+            .contains("--device Vulkan1"),
+        "{}",
+        command_args(&unsharded_pin).join(" ")
+    );
+}
+
+#[test]
 fn spawn_command_quantizes_the_kv_cache_only_when_asked() {
     let key = LlamaApiKey::generate().expect("key");
     let cmd = llama_server_command(
