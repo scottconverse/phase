@@ -2796,7 +2796,7 @@ async fn spawn_managed_rpc_server(config: &ManagedRpcServerConfig) -> Result<Man
     // (`PROC_THREAD_ATTRIBUTE_JOB_LIST`) would close it, but neither std nor
     // tokio's `Command` exposes a `STARTUPINFOEX` attribute list on stable
     // Rust, and `CREATE_SUSPENDED` would need the primary thread handle to
-    // resume, which they do not expose either.
+    // resume, which tokio's `Child` does not expose.
     //
     // The job must own the server for its whole life; a failure here would
     // leave it outside the kill-on-close lifeline, so refuse to run it.
@@ -2955,6 +2955,11 @@ async fn reap_managed_rpc_server(server: &mut ManagedRpcServer) {
                     .await;
             }
         }
+        // Close the job before the fallback kill: closing it terminates the
+        // server and its descendants even when the direct kill fails or its
+        // wait never returns.
+        #[cfg(windows)]
+        drop(server.job.take());
         if let Err(error) = server.child.kill().await {
             tracing::warn!(%error, port = server.port, "failed to kill ggml-rpc-server");
         }
@@ -4096,7 +4101,9 @@ export PHASE_FAKE_GGML_RPC_BIND_DELAY_MS={bind_delay}
             for ancestor in test_exe.ancestors().skip(1) {
                 search_dirs.push(ancestor.to_path_buf());
                 let deps = ancestor.join("deps");
-                if deps.is_dir() {
+                // Newer cargo layouts keep test binaries only under
+                // `build/<pkg>/<hash>/out/`, with no `deps/` directory.
+                if deps.is_dir() || ancestor.join("build").join("lucidd").is_dir() {
                     search_dirs.push(deps);
                     if let Ok(entries) = std::fs::read_dir(ancestor.join("build").join("lucidd")) {
                         for entry in entries.flatten() {
