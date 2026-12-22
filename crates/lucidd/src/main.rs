@@ -920,12 +920,25 @@ fn validate_local_wasm_cli(
     }
 }
 
-/// Child environment that binaries of a `llama.cpp` runtime directory need
-/// beyond the cleared default: a Linux CUDA build loads the CUDA 12 runtime
-/// libraries from the host's install, found next to `libggml-cuda.so`.
-fn llama_runtime_extra_env(runtime_binary: &std::path::Path) -> Vec<(String, String)> {
+/// Child environment and `--device` argument for a pinned `llama.cpp`
+/// runtime binary. On Linux a CUDA build loads the CUDA 12 runtime libraries
+/// from the host's install, found next to `libggml-cuda.so`, via
+/// `LD_LIBRARY_PATH`. On Windows, when the verified `llama-server --list-devices`
+/// lists several Vulkan adapters, the single device LUCID uses (largest VRAM,
+/// discrete first) is passed as `--device VulkanN` — the listed device name,
+/// not a raw `GGML_VK_VISIBLE_DEVICES` index which ggml maps before filtering
+/// and deduplication, so it can pin the wrong GPU. Both pinned `llama-server`
+/// and `ggml-rpc-server` (b13526) accept `--device`.
+///
+/// The Windows path runs a subprocess; callers on async threads must call it
+/// from `tokio::task::spawn_blocking`.
+fn llama_runtime_spawn_config(
+    runtime_binary: &std::path::Path,
+    expected_sha256: Option<&str>,
+) -> (Vec<(String, String)>, Option<String>) {
     #[cfg(target_os = "linux")]
     {
+        let _ = expected_sha256;
         let mut env = Vec::new();
         if let Some(bin_dir) = runtime_binary.parent() {
             if bin_dir.join("libggml-cuda.so").exists() {
@@ -939,37 +952,20 @@ fn llama_runtime_extra_env(runtime_binary: &std::path::Path) -> Vec<(String, Str
                 }
             }
         }
-        env
+        (env, None)
     }
     #[cfg(target_os = "windows")]
     {
-        // Laptops often expose an integrated GPU beside the discrete one.
-        // LUCID pins llama-server and ggml-rpc-server to the single best
-        // Vulkan device (largest VRAM, discrete first) so the split rule and
-        // `gpu_count` see the one device llama.cpp actually uses.
-        let sibling =
-            runtime_binary.with_file_name(lucidd::runtime_manager::llama_server_exe_name());
-        let binary = if runtime_binary
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| name.to_ascii_lowercase().starts_with("llama-server"))
-        {
-            runtime_binary.to_path_buf()
-        } else if sibling.is_file() {
-            sibling
-        } else {
-            return Vec::new();
-        };
-        let mut env = Vec::new();
-        if let Some(index) = lucidd::runtime_manager::windows_vulkan_device_selection(&binary) {
-            env.push(("GGML_VK_VISIBLE_DEVICES".to_string(), index.to_string()));
-        }
-        env
+        let device = lucidd::runtime_manager::windows_vulkan_device_selection(
+            runtime_binary,
+            expected_sha256,
+        );
+        (Vec::new(), device)
     }
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
-        let _ = runtime_binary;
-        Vec::new()
+        let _ = (runtime_binary, expected_sha256);
+        (Vec::new(), None)
     }
 }
 
@@ -977,6 +973,7 @@ fn llama_runtime_extra_env(runtime_binary: &std::path::Path) -> Vec<(String, Str
 /// this node (fail closed: nothing is ever spawned). It runs the pinned
 /// `ggml-rpc-server` found beside the configured `llama-server`, which must
 /// be owned by root or `trusted_owner`.
+#[cfg(all(test, unix))]
 fn managed_shard_rpc_config(
     cli: &Cli,
     node_cfg: &lucidd::node_config::NodeConfig,
@@ -986,30 +983,72 @@ fn managed_shard_rpc_config(
     managed_shard_rpc_config_with_runtime_dir(cli, node_cfg, trusted_owner, default_rt.as_deref())
 }
 
+#[cfg(all(test, unix))]
 fn managed_shard_rpc_config_with_runtime_dir(
     cli: &Cli,
     node_cfg: &lucidd::node_config::NodeConfig,
     trusted_owner: u32,
     runtime_dir: Option<&std::path::Path>,
 ) -> Result<lucidd::shard_worker::ManagedRpcServerConfig, String> {
+    managed_shard_rpc_config_with_runtime_dir_parts(
+        cli.llama_server_binary.as_deref(),
+        node_cfg,
+        trusted_owner,
+        runtime_dir,
+    )
+}
+
+/// Async entry point for `main()`: the device probe runs a subprocess, so it
+/// runs on the blocking pool instead of an async runtime thread.
+async fn managed_shard_rpc_config_off_async_thread(
+    cli: &Cli,
+    node_cfg: &lucidd::node_config::NodeConfig,
+    trusted_owner: u32,
+) -> Result<lucidd::shard_worker::ManagedRpcServerConfig, String> {
+    let default_rt = lucidd::runtime_manager::default_runtime_dir().ok();
+    let cli_llama_server_binary = cli.llama_server_binary.clone();
+    let node_cfg = node_cfg.clone();
+    tokio::task::spawn_blocking(move || {
+        managed_shard_rpc_config_with_runtime_dir_parts(
+            cli_llama_server_binary.as_deref(),
+            &node_cfg,
+            trusted_owner,
+            default_rt.as_deref(),
+        )
+    })
+    .await
+    .map_err(|error| format!("managed ggml-rpc-server configuration task failed: {error}"))?
+}
+
+fn managed_shard_rpc_config_with_runtime_dir_parts(
+    cli_llama_server_binary: Option<&std::path::Path>,
+    node_cfg: &lucidd::node_config::NodeConfig,
+    trusted_owner: u32,
+    runtime_dir: Option<&std::path::Path>,
+) -> Result<lucidd::shard_worker::ManagedRpcServerConfig, String> {
     let discovered_pinned =
-        if cli.llama_server_binary.is_none() && node_cfg.llama_server_binary.is_none() {
+        if cli_llama_server_binary.is_none() && node_cfg.llama_server_binary.is_none() {
             runtime_dir.and_then(lucidd::runtime_manager::find_installed_pinned_llama_server_in)
         } else {
             None
         };
-    let llama_server = cli
-        .llama_server_binary
-        .as_ref()
-        .or(node_cfg.llama_server_binary.as_ref())
-        .or(discovered_pinned.as_ref())
+    let llama_server = cli_llama_server_binary
+        .or(node_cfg.llama_server_binary.as_deref())
+        .or(discovered_pinned.as_deref())
         .ok_or("no llama-server runtime is configured")?;
     let binary = lucidd::shard_worker::locate_pinned_ggml_rpc_server(llama_server, trusted_owner)
         .map_err(|error| format!("{error:#}"))?;
     let cache_dir = lucidd::shard_worker::default_managed_rpc_cache_dir()
         .map_err(|error| format!("{error:#}"))?;
     let mut config = lucidd::shard_worker::ManagedRpcServerConfig::new(binary, cache_dir);
-    config.extra_env = llama_runtime_extra_env(config.binary.path());
+    let expected_sha256 = if cli_llama_server_binary.is_none() {
+        node_cfg.llama_server_sha256.as_deref()
+    } else {
+        None
+    };
+    let (extra_env, device) = llama_runtime_spawn_config(llama_server, expected_sha256);
+    config.extra_env = extra_env;
+    config.device = device;
     Ok(config)
 }
 
@@ -2603,7 +2642,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     });
                 }
 
-                let extra_env = llama_runtime_extra_env(&server_binary_path);
+                let spawn_binary = server_binary_path.clone();
+                let spawn_sha256 = if cli.llama_server_binary.is_none() {
+                    node_cfg.llama_server_sha256.clone()
+                } else {
+                    None
+                };
+                let (extra_env, device) = tokio::task::spawn_blocking(move || {
+                    llama_runtime_spawn_config(&spawn_binary, spawn_sha256.as_deref())
+                })
+                .await
+                .map_err(|error| format!("llama-server device probe task failed: {error}"))?;
                 // Flags were validated by `validate_llama_rpc_cli` at startup;
                 // the worker re-validates them before every spawn.
                 // Enrolled-peer layer offload: every llama-server spawn gets its
@@ -2671,6 +2720,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     default_context_size: cli.llama_ctx_size,
                     model_load_timeout,
                     extra_env,
+                    device,
                     rpc_servers: cli.llama_rpc_servers.clone(),
                     rpc_peer_offload,
                     tensor_split: effective_tensor_split.clone(),
@@ -2980,9 +3030,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
         None
     } else {
-        let config = node_owner_uid(&identity_path)
-            .map_err(|error| format!("cannot inspect the identity key's owner: {error}"))
-            .and_then(|owner| managed_shard_rpc_config(&cli, &node_cfg, owner));
+        let config = match node_owner_uid(&identity_path) {
+            Ok(owner) => managed_shard_rpc_config_off_async_thread(&cli, &node_cfg, owner).await,
+            Err(error) => Err(format!("cannot inspect the identity key's owner: {error}")),
+        };
         match config {
             Ok(mut config) => {
                 tracing::info!(
@@ -4387,6 +4438,17 @@ fn backfill_legacy_approved_sources(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn llama_runtime_spawn_config_never_uses_visible_devices_env() {
+        let missing = std::path::Path::new("/nonexistent/llama-server");
+        let (env, device) = llama_runtime_spawn_config(missing, None);
+        assert!(
+            !env.iter().any(|(key, _)| key == "GGML_VK_VISIBLE_DEVICES"),
+            "Windows GPU pinning passes --device VulkanN, never GGML_VK_VISIBLE_DEVICES: {env:?}"
+        );
+        assert_eq!(device, None);
+    }
 
     #[tokio::test]
     async fn public_maintenance_does_not_wait_for_compound_mutation_gate() {

@@ -232,6 +232,12 @@ pub struct LlamaCppConfig {
     #[doc(hidden)]
     pub extra_env: Vec<(String, String)>,
 
+    /// Device name passed as `--device` on every spawn. On Windows with
+    /// several Vulkan adapters LUCID pins the one device it counts and
+    /// advertises (`VulkanN` from the pinned `llama-server --list-devices`).
+    /// `None` lets llama.cpp pick its default devices.
+    pub device: Option<String>,
+
     /// Optional loopback-only (`127.0.0.1:<PORT>` / `[::1]:<PORT>`) `ggml-rpc-server`
     /// tunnel endpoints for Tier-1 Trusted-Circle layer slicing (`--rpc`).
     /// Non-loopback addresses are rejected defense-in-depth because `ggml-rpc`
@@ -454,6 +460,7 @@ impl Default for LlamaCppConfig {
             first_token_timeout: Duration::from_secs(180),
             idle_unload_timeout: Some(Duration::from_secs(10 * 60)),
             extra_env: Vec::new(),
+            device: None,
             rpc_servers: Vec::new(),
             rpc_peer_offload: None,
             tensor_split: None,
@@ -1688,6 +1695,7 @@ impl LlamaCppWorker {
             &rpc_endpoints,
             spawn_config.tensor_split.as_deref(),
             spawn_config.kv_cache_q8,
+            spawn_config.device.as_deref(),
         )
         .and_then(spawn_llama_child)
         .map_err(|e| WorkerError::Other(format!("spawn llama-server: {e}")))?;
@@ -2811,6 +2819,7 @@ fn llama_server_command(
     rpc_servers: &[String],
     tensor_split: Option<&str>,
     kv_cache_q8: bool,
+    device: Option<&str>,
 ) -> std::io::Result<Command> {
     // SEC-04 (L8): require an absolute binary path. Resolving `llama-server`
     // via the inherited `$PATH` is a binary-hijack vector (an attacker who
@@ -2866,6 +2875,11 @@ fn llama_server_command(
         cmd.arg("--n-gpu-layers").arg("all");
     } else {
         cmd.arg("--n-gpu-layers").arg(n_gpu_layers.to_string());
+    }
+    if let Some(device) = device {
+        // Exact device name from `--list-devices` (`VulkanN`); the pinned
+        // `llama-server` rejects unknown names with exit status 1.
+        cmd.arg("--device").arg(device);
     }
     // Embedding loads are a different beast: `--embeddings` turns on the
     // `/embedding` endpoint, and `--pooling mean` makes the server return
@@ -3474,6 +3488,7 @@ async fn supervise(
                     rpc_endpoints,
                     config.tensor_split.as_deref(),
                     config.kv_cache_q8,
+                    config.device.as_deref(),
                 )
                 .and_then(spawn_llama_child)
                 {

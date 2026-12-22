@@ -2231,6 +2231,10 @@ pub struct ManagedRpcServerConfig {
     /// Extra child environment, e.g. the CUDA library path `llama-server`
     /// also gets. Cannot override `LLAMA_CACHE`.
     pub extra_env: Vec<(String, String)>,
+    /// Device name passed as `--device` (Windows Vulkan `VulkanN` when the
+    /// runtime lists several adapters), matching the device `llama-server`
+    /// is pinned to.
+    pub device: Option<String>,
     /// Deadline for a spawned server to accept connections.
     pub ready_timeout: Duration,
     /// How often the live `cluster_enabled` opt-in is re-read.
@@ -2246,6 +2250,7 @@ impl ManagedRpcServerConfig {
             binary,
             cache_dir,
             extra_env: Vec::new(),
+            device: None,
             ready_timeout: Duration::from_secs(30),
             gate_poll_interval: SHARD_RPC_REAUTHORIZE_INTERVAL,
             restart_backoff: Duration::from_secs(1),
@@ -2593,6 +2598,9 @@ async fn spawn_managed_rpc_server(config: &ManagedRpcServerConfig) -> Result<Man
     // exactly one `--tensor-split` weight; more devices would shift layers.
     cmd.arg("-H").arg("127.0.0.1");
     cmd.arg("-p").arg(port.to_string());
+    if let Some(device) = &config.device {
+        cmd.arg("--device").arg(device.as_str());
+    }
     // Intentionally omit `-c` on the shared managed `ggml-rpc-server`: its
     // native cache keys by unverified FNV-1a-64 names across all coordinators
     // and writes non-atomically. Wire deduplication instead uses the helper's

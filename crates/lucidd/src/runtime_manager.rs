@@ -454,8 +454,13 @@ async fn probe_system_in(node_cfg: &NodeConfig, runtime_dir: Option<PathBuf>) ->
 
     let (hardware, existing_inference, runtime, discovered_models) =
         tokio::task::spawn_blocking(move || {
-            let llama_server_for_probe = resolve_llama_server_for_probe(&cfg_clone);
-            let hardware = probe_hardware_blocking(llama_server_for_probe.as_deref());
+            let llama_server_for_probe =
+                resolve_llama_server_for_probe(&cfg_clone, root.as_deref());
+            let hardware = probe_hardware_blocking(
+                llama_server_for_probe
+                    .as_deref()
+                    .map(|path| (path, cfg_clone.llama_server_sha256.as_deref())),
+            );
             let max_bytes = hardware.recommended_max_model_bytes;
             let (ollama_models, ollama_store_found) = scan_ollama_models_readonly(max_bytes);
             let (lmstudio_models, lmstudio_store_found) =
@@ -1693,24 +1698,51 @@ pub fn evaluate_contribution_profile(
     gpu_vram_bytes: Option<u64>,
     free_disk_bytes: u64,
 ) -> ContributionProfile {
+    evaluate_contribution_profile_for(
+        gpu_backend,
+        false,
+        total_memory_bytes,
+        gpu_vram_bytes,
+        free_disk_bytes,
+    )
+}
+
+/// [`evaluate_contribution_profile`] with the option to treat the GPU as
+/// integrated (unified/shared memory). An integrated adapter has no dedicated
+/// VRAM pool, so its budgets follow physical RAM: the same 50% recommended /
+/// 75% maximum of RAM as Apple Silicon unified memory. Dedicated GPUs keep the
+/// 75% / 90% VRAM budget.
+fn evaluate_contribution_profile_for(
+    gpu_backend: &str,
+    integrated: bool,
+    total_memory_bytes: u64,
+    gpu_vram_bytes: Option<u64>,
+    free_disk_bytes: u64,
+) -> ContributionProfile {
     let disk_reserve = MIN_OS_DISK_RESERVE_BYTES.max(free_disk_bytes / 10);
     let max_disk_budget_bytes = round_down_gib(free_disk_bytes.saturating_sub(disk_reserve));
 
-    let (can_contribute, recommended_mem, max_mem) = match gpu_backend {
-        "metal" if total_memory_bytes >= MIN_UNIFIED_CONTRIBUTE_BYTES => {
+    let unified = gpu_backend == "metal" || (integrated && gpu_backend != "cpu");
+    let (can_contribute, recommended_mem, max_mem) = if unified {
+        if total_memory_bytes >= MIN_UNIFIED_CONTRIBUTE_BYTES {
             let max_m = round_down_gib((total_memory_bytes as f64 * 0.75) as u64).max(GIB);
             let rec_m = round_down_gib((total_memory_bytes as f64 * 0.50) as u64).clamp(GIB, max_m);
             (true, rec_m, max_m)
+        } else {
+            (false, 0, 0)
         }
-        "cuda" | "vulkan" | "rocm" => match gpu_vram_bytes {
-            Some(vram) if vram >= MIN_VRAM_CONTRIBUTE_BYTES => {
-                let max_m = round_down_gib((vram as f64 * 0.90) as u64).max(GIB);
-                let rec_m = round_down_gib((vram as f64 * 0.75) as u64).clamp(GIB, max_m);
-                (true, rec_m, max_m)
-            }
+    } else {
+        match gpu_backend {
+            "cuda" | "vulkan" | "rocm" => match gpu_vram_bytes {
+                Some(vram) if vram >= MIN_VRAM_CONTRIBUTE_BYTES => {
+                    let max_m = round_down_gib((vram as f64 * 0.90) as u64).max(GIB);
+                    let rec_m = round_down_gib((vram as f64 * 0.75) as u64).clamp(GIB, max_m);
+                    (true, rec_m, max_m)
+                }
+                _ => (false, 0, 0),
+            },
             _ => (false, 0, 0),
-        },
-        _ => (false, 0, 0),
+        }
     };
 
     let contribute_reason = if can_contribute {
@@ -1799,7 +1831,7 @@ fn detect_free_disk_bytes_blocking() -> u64 {
     detect_free_disk_bytes_for_path(&target)
 }
 
-fn probe_hardware_blocking(llama_server: Option<&Path>) -> HardwareCapability {
+fn probe_hardware_blocking(llama_server: Option<(&Path, Option<&str>)>) -> HardwareCapability {
     let mut sys = System::new();
     sys.refresh_memory();
     sys.refresh_cpu_list(sysinfo::CpuRefreshKind::new());
@@ -1810,12 +1842,13 @@ fn probe_hardware_blocking(llama_server: Option<&Path>) -> HardwareCapability {
     let total_memory_bytes = sys.total_memory();
     let available_memory_bytes = sys.available_memory();
 
-    let (gpu_backend, gpu_name, gpu_vram_bytes, gpu_count) =
+    let (gpu_backend, gpu_name, gpu_vram_bytes, gpu_count, gpu_integrated) =
         detect_gpu_blocking(&os, &arch, llama_server);
     let device_name = detect_device_name_blocking(&os);
     let free_disk_bytes = detect_free_disk_bytes_blocking();
-    let profile = evaluate_contribution_profile(
+    let profile = evaluate_contribution_profile_for(
         &gpu_backend,
+        gpu_integrated,
         total_memory_bytes,
         gpu_vram_bytes,
         free_disk_bytes,
@@ -1823,6 +1856,7 @@ fn probe_hardware_blocking(llama_server: Option<&Path>) -> HardwareCapability {
 
     let recommended_max_model_bytes = match gpu_backend.as_str() {
         "metal" => (total_memory_bytes as f64 * 0.65) as u64,
+        "cuda" | "vulkan" if gpu_integrated => (total_memory_bytes as f64 * 0.65) as u64,
         "cuda" | "vulkan" => gpu_vram_bytes
             .map(|v| (v as f64 * 0.80) as u64)
             .unwrap_or_else(|| (total_memory_bytes as f64 * 0.50) as u64),
@@ -1896,14 +1930,18 @@ fn fallback_hardware() -> HardwareCapability {
 
 /// Locate the `llama-server` LUCID already manages, for probing the devices
 /// llama.cpp will actually use. Prefers the operator-configured binary, then
-/// LUCID's own pinned runtime directory.
-fn resolve_llama_server_for_probe(cfg: &NodeConfig) -> Option<PathBuf> {
+/// the pinned runtime under `runtime_dir` (LUCID's own runtime root when
+/// `None`). The caller still verifies the binary before running it.
+fn resolve_llama_server_for_probe(cfg: &NodeConfig, runtime_dir: Option<&Path>) -> Option<PathBuf> {
     if let Some(path) = cfg.llama_server_binary.as_deref() {
-        if path.is_file() && path.is_absolute() {
+        if path.is_absolute() {
             return Some(path.to_path_buf());
         }
     }
-    find_installed_pinned_llama_server()
+    match runtime_dir {
+        Some(root) => find_installed_pinned_llama_server_in(root),
+        None => find_installed_pinned_llama_server(),
+    }
 }
 
 /// One device from `llama-server --list-devices`.
@@ -1988,17 +2026,68 @@ fn parse_llama_list_devices(output: &str) -> Vec<LlamaDevice> {
     devices
 }
 
-/// Run `<llama-server> --list-devices` with a fixed minimal environment.
+/// Wall-clock budget for the read-only `--list-devices` probe.
+const LLAMA_LIST_DEVICES_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Run a prepared child process with stdout/stderr captured and a hard
+/// wall-clock timeout. The child must exit with status 0 before the deadline;
+/// on timeout it is killed and reaped (and the pipe readers joined).
+fn run_command_with_timeout(
+    cmd: &mut std::process::Command,
+    timeout: std::time::Duration,
+) -> Option<std::process::Output> {
+    fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> std::thread::JoinHandle<Vec<u8>> {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let _ = pipe.read_to_end(&mut buf);
+            }
+            buf
+        })
+    }
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().ok()?;
+    let stdout_reader = drain(child.stdout.take());
+    let stderr_reader = drain(child.stderr.take());
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_reader.join();
+                let _ = stderr_reader.join();
+                return None;
+            }
+        }
+    };
+    let stdout = stdout_reader.join().ok()?;
+    let stderr = stderr_reader.join().ok()?;
+    if !status.success() {
+        return None;
+    }
+    Some(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+/// Run `<llama-server> --list-devices` from the binary's own directory (ggml
+/// searches the current working directory for `ggml-*.dll` plugins on
+/// Windows) with a fixed minimal environment and a 5 s timeout.
 fn query_llama_devices(binary: &Path) -> Option<Vec<LlamaDevice>> {
+    let directory = binary.parent()?;
     let mut cmd = std::process::Command::new(binary);
     hide_windows_console(&mut cmd);
     apply_minimal_tool_env(&mut cmd);
-    let out = cmd
-        .arg("--list-devices")
-        .stdin(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()
-        .ok()?;
+    cmd.current_dir(directory);
+    cmd.arg("--list-devices").stdin(Stdio::null());
+    let out = run_command_with_timeout(&mut cmd, LLAMA_LIST_DEVICES_TIMEOUT)?;
     let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
     // Some ggml builds print the device list to stderr.
     text.push('\n');
@@ -2011,8 +2100,36 @@ fn query_llama_devices(binary: &Path) -> Option<Vec<LlamaDevice>> {
     }
 }
 
-/// `--list-devices` for `binary`, cached until the binary changes on disk.
-pub fn llama_list_devices_cached(binary: &Path) -> Option<Vec<LlamaDevice>> {
+/// The one verified path to `llama-server --list-devices`: canonicalize the
+/// binary, reject a symlink binary or parent directory, verify
+/// `expected_sha256` when the node pins the runtime, then run the cached
+/// probe. A tampered or unverifiable binary is never executed.
+fn verified_llama_devices(
+    binary: &Path,
+    expected_sha256: Option<&str>,
+) -> Option<Vec<LlamaDevice>> {
+    let metadata = fs::symlink_metadata(binary).ok()?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return None;
+    }
+    let parent = binary.parent()?;
+    let parent_metadata = fs::symlink_metadata(parent).ok()?;
+    if parent_metadata.file_type().is_symlink() || !parent_metadata.is_dir() {
+        return None;
+    }
+    let canonical = binary.canonicalize().ok()?;
+    if let Some(expected) = expected_sha256 {
+        let actual = sha256_file_hex(&canonical).ok()?;
+        if !actual.eq_ignore_ascii_case(expected.trim()) {
+            return None;
+        }
+    }
+    llama_list_devices_cached(&canonical)
+}
+
+/// `--list-devices` for a canonical `binary`, cached until the binary changes
+/// on disk.
+fn llama_list_devices_cached(binary: &Path) -> Option<Vec<LlamaDevice>> {
     let meta = fs::metadata(binary).ok()?;
     let len = meta.len();
     let modified = meta.modified().ok();
@@ -2066,10 +2183,23 @@ pub fn select_llama_gpu_device(devices: &[LlamaDevice]) -> Option<&LlamaDevice> 
         })
 }
 
-/// The Vulkan device index LUCID should pin on Windows, or `None` when there
-/// is nothing to choose (one device, CUDA runtime, or no listing).
-pub fn windows_vulkan_device_selection(llama_server: &Path) -> Option<u32> {
-    let devices = llama_list_devices_cached(llama_server)?;
+/// The `--device` value (`VulkanN`) LUCID should pass on Windows, or `None`
+/// when there is nothing to choose (one Vulkan device, CUDA runtime, or no
+/// listing). `VulkanN` is the device name llama.cpp prints in
+/// `--list-devices`; `GGML_VK_VISIBLE_DEVICES` instead indexes the raw Vulkan
+/// adapter list before ggml filters and dedups, so it can pin the wrong GPU.
+pub fn windows_vulkan_device_selection(
+    llama_server: &Path,
+    expected_sha256: Option<&str>,
+) -> Option<String> {
+    let devices = verified_llama_devices(llama_server, expected_sha256)?;
+    vulkan_device_argument(&devices)
+}
+
+/// Pure selection for [`windows_vulkan_device_selection`]: the listed device
+/// name of the best Vulkan adapter when a Windows Vulkan build lists several
+/// and no CUDA family.
+fn vulkan_device_argument(devices: &[LlamaDevice]) -> Option<String> {
     if devices
         .iter()
         .any(|d| d.backend.eq_ignore_ascii_case("cuda"))
@@ -2077,17 +2207,20 @@ pub fn windows_vulkan_device_selection(llama_server: &Path) -> Option<u32> {
         return None;
     }
     let vulkan: Vec<LlamaDevice> = devices
-        .into_iter()
+        .iter()
         .filter(|d| d.backend.eq_ignore_ascii_case("vulkan"))
+        .cloned()
         .collect();
     if vulkan.len() < 2 {
         return None;
     }
-    select_llama_gpu_device(&vulkan).map(|d| d.index)
+    select_llama_gpu_device(&vulkan).map(|d| format!("Vulkan{}", d.index))
 }
 
-/// Summary `(backend, name, VRAM, device count)` from a `--list-devices`
-/// listing: the devices llama.cpp uses, not the adapters Windows reports.
+/// Summary `(backend, name, dedicated VRAM, device count)` from a
+/// `--list-devices` listing: the devices llama.cpp uses, not the adapters
+/// Windows reports. An integrated GPU's Vulkan "total" sums shared system
+/// memory heaps, so it reports no dedicated VRAM here.
 fn summarize_llama_devices(
     devices: &[LlamaDevice],
 ) -> Option<(String, Option<String>, Option<u64>, u32)> {
@@ -2118,29 +2251,36 @@ fn summarize_llama_devices(
         .collect();
     let selected = select_llama_gpu_device(&active)?;
     // Several Vulkan devices: LUCID pins llama-server and ggml-rpc-server to
-    // the single best one (see `windows_vulkan_device_selection`), so the
-    // split rule sees one device.
+    // the single best one with `--device VulkanN` (see
+    // `windows_vulkan_device_selection`), so the split rule sees one device.
     let count = if backend.eq_ignore_ascii_case("vulkan") && active.len() > 1 {
         1
     } else {
         u32::try_from(active.len()).unwrap_or(u32::MAX)
     };
+    let dedicated_vram = if is_discrete_gpu(&selected.name) {
+        selected
+            .total_mib
+            .map(|mib| mib.saturating_mul(1024 * 1024))
+    } else {
+        None
+    };
     Some((
         backend.to_string(),
         Some(selected.name.clone()),
-        selected
-            .total_mib
-            .map(|mib| mib.saturating_mul(1024 * 1024)),
+        dedicated_vram,
         count,
     ))
 }
 
-/// `(backend, first GPU name, its VRAM, GPU device count)`.
+/// `(backend, GPU name, dedicated VRAM, GPU device count, integrated)`.
+/// `integrated` is true for adapters that share system RAM (Intel UHD/Iris,
+/// AMD APU graphics): they have no dedicated VRAM pool.
 fn detect_gpu_blocking(
     os: &str,
     arch: &str,
-    llama_server: Option<&Path>,
-) -> (String, Option<String>, Option<u64>, u32) {
+    llama_server: Option<(&Path, Option<&str>)>,
+) -> (String, Option<String>, Option<u64>, u32, bool) {
     if os == "macos" && arch == "aarch64" {
         let chip = std::process::Command::new("/usr/sbin/sysctl")
             .env_clear()
@@ -2151,7 +2291,7 @@ fn detect_gpu_blocking(
             .filter(|o| o.status.success())
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
             .filter(|s| !s.is_empty());
-        return ("metal".to_string(), chip, None, 1);
+        return ("metal".to_string(), chip, None, 1, false);
     }
 
     if os == "linux" {
@@ -2185,7 +2325,7 @@ fn detect_gpu_blocking(
                         } else {
                             ("cpu", 0)
                         };
-                        return (backend.to_string(), Some(name), vram, devices);
+                        return (backend.to_string(), Some(name), vram, devices, false);
                     }
                 }
             }
@@ -2195,10 +2335,11 @@ fn detect_gpu_blocking(
     if os == "windows" {
         // The managed `llama-server` reports the devices llama.cpp really
         // sees; Windows' display-adapter list includes adapters it ignores.
-        if let Some(binary) = llama_server {
-            if let Some(devices) = llama_list_devices_cached(binary) {
-                if let Some(summary) = summarize_llama_devices(&devices) {
-                    return summary;
+        if let Some((binary, expected_sha256)) = llama_server {
+            if let Some(devices) = verified_llama_devices(binary, expected_sha256) {
+                if let Some((backend, name, vram, count)) = summarize_llama_devices(&devices) {
+                    let integrated = name.as_deref().is_some_and(|n| !is_discrete_gpu(n));
+                    return (backend, name, vram, count, integrated);
                 }
             }
         }
@@ -2224,7 +2365,7 @@ fn detect_gpu_blocking(
                 if out.status.success() {
                     let line = String::from_utf8_lossy(&out.stdout);
                     if let Some((name, vram, devices)) = parse_nvidia_smi_gpu_list(&line) {
-                        return ("cuda".to_string(), Some(name), vram, devices);
+                        return ("cuda".to_string(), Some(name), vram, devices, false);
                     }
                 }
             }
@@ -2236,14 +2377,16 @@ fn detect_gpu_blocking(
         // GPU instead of silently falling back to CPU.
         if has_windows_vulkan_runtime() {
             if let Some(adapters) = query_windows_display_adapters() {
-                if let Some((name, vram, devices)) = summarize_windows_display_adapters(&adapters) {
-                    return ("vulkan".to_string(), Some(name), vram, devices);
+                if let Some((name, vram, devices, integrated)) =
+                    summarize_windows_display_adapters(&adapters)
+                {
+                    return ("vulkan".to_string(), Some(name), vram, devices, integrated);
                 }
             }
         }
     }
 
-    ("cpu".to_string(), None, None, 0)
+    ("cpu".to_string(), None, None, 0, false)
 }
 
 /// Parse `nvidia-smi --query-gpu=name,memory.total --format=csv,noheader,nounits`
@@ -2290,6 +2433,11 @@ fn apply_nvidia_smi_env(cmd: &mut std::process::Command) -> &mut std::process::C
 const WINDOWS_DISPLAY_CLASS_KEY: &str =
     r"HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}";
 
+/// Device instance keys. `ConfigFlags` lives on each instance key here, not
+/// on the class subkey; the instance's `Driver` value names the class subkey
+/// (`{4d36e968-e325-11ce-bfc1-08002be10318}\000N`) it backs.
+const WINDOWS_DISPLAY_ENUM_KEY: &str = r"HKLM\SYSTEM\CurrentControlSet\Enum\PCI";
+
 /// Windows directory, from `SystemRoot` when it is an absolute path.
 fn windows_system_root() -> PathBuf {
     std::env::var_os("SystemRoot")
@@ -2316,30 +2464,42 @@ struct WindowsDisplayAdapter {
 }
 
 /// Read every display adapter's `DriverDesc` and 64-bit
-/// `HardwareInformation.qwMemorySize` with the system `reg.exe`.
+/// `HardwareInformation.qwMemorySize` from the class key, plus `ConfigFlags`
+/// and `Driver` from the device instance keys under `Enum`, with the system
+/// `reg.exe`.
 fn query_windows_display_adapters() -> Option<Vec<WindowsDisplayAdapter>> {
     let reg = windows_system_root().join("System32").join("reg.exe");
     if !reg.is_file() {
         return None;
     }
-    let run = |value: &str| -> Option<String> {
+    let run = |key: &str, value: &str| -> Option<String> {
         let mut cmd = std::process::Command::new(&reg);
         hide_windows_console(&mut cmd);
         apply_minimal_tool_env(&mut cmd);
         let out = cmd
-            .args(["query", WINDOWS_DISPLAY_CLASS_KEY, "/s", "/v", value])
+            .args(["query", key, "/s", "/v", value])
             .stdin(Stdio::null())
             .stderr(Stdio::null())
             .output()
             .ok()?;
         // `reg query` exits non-zero when no subkey has the value; that is
-        // "unknown", not an error, for the memory query.
+        // "unknown", not an error, for the optional queries.
         Some(String::from_utf8_lossy(&out.stdout).into_owned())
     };
-    let names = run("DriverDesc")?;
-    let memory = run("HardwareInformation.qwMemorySize").unwrap_or_default();
-    let flags = run("ConfigFlags").unwrap_or_default();
-    Some(parse_windows_display_adapters(&names, &memory, &flags))
+    let names = run(WINDOWS_DISPLAY_CLASS_KEY, "DriverDesc")?;
+    let memory = run(
+        WINDOWS_DISPLAY_CLASS_KEY,
+        "HardwareInformation.qwMemorySize",
+    )
+    .unwrap_or_default();
+    let enum_flags = run(WINDOWS_DISPLAY_ENUM_KEY, "ConfigFlags").unwrap_or_default();
+    let enum_driver = run(WINDOWS_DISPLAY_ENUM_KEY, "Driver").unwrap_or_default();
+    Some(parse_windows_display_adapters(
+        &names,
+        &memory,
+        &enum_flags,
+        &enum_driver,
+    ))
 }
 
 /// Parse `reg query ... /s /v <value>` output into `(subkey, type, data)`.
@@ -2393,29 +2553,48 @@ fn parse_reg_dword(value_type: &str, data: &str) -> Option<u32> {
     u32::from_str_radix(data.trim().trim_start_matches("0x"), 16).ok()
 }
 
-/// Join the `DriverDesc`, memory-size and `ConfigFlags` query outputs by
-/// registry subkey. `CONFIGFLAG_DISABLED` (bit 0) marks a device that is not
-/// present, such as a stale entry left by a driver update.
+/// Lowercased class subkeys (`hkey_local_machine\system\currentcontrolset\
+/// control\class\{4d36e968-...}\000N`) whose device instance has
+/// `CONFIGFLAG_DISABLED` (bit 0) set in its `ConfigFlags`. `ConfigFlags` lives
+/// on the `Enum` instance key, whose `Driver` value names the class subkey.
+fn disabled_display_class_keys(enum_config_flags: &str, enum_driver: &str) -> HashSet<String> {
+    const CLASS_PREFIX: &str = r"hkey_local_machine\system\currentcontrolset\control\class\";
+    let drivers: HashMap<String, String> = parse_reg_query_values(enum_driver)
+        .into_iter()
+        .filter(|(_, ty, _)| ty == "REG_SZ")
+        .map(|(key, _, data)| (key.to_ascii_lowercase(), data.trim().to_ascii_lowercase()))
+        .collect();
+    parse_reg_query_values(enum_config_flags)
+        .into_iter()
+        .filter(|(_, ty, data)| parse_reg_dword(ty, data).is_some_and(|flags| flags & 0x1 != 0))
+        .filter_map(|(key, _, _)| {
+            let driver = drivers.get(&key.to_ascii_lowercase())?;
+            Some(format!("{CLASS_PREFIX}{driver}"))
+        })
+        .collect()
+}
+
+/// Join the `DriverDesc` and memory-size class subkeys with the `Enum`
+/// instance `ConfigFlags` and `Driver` outputs. `CONFIGFLAG_DISABLED` (bit 0)
+/// marks a device that is not present, such as a stale entry left by a driver
+/// update.
 fn parse_windows_display_adapters(
     names: &str,
     memory: &str,
-    config_flags: &str,
+    enum_config_flags: &str,
+    enum_driver: &str,
 ) -> Vec<WindowsDisplayAdapter> {
     let memory_by_key: BTreeMap<String, u64> = parse_reg_query_values(memory)
         .into_iter()
         .filter_map(|(key, ty, data)| parse_reg_u64(&ty, &data).map(|bytes| (key, bytes)))
         .collect();
-    let disabled: std::collections::HashSet<String> = parse_reg_query_values(config_flags)
-        .into_iter()
-        .filter(|(_, ty, data)| parse_reg_dword(ty, data).is_some_and(|flags| flags & 0x1 != 0))
-        .map(|(key, _, _)| key)
-        .collect();
+    let disabled = disabled_display_class_keys(enum_config_flags, enum_driver);
     parse_reg_query_values(names)
         .into_iter()
         .filter(|(_, ty, _)| ty == "REG_SZ")
         .map(|(key, _, name)| WindowsDisplayAdapter {
             dedicated_memory_bytes: memory_by_key.get(&key).copied().filter(|b| *b > 0),
-            disabled: disabled.contains(&key),
+            disabled: disabled.contains(&key.to_ascii_lowercase()),
             name,
         })
         .collect()
@@ -2445,13 +2624,13 @@ fn is_virtual_display_adapter(name: &str) -> bool {
 
 /// Keep real, present GPUs from AMD, Intel and NVIDIA (dropping disabled,
 /// Microsoft basic, remote and other virtual display adapters) and report the
-/// adapter with the most dedicated memory, that memory, and the GPU count.
-/// Stale registry entries left by driver updates repeat a device's exact
-/// `DriverDesc`, so identical names count once.
+/// adapter with the most dedicated memory, its dedicated memory, the GPU
+/// count, and whether it is an integrated adapter. Two identical real cards
+/// stay two adapters; stale entries are excluded by `ConfigFlags` on the
+/// `Enum` instance key, not by name.
 fn summarize_windows_display_adapters(
     adapters: &[WindowsDisplayAdapter],
-) -> Option<(String, Option<u64>, u32)> {
-    let mut seen = std::collections::HashSet::new();
+) -> Option<(String, Option<u64>, u32, bool)> {
     let gpus: Vec<&WindowsDisplayAdapter> = adapters
         .iter()
         .filter(|a| {
@@ -2462,17 +2641,25 @@ fn summarize_windows_display_adapters(
             ["amd", "radeon", "nvidia", "geforce", "intel"]
                 .iter()
                 .any(|vendor| lower.contains(vendor))
-                && seen.insert(lower)
         })
         .collect();
     let primary = gpus
         .iter()
         .max_by_key(|a| a.dedicated_memory_bytes.unwrap_or(0))?;
     let devices = u32::try_from(gpus.len()).unwrap_or(u32::MAX);
+    let integrated = !is_discrete_gpu(&primary.name);
+    // Integrated adapters share system RAM; a registry memory figure is not a
+    // dedicated VRAM pool.
+    let dedicated_memory_bytes = if integrated {
+        None
+    } else {
+        primary.dedicated_memory_bytes
+    };
     Some((
         primary.name.clone(),
-        primary.dedicated_memory_bytes,
+        dedicated_memory_bytes,
         devices,
+        integrated,
     ))
 }
 
@@ -3667,12 +3854,16 @@ mod tests {
             "\r\n{REG_KEY}\\0000\r\n    HardwareInformation.qwMemorySize    REG_QWORD    0x1800000000\r\n\r\n\
              End of search: 1 match(es) found.\r\n"
         );
-        let adapters = parse_windows_display_adapters(&names, &memory, "");
+        let adapters = parse_windows_display_adapters(&names, &memory, "", "");
         assert_eq!(adapters.len(), 2);
-        let (name, vram, devices) = summarize_windows_display_adapters(&adapters).unwrap();
+        let (name, vram, devices, integrated) =
+            summarize_windows_display_adapters(&adapters).unwrap();
         assert_eq!(name, "AMD Radeon(TM) 8060S Graphics");
-        assert_eq!(vram, Some(96 * 1024 * 1024 * 1024));
+        // An APU shares system RAM: its registry memory size is not a
+        // dedicated VRAM pool, so budgets follow physical RAM instead.
+        assert_eq!(vram, None);
         assert_eq!(devices, 1);
+        assert!(integrated);
     }
 
     #[test]
@@ -3696,11 +3887,13 @@ mod tests {
             "{REG_KEY}\\0000\r\n    HardwareInformation.qwMemorySize    REG_QWORD    0x8000000\r\n\r\n\
              {REG_KEY}\\0001\r\n    HardwareInformation.qwMemorySize    REG_QWORD    0x600000000\r\n"
         );
-        let adapters = parse_windows_display_adapters(&names, &memory, "");
-        let (name, vram, devices) = summarize_windows_display_adapters(&adapters).unwrap();
+        let adapters = parse_windows_display_adapters(&names, &memory, "", "");
+        let (name, vram, devices, integrated) =
+            summarize_windows_display_adapters(&adapters).unwrap();
         assert_eq!(name, "AMD Radeon RX 7900 XTX");
         assert_eq!(vram, Some(24 * 1024 * 1024 * 1024));
         assert_eq!(devices, 2);
+        assert!(!integrated);
     }
 
     #[test]
@@ -3709,11 +3902,11 @@ mod tests {
             "{REG_KEY}\\0000\r\n    DriverDesc    REG_SZ    Microsoft Basic Display Adapter\r\n\r\n\
              {REG_KEY}\\0001\r\n    DriverDesc    REG_SZ    Microsoft Remote Display Adapter\r\n"
         );
-        let adapters = parse_windows_display_adapters(&names, "", "");
+        let adapters = parse_windows_display_adapters(&names, "", "", "");
         assert_eq!(adapters.len(), 2);
         assert!(summarize_windows_display_adapters(&adapters).is_none());
         assert!(
-            summarize_windows_display_adapters(&parse_windows_display_adapters("", "", ""))
+            summarize_windows_display_adapters(&parse_windows_display_adapters("", "", "", ""))
                 .is_none()
         );
     }
@@ -3722,11 +3915,60 @@ mod tests {
     fn windows_gpu_without_memory_value_is_still_detected() {
         let names =
             format!("{REG_KEY}\\0000\r\n    DriverDesc    REG_SZ    AMD Radeon 780M Graphics\r\n");
-        let adapters = parse_windows_display_adapters(&names, "", "");
-        let (name, vram, devices) = summarize_windows_display_adapters(&adapters).unwrap();
+        let adapters = parse_windows_display_adapters(&names, "", "", "");
+        let (name, vram, devices, integrated) =
+            summarize_windows_display_adapters(&adapters).unwrap();
         assert_eq!(name, "AMD Radeon 780M Graphics");
         assert_eq!(vram, None);
         assert_eq!(devices, 1);
+        assert!(integrated);
+    }
+
+    #[test]
+    fn windows_registry_keeps_valid_memory_behind_stale_duplicate_name() {
+        let names = format!(
+            "{REG_KEY}\\0000\r\n    DriverDesc    REG_SZ    NVIDIA GeForce RTX 4090\r\n\r\n\
+             {REG_KEY}\\0001\r\n    DriverDesc    REG_SZ    NVIDIA GeForce RTX 4090\r\n"
+        );
+        let memory = format!(
+            "{REG_KEY}\\0001\r\n    HardwareInformation.qwMemorySize    REG_QWORD    0x600000000\r\n"
+        );
+        let adapters = parse_windows_display_adapters(&names, &memory, "", "");
+        let (name, vram, devices, integrated) =
+            summarize_windows_display_adapters(&adapters).unwrap();
+        assert_eq!(name, "NVIDIA GeForce RTX 4090");
+        assert_eq!(
+            vram,
+            Some(24 * 1024 * 1024 * 1024),
+            "a valid qwMemorySize must survive an earlier memory-less duplicate name"
+        );
+        assert_eq!(devices, 2, "two identical real cards stay two adapters");
+        assert!(!integrated);
+    }
+
+    #[test]
+    fn integrated_gpu_shared_heap_is_not_dedicated_vram_or_budget() {
+        // UHD 630 fixture: ggml-vulkan sums all heaps, so the listing shows
+        // 128000 MiB (~125 GiB) on a 16 GB laptop. That must not become a
+        // 112 GiB contribution budget.
+        let devices = vec![listed("Vulkan", 0, "Intel(R) UHD Graphics 630", 128000)];
+        let (_backend, _name, vram, _count) = summarize_llama_devices(&devices).unwrap();
+        assert_eq!(
+            vram, None,
+            "integrated GPU shared heap must not populate dedicated gpu_vram_bytes"
+        );
+        // Integrated adapters use the unified-memory path: budgets follow
+        // physical RAM (50% recommended, 75% max), never the shared heap sum.
+        let profile = evaluate_contribution_profile_for("vulkan", true, 16 * GIB, vram, 500 * GIB);
+        assert!(profile.can_contribute);
+        assert_eq!(profile.recommended_memory_budget_bytes, 8 * GIB);
+        assert_eq!(profile.max_memory_budget_bytes, 12 * GIB);
+        assert!(profile.max_memory_budget_bytes <= 16 * GIB);
+        // The dedicated-VRAM public evaluator is unchanged: no VRAM means
+        // client mode, never a shared-heap budget.
+        let dedicated = evaluate_contribution_profile("vulkan", 16 * GIB, vram, 500 * GIB);
+        assert!(!dedicated.can_contribute);
+        assert_eq!(dedicated.max_memory_budget_bytes, 0);
     }
 
     #[test]
@@ -3877,32 +4119,214 @@ mod tests {
         let memory = format!(
             "{REG_KEY}\\0000\r\n    HardwareInformation.qwMemorySize    REG_QWORD    0x3f7000000\r\n"
         );
-        let adapters = parse_windows_display_adapters(&names, &memory, "");
+        let adapters = parse_windows_display_adapters(&names, &memory, "", "");
         assert_eq!(adapters.len(), 4);
-        let (name, vram, devices) = summarize_windows_display_adapters(&adapters).unwrap();
+        let (name, vram, devices, integrated) =
+            summarize_windows_display_adapters(&adapters).unwrap();
         assert_eq!(name, "NVIDIA GeForce RTX 5070 Ti");
         assert_eq!(vram, Some(0x0003_f700_0000));
         assert_eq!(devices, 1);
+        assert!(!integrated);
     }
 
     #[test]
-    fn windows_registry_skips_disabled_and_duplicate_adapters() {
-        // A driver update leaves the same card under two class subkeys and
-        // disables a third stale instance.
+    fn windows_registry_skips_disabled_enum_instance() {
+        // `ConfigFlags` lives on the `Enum` device instance, whose `Driver`
+        // value names the class subkey. Instance A disables class \0001;
+        // instances B and C keep \0000 and \0002; an identical second card
+        // under \0000 and \0001 is not collapsed by name.
         let names = format!(
             "{REG_KEY}\\0000\r\n    DriverDesc    REG_SZ    NVIDIA GeForce RTX 5070 Ti\r\n\r\n\
              {REG_KEY}\\0001\r\n    DriverDesc    REG_SZ    NVIDIA GeForce RTX 5070 Ti\r\n\r\n\
              {REG_KEY}\\0002\r\n    DriverDesc    REG_SZ    AMD Radeon RX 7900 XTX\r\n"
         );
-        let flags = format!(
-            "{REG_KEY}\\0001\r\n    ConfigFlags    REG_DWORD    0x0\r\n\r\n\
-             {REG_KEY}\\0002\r\n    ConfigFlags    REG_DWORD    0x1\r\n"
+        let memory = format!(
+            "{REG_KEY}\\0000\r\n    HardwareInformation.qwMemorySize    REG_QWORD    0x400000000\r\n\r\n\
+             {REG_KEY}\\0001\r\n    HardwareInformation.qwMemorySize    REG_QWORD    0x400000000\r\n\r\n\
+             {REG_KEY}\\0002\r\n    HardwareInformation.qwMemorySize    REG_QWORD    0x600000000\r\n"
         );
-        let adapters = parse_windows_display_adapters(&names, "", &flags);
-        assert!(adapters[2].disabled);
-        let (name, _, devices) = summarize_windows_display_adapters(&adapters).unwrap();
-        assert_eq!(devices, 1);
-        assert_eq!(name, "NVIDIA GeForce RTX 5070 Ti");
+        const ENUM: &str = "HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Enum\\PCI";
+        let enum_flags = format!(
+            "{ENUM}\\VEN_10DE&DEV_2C05&SUBSYS_A&REV_A1\\INST_A\r\n    ConfigFlags    REG_DWORD    0x1\r\n\r\n\
+             {ENUM}\\VEN_10DE&DEV_2C05&SUBSYS_B&REV_A1\\INST_B\r\n    ConfigFlags    REG_DWORD    0x0\r\n\r\n\
+             {ENUM}\\VEN_1002&DEV_744C&SUBSYS_C&REV_C8\\INST_C\r\n    ConfigFlags    REG_DWORD    0x0\r\n"
+        );
+        let enum_driver = format!(
+            "{ENUM}\\VEN_10DE&DEV_2C05&SUBSYS_A&REV_A1\\INST_A\r\n    Driver    REG_SZ    {{4d36e968-e325-11ce-bfc1-08002be10318}}\\0001\r\n\r\n\
+             {ENUM}\\VEN_10DE&DEV_2C05&SUBSYS_B&REV_A1\\INST_B\r\n    Driver    REG_SZ    {{4d36e968-e325-11ce-bfc1-08002be10318}}\\0000\r\n\r\n\
+             {ENUM}\\VEN_1002&DEV_744C&SUBSYS_C&REV_C8\\INST_C\r\n    Driver    REG_SZ    {{4d36e968-e325-11ce-bfc1-08002be10318}}\\0002\r\n"
+        );
+        let adapters = parse_windows_display_adapters(&names, &memory, &enum_flags, &enum_driver);
+        assert!(!adapters[0].disabled);
+        assert!(adapters[1].disabled);
+        assert!(!adapters[2].disabled);
+        let (name, vram, devices, _integrated) =
+            summarize_windows_display_adapters(&adapters).unwrap();
+        assert_eq!(
+            devices, 2,
+            "the disabled duplicate is dropped, both real cards count"
+        );
+        assert_eq!(name, "AMD Radeon RX 7900 XTX");
+        assert_eq!(vram, Some(24 * 1024 * 1024 * 1024));
+    }
+
+    #[test]
+    fn windows_vulkan_selection_returns_listed_device_name() {
+        // The `--device` argument is the device name llama.cpp prints
+        // (`VulkanN`), never a raw `GGML_VK_VISIBLE_DEVICES` index.
+        let devices = vec![
+            listed("Vulkan", 0, "Intel(R) UHD Graphics 630", 128000),
+            listed("Vulkan", 1, "NVIDIA GeForce GTX 1660 Ti", 6144),
+        ];
+        assert_eq!(vulkan_device_argument(&devices).as_deref(), Some("Vulkan1"));
+
+        let single = vec![listed("Vulkan", 0, "NVIDIA GeForce RTX 5070 Ti", 16303)];
+        assert_eq!(
+            vulkan_device_argument(&single),
+            None,
+            "one device needs no pin"
+        );
+
+        let cuda = vec![
+            listed("CUDA", 0, "NVIDIA GeForce RTX 4090", 24564),
+            listed("Vulkan", 0, "NVIDIA GeForce RTX 4090", 24564),
+        ];
+        assert_eq!(vulkan_device_argument(&cuda), None, "CUDA family wins");
+    }
+
+    #[test]
+    fn run_command_with_timeout_captures_success_and_rejects_failure() {
+        #[cfg(windows)]
+        let (mut ok, mut fail) = (
+            {
+                let mut c = std::process::Command::new("cmd.exe");
+                c.args(["/C", "echo   Vulkan0: Test GPU (1024 MiB, 512 MiB free)"]);
+                c
+            },
+            {
+                let mut c = std::process::Command::new("cmd.exe");
+                c.args(["/C", "exit 3"]);
+                c
+            },
+        );
+        #[cfg(unix)]
+        let (mut ok, mut fail) = (
+            {
+                let mut c = std::process::Command::new("/bin/sh");
+                c.args([
+                    "-c",
+                    "printf '  Vulkan0: Test GPU (1024 MiB, 512 MiB free)\\n'",
+                ]);
+                c
+            },
+            {
+                let mut c = std::process::Command::new("/bin/sh");
+                c.args(["-c", "exit 3"]);
+                c
+            },
+        );
+        let out = run_command_with_timeout(&mut ok, std::time::Duration::from_secs(5))
+            .expect("exit 0 returns output");
+        let devices = parse_llama_list_devices(&String::from_utf8_lossy(&out.stdout));
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].name, "Test GPU");
+        assert!(
+            run_command_with_timeout(&mut fail, std::time::Duration::from_secs(5)).is_none(),
+            "non-zero exit is rejected"
+        );
+    }
+
+    #[test]
+    fn run_command_with_timeout_kills_a_hanging_child() {
+        #[cfg(windows)]
+        let mut cmd = {
+            let mut c = std::process::Command::new("ping.exe");
+            c.args(["-n", "30", "127.0.0.1"]);
+            c
+        };
+        #[cfg(unix)]
+        let mut cmd = {
+            let mut c = std::process::Command::new("sleep");
+            c.arg("30");
+            c
+        };
+        let started = std::time::Instant::now();
+        assert!(
+            run_command_with_timeout(&mut cmd, std::time::Duration::from_millis(300)).is_none()
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "timeout must kill and reap the child promptly"
+        );
+    }
+
+    #[test]
+    fn run_command_with_timeout_runs_in_requested_working_directory() {
+        let dir = TempDir::new().unwrap();
+        let canonical = dir.path().canonicalize().unwrap();
+        let expected = canonical
+            .to_string_lossy()
+            .trim_start_matches(r"\\?\")
+            .to_string();
+        #[cfg(windows)]
+        let mut cmd = {
+            let mut c = std::process::Command::new("cmd.exe");
+            c.args(["/C", "cd"]);
+            c.current_dir(&canonical);
+            c
+        };
+        #[cfg(unix)]
+        let mut cmd = {
+            let mut c = std::process::Command::new("/bin/sh");
+            c.args(["-c", "pwd -P"]);
+            c.current_dir(&canonical);
+            c
+        };
+        let out = run_command_with_timeout(&mut cmd, std::time::Duration::from_secs(5)).unwrap();
+        let printed = String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .trim_start_matches(r"\\?\")
+            .to_string();
+        assert!(
+            printed.eq_ignore_ascii_case(&expected),
+            "child cwd was {printed:?}, expected {expected:?}"
+        );
+    }
+
+    #[test]
+    fn verified_llama_devices_rejects_sha_mismatch_and_unrunnable_file() {
+        let dir = TempDir::new().unwrap();
+        let binary = dir.path().join(llama_server_exe_name());
+        fs::write(&binary, b"not the pinned llama-server").unwrap();
+        let mismatch = "0".repeat(64);
+        assert!(
+            verified_llama_devices(&binary, Some(&mismatch)).is_none(),
+            "a file whose SHA-256 differs from llama_server_sha256 is never run"
+        );
+        // With the matching digest the probe still fails cleanly: the fixture
+        // is not a runnable llama-server.
+        let actual = sha256_file_hex(&binary).unwrap();
+        assert!(verified_llama_devices(&binary, Some(&actual)).is_none());
+    }
+
+    #[test]
+    fn verified_llama_devices_rejects_symlinked_binary() {
+        let dir = TempDir::new().unwrap();
+        let real = dir.path().join("real-llama-server");
+        fs::write(&real, b"placeholder").unwrap();
+        let link = dir.path().join(llama_server_exe_name());
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(&real, &link).is_ok();
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_file(&real, &link).is_ok();
+        if !made {
+            // Without symlink privilege (non-elevated Windows) skip.
+            return;
+        }
+        assert!(
+            verified_llama_devices(&link, None).is_none(),
+            "a symlinked llama-server is rejected before it is executed"
+        );
     }
 
     #[test]

@@ -854,6 +854,7 @@ fn spawn_command_carries_key_in_env_only_and_hardening_flags() {
         &[],
         None,
         false,
+        None,
     )
     .expect("command builds");
 
@@ -889,6 +890,33 @@ fn spawn_command_carries_key_in_env_only_and_hardening_flags() {
 }
 
 #[test]
+fn spawn_command_passes_pinned_vulkan_device_as_device_argument() {
+    let key = LlamaApiKey::generate().expect("key");
+    let cmd = llama_server_command(
+        test_llama_binary(),
+        Path::new("/models/m.gguf"),
+        18080,
+        &key,
+        i32::MAX,
+        2048,
+        &[],
+        false,
+        &[],
+        None,
+        false,
+        Some("Vulkan1"),
+    )
+    .expect("command builds");
+    let args = command_args(&cmd);
+    let joined = args.join(" ");
+    assert!(joined.contains("--device Vulkan1"), "{joined}");
+    assert!(
+        command_env(&cmd, "GGML_VK_VISIBLE_DEVICES").is_none(),
+        "device selection must use the listed --device name, not the raw-index env var"
+    );
+}
+
+#[test]
 fn spawn_command_quantizes_the_kv_cache_only_when_asked() {
     let key = LlamaApiKey::generate().expect("key");
     let cmd = llama_server_command(
@@ -903,6 +931,7 @@ fn spawn_command_quantizes_the_kv_cache_only_when_asked() {
         &[],
         None,
         true,
+        None,
     )
     .expect("command builds");
     let joined = command_args(&cmd).join(" ");
@@ -934,6 +963,7 @@ fn spawn_command_adds_rpc_layer_split_only_with_validated_loopback_peers() {
         &rpc,
         Some("30,70"),
         false,
+        None,
     )
     .expect("command builds");
     let joined = command_args(&cmd).join(" ");
@@ -961,6 +991,7 @@ fn spawn_command_adds_rpc_layer_split_only_with_validated_loopback_peers() {
             &servers,
             split,
             false,
+            None,
         )
         .is_err());
     }
@@ -3109,6 +3140,7 @@ fn llama_server_command_attaches_companion_mmproj_or_disables_auto_download() {
         &[],
         None,
         false,
+        None,
     )
     .unwrap();
     let args_text: Vec<String> = cmd_text
@@ -3134,6 +3166,7 @@ fn llama_server_command_attaches_companion_mmproj_or_disables_auto_download() {
         &[],
         None,
         false,
+        None,
     )
     .unwrap();
     let args_vision: Vec<String> = cmd_vision
