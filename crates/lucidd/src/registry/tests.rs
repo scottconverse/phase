@@ -1266,7 +1266,7 @@ async fn peer_connect_republish_respects_per_model_allowlist() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn peer_connect_callback_runs_trailing_pass_for_throttled_connection() {
     let (registry, transport, _cid) = republish_fixture().await;
     let first = PeerId::random();
