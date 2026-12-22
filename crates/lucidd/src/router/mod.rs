@@ -350,32 +350,26 @@ pub(crate) fn is_busy_dispatch_error(error: &RouterError) -> bool {
     }
 }
 
-/// Relay failures that are definitive refusals decided by operator policy or
-/// submitter authorization. Ranked above transport failures during failover
-/// so an offline peer cannot hide them.
-fn is_policy_or_auth_refusal(error: &RouterError) -> bool {
-    match error {
-        RouterError::Relay(reason) => {
-            let Some(refusal) = reason.strip_prefix("peer refused: ") else {
-                return false;
-            };
-            refusal.starts_with(POLICY_REFUSAL_PREFIX) || refusal.contains("not authorized")
-        }
-        _ => false,
-    }
+/// Relay failures that are explicit refusals from a peer that answered
+/// (`peer refused: ...`), not transport or local failures. A busy refusal is
+/// a retry signal and ranks separately. Ranked above transport failures
+/// during failover so an offline peer cannot hide them.
+fn is_peer_refusal(error: &RouterError) -> bool {
+    matches!(error, RouterError::Relay(reason) if reason.starts_with("peer refused: "))
+        && !is_busy_dispatch_error(error)
 }
 
 /// Pick the error to surface after every peer attempt failed before any
-/// output. Rank: busy (the caller retries on `503`), then a policy or
-/// authorization refusal, then any other failure. Among equals the first
-/// attempt's error is kept.
+/// output. Rank: busy (the caller retries on `503`), then any explicit
+/// refusal from a peer that answered, then any other failure. Among equals
+/// the first attempt's error is kept.
 fn select_failover_error(errors: Vec<RouterError>) -> RouterError {
     errors
         .into_iter()
         .min_by_key(|error| {
             if is_busy_dispatch_error(error) {
                 0u8
-            } else if is_policy_or_auth_refusal(error) {
+            } else if is_peer_refusal(error) {
                 1
             } else {
                 2
@@ -396,11 +390,8 @@ fn failover_log_summary(error: &RouterError) -> String {
     if is_busy_dispatch_error(error) {
         return "busy".to_string();
     }
-    if is_policy_or_auth_refusal(error) {
-        return "refused: policy or authorization".to_string();
-    }
-    if matches!(error, RouterError::Relay(reason) if reason.starts_with("peer refused: ")) {
-        return "peer refused (other)".to_string();
+    if is_peer_refusal(error) {
+        return "peer refused".to_string();
     }
     let cleaned: String = error
         .to_string()
