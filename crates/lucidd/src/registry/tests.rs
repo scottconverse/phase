@@ -16,9 +16,14 @@ struct MockTransport {
     fail_provider_puts: StdMutex<usize>,
     catalog_providers: StdMutex<Option<Vec<PeerId>>>,
     catalog_queries: std::sync::atomic::AtomicUsize,
+    /// Number of `start_providing_key` calls (catalog provider announcements).
+    provider_calls: std::sync::atomic::AtomicUsize,
     /// Artificial delay applied to catalog publisher record reads so tests
     /// can simulate a catalog sweep that outlives the request wait bound.
     catalog_delay: StdMutex<Option<std::time::Duration>>,
+    /// One-shot hook: after the next alias put lands, disable DHT publication
+    /// on the weak registry (simulates a concurrent revoke mid-pass).
+    disable_publish_after_alias_put: StdMutex<Option<std::sync::Weak<ModelRegistry>>>,
 }
 
 impl MockTransport {
@@ -73,6 +78,13 @@ impl MockTransport {
     fn set_catalog_delay(&self, delay: std::time::Duration) {
         *self.catalog_delay.lock().unwrap() = Some(delay);
     }
+    fn provider_call_count(&self) -> usize {
+        self.provider_calls
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+    fn disable_publish_after_next_alias_put(&self, registry: &Arc<ModelRegistry>) {
+        *self.disable_publish_after_alias_put.lock().unwrap() = Some(Arc::downgrade(registry));
+    }
 }
 
 #[async_trait]
@@ -93,6 +105,12 @@ impl DhtTransport for MockTransport {
             .or_default()
             .push(value.clone());
         self.puts.lock().unwrap().push((key, value));
+        if key.starts_with(ALIAS_KEY_PREFIX) {
+            let hook = self.disable_publish_after_alias_put.lock().unwrap().take();
+            if let Some(registry) = hook.and_then(|weak| weak.upgrade()) {
+                registry.set_dht_publish_enabled(false);
+            }
+        }
         Ok(())
     }
     async fn get_record(&self, key: Vec<u8>) -> Result<Vec<Vec<u8>>> {
@@ -114,6 +132,8 @@ impl DhtTransport for MockTransport {
     }
 
     async fn start_providing_key(&self, _key: Vec<u8>) -> Result<()> {
+        self.provider_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if self.catalog_providers.lock().unwrap().is_some() {
             Ok(())
         } else {
@@ -741,6 +761,14 @@ fn republisher_for(registry: &Arc<ModelRegistry>, authorized: Vec<PeerId>) -> Ar
     ))
 }
 
+fn registry_with_transport(transport: &Arc<MockTransport>) -> Arc<ModelRegistry> {
+    Arc::new(ModelRegistry::with_refresh_interval(
+        NodeIdentity::generate(),
+        transport.clone() as _,
+        Duration::from_secs(3_600),
+    ))
+}
+
 #[tokio::test]
 async fn authorized_peer_connection_republishes_immediately() {
     let (registry, transport, _cid) = republish_fixture().await;
@@ -841,6 +869,211 @@ async fn burst_of_authorized_connections_republishes_once() {
         alias_before + 1,
         "five connections inside the rate-limit window must cause one pass"
     );
+}
+
+#[tokio::test]
+async fn tor_join_only_peer_connect_publishes_nothing() {
+    let transport = Arc::new(MockTransport::default());
+    *transport.catalog_providers.lock().unwrap() = Some(Vec::new());
+    let registry = registry_with_transport(&transport);
+    registry.lock_dht_publish_disabled();
+    let peer = PeerId::random();
+    let republisher = republisher_for(&registry, vec![peer]);
+    let puts_before = transport.put_count();
+    let providers_before = transport.provider_call_count();
+
+    republisher.on_peer_connected(peer).await;
+
+    assert_eq!(
+        transport.put_count(),
+        puts_before,
+        "Tor Join-Only peer connect must not put any DHT record"
+    );
+    assert_eq!(
+        transport.provider_call_count(),
+        providers_before,
+        "Tor Join-Only peer connect must not call start_providing_key"
+    );
+}
+
+#[tokio::test]
+async fn consume_only_peer_connect_publishes_nothing() {
+    let (registry, transport, _cid) = republish_fixture().await;
+    registry.lock_dht_publish_disabled();
+    let peer = PeerId::random();
+    let republisher = republisher_for(&registry, vec![peer]);
+    let puts_before = transport.put_count();
+    let providers_before = transport.provider_call_count();
+
+    republisher.on_peer_connected(peer).await;
+
+    assert_eq!(
+        transport.put_count(),
+        puts_before,
+        "ConsumeOnly peer connect must not put any DHT record"
+    );
+    assert_eq!(
+        transport.provider_call_count(),
+        providers_before,
+        "ConsumeOnly peer connect must not call start_providing_key"
+    );
+}
+
+#[tokio::test]
+async fn providing_disabled_peer_connect_publishes_nothing() {
+    let transport = Arc::new(MockTransport::default());
+    *transport.catalog_providers.lock().unwrap() = Some(Vec::new());
+    let registry = registry_with_transport(&transport);
+    registry.set_dht_publish_enabled(false);
+    let cid = ModelCid([0x51; 32]);
+    registry
+        .register_installed_content("private-model", cid, "gguf", 4_096)
+        .await
+        .unwrap();
+    let mut caps = sample_caps();
+    caps.model_id = "private-model".to_string();
+    caps.model_cid = cid;
+    registry.advertise_loaded(caps).await.unwrap();
+    assert_eq!(
+        transport.put_count(),
+        0,
+        "disabled publication must not publish on register/advertise"
+    );
+    let peer = PeerId::random();
+    let republisher = republisher_for(&registry, vec![peer]);
+    let puts_before = transport.put_count();
+    let providers_before = transport.provider_call_count();
+
+    republisher.on_peer_connected(peer).await;
+
+    assert_eq!(
+        transport.put_count(),
+        puts_before,
+        "providing-disabled peer connect must not put any DHT record"
+    );
+    assert_eq!(
+        transport.provider_call_count(),
+        providers_before,
+        "providing-disabled peer connect must not call start_providing_key"
+    );
+}
+
+#[tokio::test]
+async fn peer_connect_with_no_advertisements_publishes_nothing() {
+    let transport = Arc::new(MockTransport::default());
+    *transport.catalog_providers.lock().unwrap() = Some(Vec::new());
+    let registry = registry_with_transport(&transport);
+    let peer = PeerId::random();
+    let republisher = republisher_for(&registry, vec![peer]);
+
+    republisher.on_peer_connected(peer).await;
+
+    assert_eq!(
+        transport.put_count(),
+        0,
+        "a pass with no active advertisements must not put a catalog record"
+    );
+    assert_eq!(
+        transport.provider_call_count(),
+        0,
+        "a pass with no active advertisements must not call start_providing_key"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn peer_connect_callback_runs_trailing_pass_for_throttled_connection() {
+    let (registry, transport, _cid) = republish_fixture().await;
+    let first = PeerId::random();
+    let second = PeerId::random();
+    let republisher = republisher_for(&registry, vec![first, second]);
+    let callback = republisher.callback();
+    let alias_before = transport.put_count_with_prefix(ALIAS_KEY_PREFIX);
+
+    callback(first);
+    let first_pass = wait_for(
+        || transport.put_count_with_prefix(ALIAS_KEY_PREFIX) >= alias_before + 1,
+        Duration::from_secs(1),
+        10,
+    )
+    .await;
+    assert!(first_pass, "first authorized connection should republish");
+
+    // A second authorized connection inside the throttle window must still
+    // run a trailing pass when the window ends.
+    callback(second);
+    tokio::time::sleep(Duration::from_millis(0)).await;
+    tokio::time::advance(PEER_CONNECT_REPUBLISH_INTERVAL + Duration::from_millis(1)).await;
+    tokio::time::sleep(Duration::from_millis(0)).await;
+    let trailing_pass = wait_for(
+        || transport.put_count_with_prefix(ALIAS_KEY_PREFIX) >= alias_before + 2,
+        Duration::from_secs(1),
+        20,
+    )
+    .await;
+    assert!(
+        trailing_pass,
+        "a throttled authorized connection must trigger a trailing pass; got {} alias puts",
+        transport.put_count_with_prefix(ALIAS_KEY_PREFIX) - alias_before
+    );
+    assert_eq!(
+        transport.put_count_with_prefix(ALIAS_KEY_PREFIX),
+        alias_before + 2,
+        "coalesced connections must not cause extra passes"
+    );
+}
+
+#[tokio::test]
+async fn republish_rechecks_publish_gate_before_each_record() {
+    let (registry, transport, _cid) = republish_fixture().await;
+    transport.disable_publish_after_next_alias_put(&registry);
+    let peer = PeerId::random();
+    let republisher = republisher_for(&registry, vec![peer]);
+    let alias_before = transport.put_count_with_prefix(ALIAS_KEY_PREFIX);
+    let provider_before = transport.put_count_with_prefix(CONTENT_PROVIDER_KEY_PREFIX);
+    let catalog_before = transport.put_count_with_prefix(CATALOG_KEY_PREFIX);
+    let provider_calls_before = transport.provider_call_count();
+
+    republisher.on_peer_connected(peer).await;
+
+    assert_eq!(
+        transport.put_count_with_prefix(ALIAS_KEY_PREFIX),
+        alias_before + 1,
+        "the alias put already in flight is the only one allowed"
+    );
+    assert_eq!(
+        transport.put_count_with_prefix(CONTENT_PROVIDER_KEY_PREFIX),
+        provider_before,
+        "provider record must not publish after publication is disabled"
+    );
+    assert_eq!(
+        transport.put_count_with_prefix(CATALOG_KEY_PREFIX),
+        catalog_before,
+        "catalog record must not publish after publication is disabled"
+    );
+    assert_eq!(
+        transport.provider_call_count(),
+        provider_calls_before,
+        "catalog provider announcement must not run after publication is disabled"
+    );
+}
+
+#[tokio::test]
+async fn peer_republisher_callback_does_not_keep_registry_alive() {
+    let transport = Arc::new(MockTransport::default());
+    let registry = registry_with_transport(&transport);
+    let weak = Arc::downgrade(&registry);
+    let republisher = Arc::new(PeerRepublisher::new(
+        registry.clone(),
+        Arc::new(|_| true),
+    ));
+    let callback = republisher.callback();
+    drop(republisher);
+    drop(registry);
+    assert!(
+        weak.upgrade().is_none(),
+        "the connection callback must not keep ModelRegistry alive"
+    );
+    drop(callback);
 }
 
 #[tokio::test(start_paused = true)]

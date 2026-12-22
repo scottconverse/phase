@@ -749,6 +749,44 @@ async fn peer_connect_handler_fires_for_established_connection() {
     panic!("peer connect handler never reported {a_peer}");
 }
 
+#[tokio::test]
+async fn peer_connect_handler_fires_after_identify_registers_peer() {
+    let discovery = Discovery::new(DiscoveryConfig::default()).expect("discovery");
+    let key = Keypair::generate_ed25519().public();
+    let peer = key.to_peer_id();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<PeerId>::new()));
+    let seen_for_handler = seen.clone();
+    discovery
+        .set_peer_connect_handler(Some(Arc::new(move |peer| {
+            seen_for_handler.lock().unwrap().push(peer);
+        })))
+        .expect("install handler");
+    let listen_address: Multiaddr = "/ip4/8.8.8.8/tcp/443".parse().unwrap();
+
+    inspect_kademlia(&discovery, move |driver| {
+        driver.handle_identify_event(identify::Event::Received {
+            peer_id: peer,
+            connection_id: ConnectionId::new_unchecked(1),
+            info: identify::Info {
+                public_key: key,
+                protocol_version: String::new(),
+                agent_version: String::new(),
+                listen_addrs: vec![listen_address],
+                protocols: Vec::new(),
+                observed_addr: "/ip4/127.0.0.1/tcp/1234".parse().unwrap(),
+                signed_peer_record: None,
+            },
+        });
+    })
+    .await;
+
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![peer],
+        "handler must fire after Identify registers the peer with Kademlia"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rendezvous_loopback_registers_and_discovers_signed_peer_record() {
     let _loopback_test = acquire_loopback_test_gate().await;
