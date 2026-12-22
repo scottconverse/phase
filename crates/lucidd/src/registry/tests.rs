@@ -104,8 +104,9 @@ impl DhtTransport for MockTransport {
             .entry(key.clone())
             .or_default()
             .push(value.clone());
+        let is_alias_put = key.starts_with(ALIAS_KEY_PREFIX);
         self.puts.lock().unwrap().push((key, value));
-        if key.starts_with(ALIAS_KEY_PREFIX) {
+        if is_alias_put {
             let hook = self.disable_publish_after_alias_put.lock().unwrap().take();
             if let Some(registry) = hook.and_then(|weak| weak.upgrade()) {
                 registry.set_dht_publish_enabled(false);
@@ -1062,10 +1063,7 @@ async fn peer_republisher_callback_does_not_keep_registry_alive() {
     let transport = Arc::new(MockTransport::default());
     let registry = registry_with_transport(&transport);
     let weak = Arc::downgrade(&registry);
-    let republisher = Arc::new(PeerRepublisher::new(
-        registry.clone(),
-        Arc::new(|_| true),
-    ));
+    let republisher = Arc::new(PeerRepublisher::new(registry.clone(), Arc::new(|_| true)));
     let callback = republisher.callback();
     drop(republisher);
     drop(registry);
