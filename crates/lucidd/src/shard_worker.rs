@@ -2964,7 +2964,14 @@ async fn reap_managed_rpc_server(server: &mut ManagedRpcServer) {
     // job is also the crash-time lifeline), and the handle is released before
     // returning to backoff/idle.
     #[cfg(windows)]
-    drop(server.job.take());
+    {
+        tracing::debug!(
+            pid = ?*server.server_pid.borrow(),
+            port = server.port,
+            "closing the ggml-rpc-server job"
+        );
+        drop(server.job.take());
+    }
 }
 
 /// Wire envelope carried inside `ShardStageRequest::plan_bytes` (opaque to `phase-net`).
