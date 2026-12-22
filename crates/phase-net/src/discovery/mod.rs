@@ -1831,7 +1831,8 @@ pub struct Discovery {
     job_relay_stream_control: libp2p_stream::Control,
     job_relay_stream_handler: Arc<RwLock<Option<JobRelayStreamHandler>>>,
     blob_stream_handler: Arc<RwLock<Option<BlobStreamHandler>>>,
-    /// Notified for every newly established connection. `None` → no callback.
+    /// Notified once per peer connection set after Identify registers the
+    /// peer. `None` → no callback.
     peer_connect_handler: Arc<std::sync::RwLock<Option<PeerConnectHandler>>>,
     shard_stage_handler: Arc<RwLock<Option<ShardStageHandler>>>,
     pair_handler: Arc<RwLock<Option<PairHandler>>>,
@@ -3011,10 +3012,12 @@ impl Discovery {
         Ok(())
     }
 
-    /// Install or clear the callback invoked for every peer whose Identify
-    /// exchange has been received and registered with Kademlia. The callback
-    /// runs on the swarm driver task, so it must return promptly; do real work
-    /// on its own task.
+    /// Install or clear the callback invoked for each peer after its first
+    /// Identify exchange is received and registered with Kademlia. Repeated
+    /// Identifies on the same connection set do not re-fire; a reconnect
+    /// after the last connection closes fires again. The callback runs on the
+    /// swarm driver task, so it must return promptly; do real work on its own
+    /// task.
     pub fn set_peer_connect_handler(&self, handler: Option<PeerConnectHandler>) -> Result<()> {
         let mut slot = self
             .peer_connect_handler
@@ -4854,8 +4857,12 @@ struct Driver {
     /// execution from the swarm event loop — one slow job no longer stalls
     /// peer connectivity.
     relay_reply_tx: mpsc::Sender<(ResponseChannel<JobRelayResponse>, JobRelayResponse)>,
-    /// Fired on every newly established connection.
+    /// Fired once per peer connection set, after the first Identify is
+    /// received and registered with Kademlia.
     peer_connect_handler: Arc<std::sync::RwLock<Option<PeerConnectHandler>>>,
+    /// Peers already reported to `peer_connect_handler` for a currently open
+    /// connection set. Cleared when the last connection to the peer closes.
+    peer_connect_notified: HashSet<PeerId>,
 }
 
 /// Local routes with explicit provenance, stored with the destination PeerId.
@@ -5256,6 +5263,7 @@ impl Driver {
             job_relay_handler: None,
             relay_reply_tx,
             peer_connect_handler,
+            peer_connect_notified: HashSet::new(),
         };
 
         let mut operation_expiry = tokio::time::interval(Duration::from_millis(200));
@@ -5976,6 +5984,13 @@ impl Driver {
             } => {
                 self.connection_paths.remove(&connection_id);
                 self.ping_failures.remove(&connection_id);
+                if !self
+                    .connection_paths
+                    .values()
+                    .any(|conn| conn.peer_id == peer_id)
+                {
+                    self.peer_connect_notified.remove(&peer_id);
+                }
                 let best_remaining = self
                     .connection_paths
                     .values()
@@ -6083,15 +6098,20 @@ impl Driver {
                     self.add_kademlia_address(peer_id, &address);
                     self.swarm.add_peer_address(peer_id, address);
                 }
-                // Notify only after Identify has registered the peer's
-                // addresses with Kademlia, so a republish pass can reach it.
-                let peer_connect = self
-                    .peer_connect_handler
-                    .read()
-                    .ok()
-                    .and_then(|slot| slot.as_ref().cloned());
-                if let Some(handler) = peer_connect {
-                    handler(peer_id);
+                // Notify only once per peer connection set, after Identify
+                // has registered the peer's addresses with Kademlia, so a
+                // republish pass can reach it. libp2p-identify re-sends
+                // Identify every 5 minutes and on pushes; those repeats are
+                // not new connections.
+                if self.peer_connect_notified.insert(peer_id) {
+                    let peer_connect = self
+                        .peer_connect_handler
+                        .read()
+                        .ok()
+                        .and_then(|slot| slot.as_ref().cloned());
+                    if let Some(handler) = peer_connect {
+                        handler(peer_id);
+                    }
                 }
             }
             identify::Event::Error { peer_id, error, .. } => {
