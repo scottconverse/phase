@@ -3353,22 +3353,6 @@ async fn current_or_fresh_probe(state: &AppState) -> crate::runtime_manager::Sys
     probe
 }
 
-/// Bind-first startup: serve the HTTP API from an already-bound listener while
-/// `import` (the local-model verify/import/advertise step) runs in the
-/// background. The import never delays the first API response; requests for a
-/// model that is still importing route like any not-yet-known model.
-pub async fn serve_with_deferred_import(
-    listener: tokio::net::TcpListener,
-    app: axum::Router,
-    import: impl std::future::Future<Output = ()> + Send + 'static,
-    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
-) -> std::io::Result<()> {
-    tokio::spawn(import);
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown)
-        .await
-}
-
 /// Local execution eligibility for a model file imported at runtime, using
 /// the shared hardware probe and the live node config.
 async fn local_exec_for_path(
