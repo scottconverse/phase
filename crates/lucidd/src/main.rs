@@ -1749,6 +1749,65 @@ fn disable_core_dumps() {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum HydrationImportOutcome {
+    WithdrawnStarterPinMismatch,
+    Registered,
+    NotOffered,
+}
+
+/// Finish one approved-source import during startup hydration: withdraw a
+/// starter whose verified CID does not match the pinned SHA-256, and report
+/// whether the local fit check accepted the model.
+async fn finish_approved_hydration_import(
+    registry: &lucidd::registry::ModelRegistry,
+    approved: &lucidd::node_config::ApprovedModelSource,
+    caps: &lucidd::registry::ModelCapabilities,
+    fit_allows_local: bool,
+) -> HydrationImportOutcome {
+    // The pinned starter SHA-256 withdrawal ALWAYS runs, independent of the
+    // fit decision: a mismatched starter must never stay installed or loaded.
+    if approved.source == lucidd::starter_models::STARTER_SOURCE {
+        let expected = lucidd::starter_models::expected_starter_cid_hex(&approved.name);
+        if expected.is_none_or(|pin| !caps.model_cid.to_hex().eq_ignore_ascii_case(pin)) {
+            let _ = registry.withdraw(&caps.model_cid).await;
+            let _ = registry.withdraw_installed_content(&approved.name).await;
+            return HydrationImportOutcome::WithdrawnStarterPinMismatch;
+        }
+    }
+    if fit_allows_local {
+        HydrationImportOutcome::Registered
+    } else {
+        HydrationImportOutcome::NotOffered
+    }
+}
+
+/// Wait for the single shared startup hardware probe. If it never reports
+/// within the deadline, run the one fallback scan and cache it.
+async fn await_shared_probe(
+    cached: &Arc<tokio::sync::RwLock<Option<lucidd::runtime_manager::SystemProbe>>>,
+    ready: &Arc<tokio::sync::Notify>,
+    store: &Arc<lucidd::node_config::NodeConfigStore>,
+) -> lucidd::runtime_manager::SystemProbe {
+    loop {
+        let notified = ready.notified();
+        if let Some(probe) = cached.read().await.clone() {
+            return probe;
+        }
+        if tokio::time::timeout(std::time::Duration::from_secs(60), notified)
+            .await
+            .is_err()
+        {
+            if let Some(probe) = cached.read().await.clone() {
+                return probe;
+            }
+            let probe = lucidd::runtime_manager::probe_system(&store.snapshot()).await;
+            *cached.write().await = Some(probe.clone());
+            return probe;
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     disable_core_dumps();
@@ -1944,13 +2003,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .into(),
         );
     };
-    // Start the hardware probe now and await it where the local-model fit
-    // gate is built, so it overlaps worker setup instead of delaying the API
-    // bind. Only llama.cpp activation consults the gate.
-    let startup_probe_task = (worker_choice == Some(WorkerChoice::LlamaCpp)).then(|| {
-        let cfg = node_cfg.clone();
-        tokio::spawn(async move { lucidd::runtime_manager::probe_system(&cfg).await })
-    });
     let prepared_mlx_startup = if worker_choice == Some(WorkerChoice::Mlx) {
         Some(prepare_mlx_startup(
             &cli,
@@ -3099,36 +3151,55 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let serve_model_content =
         !tor_socks5_active && (cli.serve_model_content || node_cfg.serve_model_content);
     let client_identity = node_identity.clone();
-    // Fit gate for every path that can activate an installed GGUF (startup
-    // catalog restore and runtime pulls). A model this computer cannot run is
-    // installed and listed but never advertised as loaded.
-    //
-    // The hardware probe runs in the deferred startup task after the API is
-    // bound. Until it finishes this slot stays empty and the gate rejects
-    // every GGUF, so nothing can be activated before the fit check exists.
-    let gguf_hardware: Option<
-        Arc<std::sync::RwLock<Option<lucidd::runtime_manager::HardwareCapability>>>,
-    > = startup_probe_task
-        .as_ref()
-        .map(|_| Arc::new(std::sync::RwLock::new(None)));
-    let local_gguf_offer = gguf_hardware.as_ref().map(|slot| {
-        let slot = slot.clone();
-        let cfg = node_cfg.clone();
-        lucidd::content::LocalGgufOfferGate::new(move |size_bytes| {
-            let guard = slot
-                .read()
-                .map_err(|_| "the local-model fit check is unavailable".to_string())?;
-            let Some(hardware) = guard.as_ref() else {
-                return Err("the local-model fit check is still running".to_string());
-            };
-            let offer = lucidd::ollama::local_model_offer(hardware, &cfg, size_bytes);
-            if offer.offer {
-                Ok(())
-            } else {
-                Err(offer
-                    .reason
-                    .unwrap_or_else(|| "it does not fit this computer".to_string()))
+    // The single shared hardware probe. It feeds the local-model fit gate
+    // through `fit_hardware`, the cached probe used by the API, and the
+    // coordinator's own slice capacity. Before it lands the fit gate reports
+    // `LocalExec::Pending`; when it completes every pending fit check is
+    // re-evaluated against the live node config.
+    let cached_probe = Arc::new(tokio::sync::RwLock::new(None));
+    let fit_hardware: Arc<std::sync::RwLock<Option<lucidd::runtime_manager::HardwareCapability>>> =
+        Arc::new(std::sync::RwLock::new(None));
+    let probe_notify = Arc::new(tokio::sync::Notify::new());
+    {
+        let probe_cache = cached_probe.clone();
+        let fit_slot = fit_hardware.clone();
+        let probe_notify = probe_notify.clone();
+        let probe_store = node_config_store.clone();
+        let probe_registry = registry.clone();
+        let manual_split = local_worker_uses_rpc_offload;
+        tokio::spawn(async move {
+            let cfg = probe_store.snapshot();
+            let result = lucidd::runtime_manager::probe_system(&cfg).await;
+            if let Ok(mut slot) = fit_slot.write() {
+                *slot = Some(result.hardware.clone());
             }
+            *probe_cache.write().await = Some(result);
+            probe_notify.notify_waiters();
+            let hardware = fit_slot.read().ok().and_then(|slot| slot.clone());
+            if let Some(hardware) = hardware {
+                probe_registry
+                    .resolve_pending_local_exec(|size_bytes| {
+                        let cfg = probe_store.snapshot();
+                        lucidd::ollama::local_model_exec(&hardware, &cfg, manual_split, size_bytes)
+                    })
+                    .await;
+            }
+        });
+    }
+    // Fit gate for every path that can activate an installed GGUF (startup
+    // catalog restore and runtime pulls). Every activated model is registered
+    // in `loaded`; this records its per-CID execution eligibility.
+    let local_gguf_offer = (worker_choice == Some(WorkerChoice::LlamaCpp)).then(|| {
+        let fit_slot = fit_hardware.clone();
+        let store = node_config_store.clone();
+        let manual_split = local_worker_uses_rpc_offload;
+        lucidd::content::LocalGgufOfferGate::new(move |size_bytes| {
+            let hardware = fit_slot.read().ok().and_then(|slot| slot.clone());
+            let Some(hardware) = hardware else {
+                return lucidd::registry::LocalExec::Pending;
+            };
+            let cfg = store.snapshot();
+            lucidd::ollama::local_model_exec(&hardware, &cfg, manual_split, size_bytes)
         })
     });
     let content_plane = match content_storage.as_ref() {
@@ -3187,17 +3258,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             });
         discovery.set_blob_stream_handler(Some(authorized_handler))?;
         tracing::info!("verified model-content serving enabled");
-    }
-
-    let cached_probe = Arc::new(tokio::sync::RwLock::new(None));
-    {
-        let probe_cache = cached_probe.clone();
-        let probe_store = node_config_store.clone();
-        tokio::spawn(async move {
-            let cfg = probe_store.snapshot();
-            let result = lucidd::runtime_manager::probe_system(&cfg).await;
-            *probe_cache.write().await = Some(result);
-        });
     }
 
     // Helper side of slice quorums: nodes that serve shard-rpc tunnels answer
@@ -3346,7 +3406,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         discovery,
         policy: policy.clone(),
         node_config: node_config_store.clone(),
-        cached_probe,
+        cached_probe: cached_probe.clone(),
         runtime_lock: Arc::new(tokio::sync::Mutex::new(())),
         started_at: tokio::time::Instant::now(),
         shard_stage_bridge_port: cli.shard_stage_bridge_port,
@@ -3486,32 +3546,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 approved_sources,
             }) = deferred_llama_hydration
             {
-                // Probe the hardware before importing so a model this computer
-                // cannot run is imported and listed but never advertised.
-                let hydration_cfg = node_config_for_hydration.snapshot();
-                let probe = match startup_probe_task {
-                    Some(task) => match task.await {
-                        Ok(probe) => probe,
-                        Err(error) => {
-                            tracing::warn!(
-                                %error,
-                                "startup hardware probe task failed; probing inline for the local-model fit gate"
-                            );
-                            lucidd::runtime_manager::probe_system(&hydration_cfg).await
-                        }
-                    },
-                    None => lucidd::runtime_manager::probe_system(&hydration_cfg).await,
-                };
-                // Install the fit gate before the catalog restore below so a
-                // restored GGUF cannot be activated before the probe exists.
-                if let Some(slot) = &gguf_hardware {
-                    match slot.write() {
-                        Ok(mut guard) => *guard = Some(probe.hardware.clone()),
-                        Err(_) => tracing::warn!(
-                            "local-model fit gate lock was poisoned; GGUF activation stays withheld"
-                        ),
-                    }
-                }
+                // Wait for the single shared hardware probe (no duplicate
+                // scan) before deciding each model's local execution fit.
+                let probe =
+                    await_shared_probe(&cached_probe, &probe_notify, &node_config_for_hydration)
+                        .await;
                 let mut advertised = 0usize;
                 let mut not_offered = 0usize;
                 for dir in &scan_dirs {
@@ -3535,9 +3574,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             continue;
                         }
                         let size_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-                        let offer = lucidd::ollama::local_model_offer(
+                        let exec = lucidd::ollama::local_model_exec(
                             &probe.hardware,
-                            &hydration_cfg,
+                            &node_config_for_hydration.snapshot(),
+                            local_worker_uses_rpc_offload,
                             size_bytes,
                         );
                         match registry_for_hydration
@@ -3550,12 +3590,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 llama_ctx_size_for_hydration,
                                 1,
                                 "llama.cpp",
-                                offer.offer,
+                                exec.clone(),
                             )
                             .await
                         {
                             Ok(caps) => {
-                                if offer.offer {
+                                if exec.is_eligible() {
                                     advertised += 1;
                                     tracing::info!(
                                         model = %model_id,
@@ -3567,13 +3607,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     not_offered += 1;
                                     tracing::info!(
                                         model = %model_id,
-                                        "local model not offered: {model_id} does not fit this computer"
+                                        reason = exec.reason().unwrap_or("does not fit this computer"),
+                                        "local model registered but not offered for plain local execution"
                                     );
-                                    if let Some(reason) = offer.reason {
-                                        registry_for_hydration
-                                            .mark_model_unoffered(&model_id, reason)
-                                            .await;
-                                    }
                                 }
                             }
                             Err(error) => {
@@ -3636,9 +3672,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let size_bytes = std::fs::metadata(&approved.path)
                         .map(|m| m.len())
                         .unwrap_or(0);
-                    let offer = lucidd::ollama::local_model_offer(
+                    let exec = lucidd::ollama::local_model_exec(
                         &probe.hardware,
-                        &hydration_cfg,
+                        &node_config_for_hydration.snapshot(),
+                        local_worker_uses_rpc_offload,
                         size_bytes,
                     );
                     match registry_for_hydration
@@ -3652,50 +3689,43 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             llama_ctx_size_for_hydration,
                             1,
                             "llama.cpp",
-                            offer.offer,
+                            exec.clone(),
                         )
                         .await
                     {
                         Ok(caps) => {
-                            if !offer.offer {
-                                not_offered += 1;
-                                tracing::info!(
-                                    model = %approved.name,
-                                    "local model not offered: {} does not fit this computer",
-                                    approved.name
-                                );
-                                if let Some(reason) = offer.reason {
-                                    registry_for_hydration
-                                        .mark_model_unoffered(&approved.name, reason)
-                                        .await;
+                            match finish_approved_hydration_import(
+                                &registry_for_hydration,
+                                approved,
+                                &caps,
+                                exec.is_eligible(),
+                            )
+                            .await
+                            {
+                                HydrationImportOutcome::NotOffered => {
+                                    not_offered += 1;
+                                    tracing::info!(
+                                        model = %approved.name,
+                                        reason = exec.reason().unwrap_or("does not fit this computer"),
+                                        "local model registered but not offered for plain local execution"
+                                    );
                                 }
-                                continue;
-                            }
-                            if approved.source == lucidd::starter_models::STARTER_SOURCE {
-                                let expected = lucidd::starter_models::expected_starter_cid_hex(
-                                    &approved.name,
-                                );
-                                if expected.is_none_or(|pin| {
-                                    !caps.model_cid.to_hex().eq_ignore_ascii_case(pin)
-                                }) {
-                                    let _ = registry_for_hydration.withdraw(&caps.model_cid).await;
-                                    let _ = registry_for_hydration
-                                        .withdraw_installed_content(&approved.name)
-                                        .await;
+                                HydrationImportOutcome::WithdrawnStarterPinMismatch => {
                                     tracing::warn!(
                                         model = %approved.name,
                                         "withdrew starter model after post-import pinned CID mismatch"
                                     );
-                                    continue;
+                                }
+                                HydrationImportOutcome::Registered => {
+                                    advertised += 1;
+                                    tracing::info!(
+                                        model = %approved.name,
+                                        source = %approved.source,
+                                        cid = %caps.model_cid.to_hex(),
+                                        "verified and advertised approved local/Ollama model"
+                                    );
                                 }
                             }
-                            advertised += 1;
-                            tracing::info!(
-                                model = %approved.name,
-                                source = %approved.source,
-                                cid = %caps.model_cid.to_hex(),
-                                "verified and advertised approved local/Ollama model"
-                            );
                         }
                         Err(error) => {
                             tracing::warn!(
@@ -5290,5 +5320,75 @@ mod tests {
 
         let init_cmd = Cli::try_parse_from(["lucidd", "init-identity"]).unwrap();
         assert!(matches!(init_cmd.command, Some(Command::InitIdentity)));
+    }
+
+    #[derive(Default)]
+    struct NullDht;
+
+    #[async_trait::async_trait]
+    impl lucidd::registry::DhtTransport for NullDht {
+        async fn put_record(&self, _key: Vec<u8>, _value: Vec<u8>) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn get_record(&self, _key: Vec<u8>) -> anyhow::Result<Vec<Vec<u8>>> {
+            Ok(Vec::new())
+        }
+    }
+
+    /// Finding 4: the pinned starter SHA-256 withdrawal must run even when
+    /// the local fit check does not offer the model.
+    #[tokio::test]
+    async fn starter_pin_mismatch_is_withdrawn_even_when_the_model_does_not_fit() {
+        let temp = tempfile::tempdir().unwrap();
+        let source_root = temp.path().join("source");
+        let artifact_root = temp.path().join("artifacts");
+        let verified_root = artifact_root.join("verified-models");
+        std::fs::create_dir_all(&source_root).unwrap();
+        let source_path = source_root.join("gemma-3-4b-it.gguf");
+        std::fs::write(&source_path, b"not the pinned starter weights").unwrap();
+        let store = Arc::new(phase_artifact_server::ArtifactStore::new(artifact_root).unwrap());
+        let registry = lucidd::registry::ModelRegistry::new(
+            phase_identity::NodeIdentity::generate(),
+            Arc::new(NullDht),
+        );
+        let caps = registry
+            .import_verified_gguf_file(
+                store,
+                source_root,
+                source_path.clone(),
+                None,
+                verified_root,
+                "gemma-3-4b-it",
+                8192,
+                1,
+                "llama.cpp",
+                lucidd::registry::LocalExec::NotEligible {
+                    reason: "it needs about 20 GiB but this computer is short by 10 GiB"
+                        .to_string(),
+                },
+            )
+            .await
+            .unwrap();
+        let approved = lucidd::node_config::ApprovedModelSource {
+            name: "gemma-3-4b-it".to_string(),
+            path: source_path,
+            source: lucidd::starter_models::STARTER_SOURCE.to_string(),
+            mmproj_path: None,
+        };
+        let outcome = finish_approved_hydration_import(&registry, &approved, &caps, false).await;
+        assert_eq!(
+            outcome,
+            HydrationImportOutcome::WithdrawnStarterPinMismatch,
+            "a starter whose CID does not match the pin must be withdrawn even when it does not fit"
+        );
+        assert!(
+            registry.local_installed_async().await.is_empty(),
+            "the mismatched starter must be removed from installed content"
+        );
+        assert!(
+            registry.local_models_async().await.is_empty(),
+            "the mismatched starter must be removed from loaded"
+        );
+        assert!(registry.unoffered_reason("gemma-3-4b-it").await.is_none());
     }
 }

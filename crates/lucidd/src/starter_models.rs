@@ -739,6 +739,36 @@ pub struct StarterModels {
     op_lock: tokio::sync::Mutex<()>,
 }
 
+/// Local execution eligibility for a downloaded starter model: the same
+/// `recommended_max_model_bytes` rule as `recommend()`, using the device
+/// capacity the download was started with.
+fn starter_local_exec(
+    capacity: DeviceCapacity,
+    spec: &StarterModelSpec,
+) -> crate::registry::LocalExec {
+    use crate::registry::LocalExec;
+    let capacity_bytes = capacity.local_model_bytes;
+    if capacity_bytes > 0 && spec.model.size_bytes <= capacity_bytes {
+        return LocalExec::Eligible;
+    }
+    let gib = 1024 * 1024 * 1024u64;
+    let needed = spec.model.size_bytes.div_ceil(gib);
+    let reason = if capacity_bytes == 0 {
+        format!(
+            "it needs about {needed} GiB but this computer's memory capacity could not be measured"
+        )
+    } else {
+        let shortfall = spec
+            .model
+            .size_bytes
+            .saturating_sub(capacity_bytes)
+            .div_ceil(gib)
+            .max(1);
+        format!("it needs about {needed} GiB but this computer is short by {shortfall} GiB")
+    };
+    LocalExec::NotEligible { reason }
+}
+
 impl StarterModels {
     /// Root the manager at `<artifact_dir>/starter-models` and sweep `.tmp`
     /// leftovers of downloads interrupted by a crash or forced quit.
@@ -931,7 +961,9 @@ impl StarterModels {
         }
         let this = Arc::clone(self);
         tokio::spawn(async move {
-            let result = this.run_download(spec, &cancel, verify_only).await;
+            let result = this
+                .run_download(spec, &cancel, verify_only, capacity)
+                .await;
             let cancelled = cancel.load(Ordering::SeqCst);
             if let Ok(mut slot) = this.download.lock() {
                 match result {
@@ -975,6 +1007,7 @@ impl StarterModels {
         spec: &'static StarterModelSpec,
         cancel: &AtomicBool,
         verify_only: bool,
+        capacity: DeviceCapacity,
     ) -> Result<()> {
         ensure_private_real_dir(&self.root)?;
         let dir = self.root.join(spec.id);
@@ -1004,7 +1037,7 @@ impl StarterModels {
         }
         ensure!(!cancel.load(Ordering::SeqCst), CANCELLED);
         self.update_download(|state| state.phase = "registering");
-        self.register(spec, &dir).await
+        self.register(spec, &dir, capacity).await
     }
 
     async fn fetch_file(
@@ -1181,7 +1214,12 @@ impl StarterModels {
 
     /// Persist the verified model for startup hydration and, with a live
     /// llama.cpp worker, hot-import it so Chat can use it immediately.
-    async fn register(&self, spec: &'static StarterModelSpec, dir: &Path) -> Result<()> {
+    async fn register(
+        &self,
+        spec: &'static StarterModelSpec,
+        dir: &Path,
+        capacity: DeviceCapacity,
+    ) -> Result<()> {
         let _op = self.op_lock.lock().await;
         self.ensure_no_registration_conflict(spec).await?;
         let cid = spec.model_cid()?;
@@ -1260,6 +1298,7 @@ impl StarterModels {
             .as_ref()
             .and_then(|plane| plane.local_context_length())
             .unwrap_or(STARTER_CONTEXT_LENGTH);
+        let exec = starter_local_exec(capacity, spec);
         let imported = self
             .ctx
             .registry
@@ -1273,7 +1312,7 @@ impl StarterModels {
                 context_length,
                 1,
                 "llama.cpp",
-                true,
+                exec,
             )
             .await;
         let outcome = match imported {
@@ -1421,6 +1460,14 @@ impl StarterModels {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ample_capacity() -> DeviceCapacity {
+        DeviceCapacity {
+            local_model_bytes: u64::MAX,
+            pool_bytes: 0,
+            free_disk_bytes: 0,
+        }
+    }
 
     fn gguf_bytes(payload_len: usize) -> Vec<u8> {
         let mut bytes = Vec::new();
@@ -1843,7 +1890,10 @@ mod tests {
         let h = harness(true);
         let spec = installed_fake(&h, "fake-starter");
         let dir = h.artifacts.join(STARTER_DIR_NAME).join(spec.id);
-        h.starters.register(spec, &dir).await.unwrap();
+        h.starters
+            .register(spec, &dir, ample_capacity())
+            .await
+            .unwrap();
 
         let cid = spec.model_cid().unwrap();
         let loaded = h.registry.local_models_async().await;
@@ -1886,7 +1936,10 @@ mod tests {
             );
         }
         // Registering again is idempotent.
-        h.starters.register(spec, &dir).await.unwrap();
+        h.starters
+            .register(spec, &dir, ample_capacity())
+            .await
+            .unwrap();
         assert_eq!(
             h.node_config
                 .snapshot()
@@ -1943,7 +1996,10 @@ mod tests {
         let h = harness(false);
         let spec = installed_fake(&h, "fake-consume-only");
         let dir = h.artifacts.join(STARTER_DIR_NAME).join(spec.id);
-        h.starters.register(spec, &dir).await.unwrap();
+        h.starters
+            .register(spec, &dir, ample_capacity())
+            .await
+            .unwrap();
         assert!(
             h.registry.local_models_async().await.is_empty(),
             "consume-only nodes never advertise a model they cannot serve"
@@ -1972,7 +2028,11 @@ mod tests {
             })
             .unwrap();
         let dir = h.artifacts.join(STARTER_DIR_NAME).join(spec.id);
-        assert!(h.starters.register(spec, &dir).await.is_err());
+        assert!(h
+            .starters
+            .register(spec, &dir, ample_capacity())
+            .await
+            .is_err());
         let cfg = h.node_config.snapshot();
         assert_eq!(cfg.approved_model_sources.len(), 1);
         assert_eq!(cfg.approved_model_sources[0].source, "lmstudio");
@@ -2124,11 +2184,15 @@ mod tests {
                 STARTER_CONTEXT_LENGTH,
                 1,
                 "llama.cpp",
-                true,
+                crate::registry::LocalExec::Eligible,
             )
             .await
             .unwrap();
-        let err = h.starters.register(spec, &dir).await.unwrap_err();
+        let err = h
+            .starters
+            .register(spec, &dir, ample_capacity())
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("my-own-copy"), "{err}");
         let loaded = h.registry.local_models_async().await;
         assert_eq!(loaded.len(), 1);
@@ -2164,11 +2228,15 @@ mod tests {
                 STARTER_CONTEXT_LENGTH,
                 1,
                 "llama.cpp",
-                true,
+                crate::registry::LocalExec::Eligible,
             )
             .await
             .unwrap();
-        let err = h.starters.register(spec, &dir).await.unwrap_err();
+        let err = h
+            .starters
+            .register(spec, &dir, ample_capacity())
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("different model"), "{err}");
         assert!(h.node_config.snapshot().approved_model_sources.is_empty());
     }
@@ -2202,7 +2270,11 @@ mod tests {
         fs::create_dir_all(&h.artifacts).unwrap();
         fs::write(&h.verified, b"not a directory").unwrap();
 
-        assert!(h.starters.register(spec, &dir).await.is_err());
+        assert!(h
+            .starters
+            .register(spec, &dir, ample_capacity())
+            .await
+            .is_err());
         let cfg = h.node_config.snapshot();
         assert!(
             cfg.approved_model_sources.is_empty(),
@@ -2224,7 +2296,11 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        assert!(h.starters.register(spec, &dir).await.is_err());
+        assert!(h
+            .starters
+            .register(spec, &dir, ample_capacity())
+            .await
+            .is_err());
         let cfg = h.node_config.snapshot();
         assert_eq!(cfg.approved_model_sources, vec![earlier]);
         assert!(cfg.approved_local_models.iter().any(|m| m == spec.id));
@@ -2315,5 +2391,144 @@ mod tests {
         assert!(other_store.get_blob_path(&blob_id).is_none());
         assert!(wrong.exists(), "failed commit never removes the source");
         assert!(relink_verified_blob(&other_store, other.path(), &spec).is_err());
+    }
+
+    /// The fit predicate used by local model eligibility. Proof version calls
+    /// the old `local_model_offer`; the fixed version calls `local_model_exec`.
+    fn fits(
+        hardware: &crate::runtime_manager::HardwareCapability,
+        cfg: &crate::node_config::NodeConfig,
+        size_bytes: u64,
+    ) -> bool {
+        crate::ollama::local_model_exec(hardware, cfg, false, size_bytes).is_eligible()
+    }
+
+    fn fits_with_manual_split(
+        hardware: &crate::runtime_manager::HardwareCapability,
+        cfg: &crate::node_config::NodeConfig,
+        cli_manual_split: bool,
+        size_bytes: u64,
+    ) -> bool {
+        crate::ollama::local_model_exec(hardware, cfg, cli_manual_split, size_bytes).is_eligible()
+    }
+
+    fn profile_hardware(
+        gpu_backend: &str,
+        total_memory_bytes: u64,
+        gpu_vram_bytes: Option<u64>,
+    ) -> crate::runtime_manager::HardwareCapability {
+        let recommended_max_model_bytes = match gpu_backend {
+            "metal" => (total_memory_bytes as f64 * 0.65) as u64,
+            "cuda" | "vulkan" => (gpu_vram_bytes.unwrap() as f64 * 0.80) as u64,
+            _ => (total_memory_bytes as f64 * 0.50) as u64,
+        };
+        let max_memory_budget_bytes = match gpu_backend {
+            "metal" => (total_memory_bytes as f64 * 0.75) as u64,
+            "cuda" | "vulkan" => (gpu_vram_bytes.unwrap() as f64 * 0.90) as u64,
+            _ => 0,
+        };
+        crate::runtime_manager::HardwareCapability {
+            os: "test".to_string(),
+            arch: "test".to_string(),
+            cpu_cores: 8,
+            total_memory_bytes,
+            available_memory_bytes: total_memory_bytes / 2,
+            gpu_backend: gpu_backend.to_string(),
+            gpu_name: Some("Test GPU".to_string()),
+            gpu_vram_bytes,
+            gpu_count: 1,
+            recommended_max_model_bytes,
+            summary: "test profile".to_string(),
+            device_name: "Test Device".to_string(),
+            free_disk_bytes: 500 * (1u64 << 30),
+            can_contribute: true,
+            contribute_reason: None,
+            recommended_memory_budget_bytes: max_memory_budget_bytes / 2,
+            max_memory_budget_bytes,
+            recommended_disk_budget_bytes: 100 * (1u64 << 30),
+            max_disk_budget_bytes: 400 * (1u64 << 30),
+        }
+    }
+
+    /// Every starter model that `recommend()` picks for a standard hardware
+    /// profile must be eligible to run locally on that hardware.
+    #[test]
+    fn recommended_starter_is_eligible_on_every_standard_hardware_profile() {
+        const GB: u64 = 1_000_000_000;
+        let profiles: Vec<(&str, crate::runtime_manager::HardwareCapability)> = vec![
+            ("8 GB Mac", profile_hardware("metal", 8 * GB, None)),
+            ("16 GB Mac", profile_hardware("metal", 16 * GB, None)),
+            ("24 GB Mac", profile_hardware("metal", 24 * GB, None)),
+            ("32 GB Mac", profile_hardware("metal", 32 * GB, None)),
+            ("36 GB Mac", profile_hardware("metal", 36 * GB, None)),
+            ("48 GB Mac", profile_hardware("metal", 48 * GB, None)),
+            ("64 GB Mac", profile_hardware("metal", 64 * GB, None)),
+            ("8 GB GPU", profile_hardware("cuda", 32 * GB, Some(8 * GB))),
+            (
+                "12 GB GPU",
+                profile_hardware("cuda", 32 * GB, Some(12 * GB)),
+            ),
+            (
+                "16 GB GPU",
+                profile_hardware("cuda", 32 * GB, Some(16 * GB)),
+            ),
+            (
+                "24 GB GPU",
+                profile_hardware("cuda", 32 * GB, Some(24 * GB)),
+            ),
+            ("16 GB CPU", profile_hardware("cpu", 16 * GB, None)),
+        ];
+        let cfg = crate::node_config::NodeConfig::default();
+        for (label, hardware) in profiles {
+            let capacity = DeviceCapacity {
+                local_model_bytes: hardware.recommended_max_model_bytes,
+                pool_bytes: 0,
+                free_disk_bytes: 0,
+            };
+            let pick = recommend(capacity);
+            assert!(
+                fits(&hardware, &cfg, pick.model.size_bytes),
+                "{label}: recommended starter {} ({:.2} GiB, {:.2} GiB usable) must be eligible",
+                pick.id,
+                pick.model.size_bytes as f64 / (1u64 << 30) as f64,
+                hardware.recommended_max_model_bytes as f64 / (1u64 << 30) as f64
+            );
+        }
+    }
+
+    /// The helper budget an owner lends to peers must not cap the owner's own
+    /// local models.
+    #[test]
+    fn owner_helper_budget_does_not_cap_own_local_models() {
+        const GB: u64 = 1_000_000_000;
+        let hardware = profile_hardware("metal", 64 * GB, None);
+        let cfg = crate::node_config::NodeConfig {
+            cluster_enabled: true,
+            cluster_helper_budget_bytes: Some(4 * (1u64 << 30)),
+            ..Default::default()
+        };
+        let gemma = starter_spec("gemma-3-4b-it").unwrap();
+        assert!(
+            fits(&hardware, &cfg, gemma.model.size_bytes),
+            "a 64 GB Mac lending 4 GiB must still run its own 2.3 GiB model"
+        );
+    }
+
+    /// A manual RPC / tensor split is the operator's decision and makes an
+    /// oversized model eligible, whether from CLI flags or the live config.
+    #[test]
+    fn manual_split_makes_an_oversized_model_eligible() {
+        const GB: u64 = 1_000_000_000;
+        let hardware = profile_hardware("cuda", 32 * GB, Some(16 * GB));
+        let cfg = crate::node_config::NodeConfig::default();
+        let big = 20 * (1u64 << 30);
+        assert!(!fits(&hardware, &cfg, big));
+        assert!(fits_with_manual_split(&hardware, &cfg, true, big));
+        let manual_cfg = crate::node_config::NodeConfig {
+            cluster_enabled: true,
+            cluster_tensor_split: Some("30,70".to_string()),
+            ..Default::default()
+        };
+        assert!(fits_with_manual_split(&hardware, &manual_cfg, false, big));
     }
 }

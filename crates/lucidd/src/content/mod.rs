@@ -25,8 +25,8 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::{mpsc, Mutex, OwnedSemaphorePermit, Semaphore};
 
 use crate::registry::{
-    normalize_model_alias, ContentProviderCandidate, InstalledModel, ModelCapabilities, ModelCid,
-    ModelRegistry, ResolvedAlias,
+    normalize_model_alias, ContentProviderCandidate, InstalledModel, LocalExec, ModelCapabilities,
+    ModelCid, ModelRegistry, ResolvedAlias,
 };
 
 const DEFAULT_MAX_CONCURRENT_PULLS: usize = 2;
@@ -73,25 +73,26 @@ pub struct ContentPlaneConfig {
     /// advertised as executable by this node. Consume-only/content-cache
     /// nodes leave this `None`, preserving the installed-vs-loaded boundary.
     pub local_gguf_activation: Option<LocalGgufActivation>,
-    /// Optional fit gate for local llama.cpp activation. When present, an
-    /// installed GGUF whose size it rejects is imported and listed but never
-    /// advertised as loaded (and therefore never a local route), on every
-    /// path — startup catalog restore and runtime pulls alike.
+    /// Optional fit provider for local llama.cpp activation. Every activated
+    /// GGUF is registered in `loaded`; this records the per-CID
+    /// [`LocalExec`] fact that decides whether it may be advertised and run as
+    /// a plain local route, on every path — startup catalog restore and
+    /// runtime pulls alike.
     pub local_gguf_offer: Option<LocalGgufOfferGate>,
 }
 
-/// Fit gate for local GGUF activation. `Ok(())` means the model may be
-/// offered; `Err(reason)` carries the plain-language shortfall recorded by
-/// [`ModelRegistry::mark_model_unoffered`].
+/// Fit provider for local GGUF activation: `Eligible` when the model fits
+/// this computer, `NotEligible { reason }` with the plain-language shortfall,
+/// or `Pending` while the hardware probe is still running.
 #[derive(Clone)]
-pub struct LocalGgufOfferGate(Arc<dyn Fn(u64) -> Result<(), String> + Send + Sync>);
+pub struct LocalGgufOfferGate(Arc<dyn Fn(u64) -> LocalExec + Send + Sync>);
 
 impl LocalGgufOfferGate {
-    pub fn new(gate: impl Fn(u64) -> Result<(), String> + Send + Sync + 'static) -> Self {
+    pub fn new(gate: impl Fn(u64) -> LocalExec + Send + Sync + 'static) -> Self {
         Self(Arc::new(gate))
     }
 
-    fn check(&self, size_bytes: u64) -> Result<(), String> {
+    fn check(&self, size_bytes: u64) -> LocalExec {
         (self.0)(size_bytes)
     }
 }
@@ -1029,18 +1030,19 @@ impl ContentPlane {
         let Some(activation) = &self.config.local_gguf_activation else {
             return Ok(());
         };
-        if let Some(gate) = &self.config.local_gguf_offer {
-            if let Err(reason) = gate.check(installed.size_bytes) {
-                tracing::info!(
-                    model = %installed.model_id,
-                    "local model not offered: {} does not fit this computer",
-                    installed.model_id
-                );
-                self.registry
-                    .mark_model_unoffered(&installed.model_id, reason)
-                    .await;
-                return Ok(());
-            }
+        let exec = match &self.config.local_gguf_offer {
+            Some(gate) => gate.check(installed.size_bytes),
+            None => LocalExec::Eligible,
+        };
+        self.registry
+            .set_local_exec(installed.model_cid, exec.clone())
+            .await;
+        if !exec.is_eligible() {
+            tracing::info!(
+                model = %installed.model_id,
+                reason = exec.reason().unwrap_or("does not fit this computer"),
+                "local model registered but not offered for plain local execution"
+            );
         }
         let capabilities = ModelCapabilities::now(
             installed.model_id.clone(),
@@ -1050,6 +1052,8 @@ impl ContentPlane {
             activation.max_concurrent,
             activation.backend.clone(),
         );
+        // Always registers in `loaded`; the registry advertises it only when
+        // the recorded fit allows it.
         self.registry
             .advertise_loaded(capabilities)
             .await

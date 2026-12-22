@@ -1246,7 +1246,7 @@ async fn import_gguf_model(
     verified_dir: &std::path::Path,
     alias: &str,
     extra_bytes: usize,
-    advertise: bool,
+    local_exec: crate::registry::LocalExec,
 ) -> crate::registry::ModelCapabilities {
     let path = source_root.join(format!("{alias}.gguf"));
     std::fs::write(&path, minimal_qwen2_gguf(extra_bytes)).unwrap();
@@ -1260,7 +1260,7 @@ async fn import_gguf_model(
             8192,
             1,
             "llama.cpp",
-            advertise,
+            local_exec,
         )
         .await
         .unwrap()
@@ -1268,7 +1268,7 @@ async fn import_gguf_model(
 
 #[tokio::test]
 async fn registry_models_plans_withheld_ggufs_beside_loaded_models() {
-    use crate::registry::ModelRegistry;
+    use crate::registry::{LocalExec, ModelRegistry};
 
     let temp = tempfile::tempdir().unwrap();
     let source_root = temp.path().join("source");
@@ -1289,7 +1289,7 @@ async fn registry_models_plans_withheld_ggufs_beside_loaded_models() {
         &verified_dir,
         "fits-here",
         0,
-        true,
+        LocalExec::Eligible,
     )
     .await;
     let withheld = import_gguf_model(
@@ -1299,25 +1299,25 @@ async fn registry_models_plans_withheld_ggufs_beside_loaded_models() {
         &verified_dir,
         "gemma4-26b",
         256,
-        false,
+        LocalExec::NotEligible {
+            reason: "it needs about 20 GiB but this computer is short by 10 GiB".to_string(),
+        },
     )
     .await;
+    // Content installed for sharing only (never activated into `loaded`).
+    let content_bytes = minimal_qwen2_gguf(512);
+    let blob = store.add_blob(&content_bytes).unwrap();
+    let installed_only_cid = crate::registry::ModelCid::from_hex(blob.as_str()).unwrap();
     registry
-        .mark_model_unoffered(
-            "gemma4-26b",
-            "it needs about 20 GiB but this computer is short by 10 GiB".to_string(),
+        .register_verified_gguf_blob(
+            store,
+            verified_dir.clone(),
+            "content-only",
+            installed_only_cid,
+            content_bytes.len() as u64,
         )
-        .await;
-    let installed_only = import_gguf_model(
-        &registry,
-        store,
-        &source_root,
-        &verified_dir,
-        "content-only",
-        512,
-        false,
-    )
-    .await;
+        .await
+        .unwrap();
 
     let models = RegistryModels::new(registry.clone(), verified_dir)
         .sliceable_models()
@@ -1346,7 +1346,7 @@ async fn registry_models_plans_withheld_ggufs_beside_loaded_models() {
     assert!(
         models
             .iter()
-            .all(|model| model.cid != installed_only.model_cid.to_hex()),
+            .all(|model| model.cid != installed_only_cid.to_hex()),
         "installed-only content is not planned"
     );
 }
@@ -1400,4 +1400,85 @@ async fn telemetry_prioritizes_active_or_loading_model_over_first_idle_model() {
         .helper_slices
         .iter()
         .any(|(_, slices)| *slices > 0));
+}
+
+/// A minimal valid GGUF 3 header for an embedding-only (`bert`) model, with
+/// distinct sizes for distinct content CIDs.
+fn minimal_bert_gguf(extra_bytes: usize) -> Vec<u8> {
+    fn write_string(buf: &mut Vec<u8>, value: &str) {
+        buf.extend_from_slice(&(value.len() as u64).to_le_bytes());
+        buf.extend_from_slice(value.as_bytes());
+    }
+    let mut file = b"GGUF".to_vec();
+    file.extend_from_slice(&3_u32.to_le_bytes());
+    file.extend_from_slice(&0_u64.to_le_bytes());
+    file.extend_from_slice(&4_u64.to_le_bytes());
+    write_string(&mut file, "general.architecture");
+    file.extend_from_slice(&8_u32.to_le_bytes());
+    write_string(&mut file, "bert");
+    write_string(&mut file, "bert.block_count");
+    file.extend_from_slice(&4_u32.to_le_bytes());
+    file.extend_from_slice(&2_u32.to_le_bytes());
+    write_string(&mut file, "bert.embedding_length");
+    file.extend_from_slice(&4_u32.to_le_bytes());
+    file.extend_from_slice(&32_u32.to_le_bytes());
+    write_string(&mut file, "bert.attention.head_count");
+    file.extend_from_slice(&4_u32.to_le_bytes());
+    file.extend_from_slice(&4_u32.to_le_bytes());
+    file.resize(4096 + extra_bytes, 0);
+    file
+}
+
+/// The second (withheld-model) quorum planning loop must keep the same
+/// embedding-only exclusion as the loaded-model loop: embedding models are
+/// never slice-planned.
+#[tokio::test]
+async fn withheld_embedding_only_model_is_not_slice_planned() {
+    use crate::registry::ModelRegistry;
+
+    let temp = tempfile::tempdir().unwrap();
+    let source_root = temp.path().join("source");
+    let artifact_root = temp.path().join("artifacts");
+    let verified_dir = artifact_root.join("verified-models");
+    std::fs::create_dir_all(&source_root).unwrap();
+    let path = source_root.join("embed-model.gguf");
+    std::fs::write(&path, minimal_bert_gguf(0)).unwrap();
+    let store =
+        std::sync::Arc::new(phase_artifact_server::ArtifactStore::new(artifact_root).unwrap());
+    let registry = std::sync::Arc::new(ModelRegistry::new(
+        phase_identity::NodeIdentity::generate(),
+        std::sync::Arc::new(NoopDht),
+    ));
+    let caps = registry
+        .import_verified_gguf(
+            store,
+            source_root,
+            path,
+            verified_dir.clone(),
+            "embed-model",
+            8192,
+            1,
+            "llama.cpp",
+            crate::registry::LocalExec::NotEligible {
+                reason: "it needs about 20 GiB but this computer is short by 10 GiB".to_string(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        caps.backend,
+        crate::registry::LLAMA_CPP_EMBEDDING_BACKEND,
+        "the fixture must be recognized as an embedding-only model"
+    );
+
+    let models = RegistryModels::new(registry, verified_dir)
+        .sliceable_models()
+        .await;
+    assert!(
+        models
+            .iter()
+            .all(|model| model.cid != caps.model_cid.to_hex()),
+        "an embedding-only model must not be slice-planned: {:?}",
+        models.iter().map(|model| &model.alias).collect::<Vec<_>>()
+    );
 }

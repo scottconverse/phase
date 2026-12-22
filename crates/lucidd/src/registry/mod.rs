@@ -1427,6 +1427,39 @@ fn estimate_public_model_gpu_bytes(caps: &ModelCapabilities) -> Option<u64> {
 /// stash one in its `axum::Extension` and have it be the single source
 /// of truth for both `/api/tags` (local) and per-request peer lookups
 /// (remote).
+/// Whether a locally verified model may run as a plain LOCAL route on this
+/// computer. Kept per content CID, beside the capabilities, so fit gating is
+/// separate from `loaded`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LocalExec {
+    /// The model fits this computer and may run locally.
+    Eligible,
+    /// The model does not fit this computer alone. It stays registered in
+    /// `loaded`; the router never picks `RouteVia::Local` for it unless the
+    /// quorum engine has a plan or a manual split is configured.
+    NotEligible {
+        /// Plain-language explanation of the shortfall.
+        reason: String,
+    },
+    /// The hardware fit check has not finished yet. Behave like `NotEligible`
+    /// until the probe lands and the model is re-evaluated.
+    Pending,
+}
+
+impl LocalExec {
+    pub fn is_eligible(&self) -> bool {
+        matches!(self, Self::Eligible)
+    }
+
+    pub fn reason(&self) -> Option<&str> {
+        match self {
+            Self::Eligible => None,
+            Self::NotEligible { reason } => Some(reason),
+            Self::Pending => Some("the local-model fit check is still running"),
+        }
+    }
+}
+
 pub struct ModelRegistry {
     /// Persistent node identity. Used to sign every advertisement and
     /// to derive the pubkey embedded in the record.
@@ -1446,10 +1479,13 @@ pub struct ModelRegistry {
     /// that an inference worker has loaded the model.
     installed: Arc<RwLock<HashMap<String, InstalledModel>>>,
 
-    /// Locally installed models deliberately not offered to the network or
-    /// used as a local route, keyed by normalized alias, with a plain-language
-    /// reason (for example, the model does not fit this computer).
-    unoffered: Arc<RwLock<HashMap<String, String>>>,
+    /// Per-CID local execution eligibility, the single source of truth for
+    /// whether a verified local model may run as a plain LOCAL route on this
+    /// computer. Independent of `loaded`: every reader of `loaded` (catalog,
+    /// inbound relay, API, quorum slice planning) sees a withheld model
+    /// exactly like upstream, and only plain local execution is gated.
+    /// Absent entries mean [`LocalExec::Eligible`].
+    local_exec: Arc<RwLock<HashMap<ModelCid, LocalExec>>>,
 
     /// Serializes alias conflict checks with installed-catalog insertion so
     /// concurrent pulls cannot both pass the check and race to rebind a name.
@@ -1699,20 +1735,33 @@ impl ModelRegistry {
             return Ok(false);
         }
         let now = unix_ms_now();
-        let mut caps: Vec<_> = self
-            .loaded
-            .read()
-            .await
+        // A model that is not eligible for plain local execution is listed as
+        // a single-machine public provider only when the quorum engine has
+        // advertised it (a Ready sharded plan).
+        let circle_advertised: HashSet<ModelCid> =
+            self.refresh_tasks.lock().await.keys().copied().collect();
+        let not_eligible_without_circle: HashSet<ModelCid> = {
+            let local_exec = self.local_exec.read().await;
+            local_exec
+                .iter()
+                .filter(|(cid, exec)| !exec.is_eligible() && !circle_advertised.contains(*cid))
+                .map(|(cid, _)| *cid)
+                .collect()
+        };
+        let loaded = self.loaded.read().await;
+        let mut caps: Vec<_> = loaded
             .values()
             .filter(|caps| {
-                (config.is_public_model_approved(&caps.model_id)
-                    || config.is_public_model_approved(&caps.model_cid.to_hex()))
+                !not_eligible_without_circle.contains(&caps.model_cid)
+                    && (config.is_public_model_approved(&caps.model_id)
+                        || config.is_public_model_approved(&caps.model_cid.to_hex()))
                     && public_text_capabilities(caps)
                     && self.public_text_placement(config, &caps.model_cid.to_hex(), false)
                         != PublicTextPlacement::Unavailable
             })
             .cloned()
             .collect();
+        drop(loaded);
         caps.sort_by_key(|caps| caps.model_cid.0);
         caps.truncate(MAX_CATALOG_MODELS);
         let models = caps
@@ -2396,7 +2445,7 @@ impl ModelRegistry {
             transport,
             loaded: Arc::new(RwLock::new(HashMap::new())),
             installed: Arc::new(RwLock::new(HashMap::new())),
-            unoffered: Arc::new(RwLock::new(HashMap::new())),
+            local_exec: Arc::new(RwLock::new(HashMap::new())),
             install_registration: Arc::new(Mutex::new(())),
             refresh_tasks: Arc::new(Mutex::new(HashMap::new())),
             alias_refresh_tasks: Arc::new(Mutex::new(HashMap::new())),
@@ -2486,7 +2535,7 @@ impl ModelRegistry {
             transport,
             loaded: Arc::new(RwLock::new(HashMap::new())),
             installed: Arc::new(RwLock::new(HashMap::new())),
-            unoffered: Arc::new(RwLock::new(HashMap::new())),
+            local_exec: Arc::new(RwLock::new(HashMap::new())),
             install_registration: Arc::new(Mutex::new(())),
             refresh_tasks: Arc::new(Mutex::new(HashMap::new())),
             alias_refresh_tasks: Arc::new(Mutex::new(HashMap::new())),
@@ -2733,8 +2782,7 @@ impl ModelRegistry {
             if !already_advertising {
                 caps.advertised_at = unix_ms_now();
                 caps.valid_until = caps.advertised_at + ADVERTISEMENT_TTL.as_millis() as u64;
-                self.advertise_loaded_inner(caps).await?;
-                published_any = true;
+                published_any |= self.advertise_loaded_inner(caps, false).await?;
             }
         }
         if withdrew_any && !published_any {
@@ -2752,10 +2800,29 @@ impl ModelRegistry {
     /// new advertisement supersedes the old one anyway.
     pub async fn advertise_loaded(&self, caps: ModelCapabilities) -> Result<()> {
         let _gate = self.dht_publish_gate.lock().await;
-        self.advertise_loaded_inner(caps).await
+        self.advertise_loaded_inner(caps, false).await?;
+        Ok(())
     }
 
-    async fn advertise_loaded_inner(&self, caps: ModelCapabilities) -> Result<()> {
+    /// Force the DHT advertisement of `caps` even when the model is not
+    /// eligible for plain local execution (the quorum engine has a Ready plan).
+    async fn advertise_loaded_forced(&self, caps: ModelCapabilities) -> Result<()> {
+        let _gate = self.dht_publish_gate.lock().await;
+        self.advertise_loaded_inner(caps, true).await?;
+        Ok(())
+    }
+
+    /// Register `caps` in `loaded` and publish its advertisement when allowed.
+    /// Returns `true` when an advertisement was published. A model that is
+    /// [`LocalExec::NotEligible`] or [`LocalExec::Pending`] is still registered
+    /// in `loaded` (exactly like an eligible model) but is not advertised as
+    /// servable by this machine alone, unless `force_advertise` is set because
+    /// the quorum engine has a Ready plan for it.
+    async fn advertise_loaded_inner(
+        &self,
+        caps: ModelCapabilities,
+        force_advertise: bool,
+    ) -> Result<bool> {
         if self
             .installed
             .read()
@@ -2769,11 +2836,17 @@ impl ModelRegistry {
             );
         }
         let cid = caps.model_cid;
+        let eligible = force_advertise || self.local_exec(&cid).await.is_eligible();
 
-        if !self.is_model_dht_publishable(&caps.model_id) {
-            let mut loaded = self.loaded.write().await;
-            loaded.insert(cid, caps);
-            return Ok(());
+        if !eligible || !self.is_model_dht_publishable(&caps.model_id) {
+            {
+                let mut loaded = self.loaded.write().await;
+                loaded.insert(cid, caps);
+            }
+            // Withdraw any earlier single-machine advertisement of this CID:
+            // a model that is not eligible must not stay advertised alone.
+            self.stop_model_advertisement(&cid).await;
+            return Ok(false);
         }
 
         // 1. Sign + publish the initial advertisement.
@@ -2785,13 +2858,11 @@ impl ModelRegistry {
             .await
             .context("initial advertisement put_record")?;
 
-        // 2. Update the in-memory loaded set. A model that starts being
-        //    offered is no longer withheld, so drop any "not offered" note.
+        // 2. Update the in-memory loaded set.
         {
             let mut loaded = self.loaded.write().await;
             loaded.insert(cid, caps.clone());
         }
-        self.unoffered.write().await.remove(&caps.model_id);
 
         // 3. Spawn (or replace) the refresh task. The task owns clones
         //    of the bits it needs — registry doesn't have to live as
@@ -2847,7 +2918,14 @@ impl ModelRegistry {
         }
         drop(tasks);
         self.refresh_network_catalog().await;
-        Ok(())
+        Ok(true)
+    }
+
+    /// Stop only the single-machine advertisement refresh task for `cid`.
+    async fn stop_model_advertisement(&self, cid: &ModelCid) {
+        if let Some(task) = self.refresh_tasks.lock().await.remove(cid) {
+            task.abort();
+        }
     }
 
     /// Pause or resume the network advertisement of a loaded model while
@@ -2878,14 +2956,12 @@ impl ModelRegistry {
                     // A long pause may have outlived the original validity.
                     caps.advertised_at = unix_ms_now();
                     caps.valid_until = caps.advertised_at + ADVERTISEMENT_TTL.as_millis() as u64;
-                    self.advertise_loaded(caps).await
+                    self.advertise_loaded_forced(caps).await
                 }
                 None => Ok(()),
             }
         } else {
-            if let Some(task) = self.refresh_tasks.lock().await.remove(model_cid) {
-                task.abort();
-            }
+            self.stop_model_advertisement(model_cid).await;
             Ok(())
         }
     }
@@ -2907,6 +2983,15 @@ impl ModelRegistry {
         let mut tasks = self.refresh_tasks.lock().await;
         let was_advertised = tasks.remove(model_cid).map(|task| task.abort()).is_some();
         drop(tasks);
+        let still_installed = self
+            .installed
+            .read()
+            .await
+            .values()
+            .any(|installed| installed.model_cid == *model_cid);
+        if !still_installed {
+            self.local_exec.write().await.remove(model_cid);
+        }
         if was_advertised && self.dht_publish_enabled() {
             self.refresh_network_catalog().await;
         }
@@ -2971,87 +3056,189 @@ impl ModelRegistry {
         records
     }
 
-    /// Record that a verified local model was imported and listed but is
-    /// deliberately not offered to the network or used as a local route,
-    /// with a plain-language explanation.
-    pub async fn mark_model_unoffered(&self, model_id: &str, reason: String) {
-        if let Ok(alias) = normalize_model_alias(model_id) {
-            self.unoffered.write().await.insert(alias, reason);
+    /// Record the per-CID execution eligibility for `model_cid`. Pure fact
+    /// update so callers can record the fit before advertising.
+    pub async fn set_local_exec(&self, model_cid: ModelCid, exec: LocalExec) {
+        self.local_exec.write().await.insert(model_cid, exec);
+    }
+
+    /// Execution eligibility for `model_cid` (absent means `Eligible`).
+    pub async fn local_exec(&self, model_cid: &ModelCid) -> LocalExec {
+        self.local_exec
+            .read()
+            .await
+            .get(model_cid)
+            .cloned()
+            .unwrap_or(LocalExec::Eligible)
+    }
+
+    /// Reconcile advertisement state with `model_cid`'s current eligibility,
+    /// e.g. after a pending fit check is re-evaluated once the hardware probe
+    /// finishes. An eligible loaded model is advertised if it was not yet;
+    /// a withheld model's single-machine advertisement is stopped.
+    pub async fn reconcile_local_exec_advertisement(&self, model_cid: &ModelCid) {
+        if self.local_exec(model_cid).await.is_eligible() {
+            if !self.dht_publish_enabled() {
+                return;
+            }
+            let running = self.refresh_tasks.lock().await.contains_key(model_cid);
+            if running {
+                return;
+            }
+            let caps = self.loaded.read().await.get(model_cid).cloned();
+            if let Some(mut caps) = caps {
+                caps.advertised_at = unix_ms_now();
+                caps.valid_until = caps.advertised_at + ADVERTISEMENT_TTL.as_millis() as u64;
+                if let Err(error) = self.advertise_loaded(caps).await {
+                    warn!(
+                        cid = %model_cid.to_hex(),
+                        %error,
+                        "model registry: could not advertise a newly eligible model"
+                    );
+                }
+            }
+        } else {
+            self.stop_model_advertisement(model_cid).await;
         }
     }
 
-    /// The explanation recorded by [`Self::mark_model_unoffered`], if this
-    /// locally installed model was withheld. Accepts the alias or the CID.
-    pub async fn unoffered_reason(&self, model_id: &str) -> Option<String> {
-        if let Ok(normalized) = normalize_model_alias(model_id) {
-            if let Some(reason) = self.unoffered.read().await.get(&normalized) {
-                return Some(reason.clone());
+    /// Re-evaluate every locally installed model whose fit check was still
+    /// pending (for example a pull during the startup hardware probe) with
+    /// `decide(size_bytes)`. Eligible results are advertised at once.
+    pub async fn resolve_pending_local_exec(
+        &self,
+        mut decide: impl FnMut(u64) -> LocalExec,
+    ) -> Vec<ModelCid> {
+        let pending: Vec<InstalledModel> = {
+            let installed = self.installed.read().await;
+            let exec = self.local_exec.read().await;
+            installed
+                .values()
+                .filter(|model| matches!(exec.get(&model.model_cid), Some(LocalExec::Pending)))
+                .cloned()
+                .collect()
+        };
+        let mut resolved = Vec::with_capacity(pending.len());
+        for model in pending {
+            let exec = decide(model.size_bytes);
+            self.set_local_exec(model.model_cid, exec.clone()).await;
+            resolved.push(model.model_cid);
+            if exec.is_eligible() {
+                self.reconcile_local_exec_advertisement(&model.model_cid)
+                    .await;
             }
         }
-        let cid = ModelCid::from_hex(model_id).ok()?;
-        let alias = self
+        resolved
+    }
+
+    /// Resolve `model_id` (alias, `:latest` alias or CID) to the CID of a
+    /// locally installed or loaded model.
+    async fn resolve_local_model_cid(&self, model_id: &str) -> Option<ModelCid> {
+        if let Ok(cid) = ModelCid::from_hex(model_id) {
+            let loaded = self.loaded.read().await.contains_key(&cid);
+            if loaded
+                || self
+                    .installed
+                    .read()
+                    .await
+                    .values()
+                    .any(|model| model.model_cid == cid)
+            {
+                return Some(cid);
+            }
+            return None;
+        }
+        let normalized = normalize_model_alias(model_id).ok()?;
+        let bare = normalized.strip_suffix(":latest").unwrap_or(&normalized);
+        let with_latest = format!("{bare}:latest");
+        {
+            let installed = self.installed.read().await;
+            for key in [&normalized, bare, &with_latest] {
+                if let Some(record) = installed.get(key) {
+                    return Some(record.model_cid);
+                }
+            }
+        }
+        let loaded = self.loaded.read().await;
+        loaded
+            .values()
+            .find(|caps| {
+                let alias = caps
+                    .model_id
+                    .strip_suffix(":latest")
+                    .unwrap_or(&caps.model_id);
+                alias == bare
+            })
+            .map(|caps| caps.model_cid)
+    }
+
+    /// CID of a locally installed or loaded model named by `model_id`.
+    pub async fn local_model_cid(&self, model_id: &str) -> Option<ModelCid> {
+        self.resolve_local_model_cid(model_id).await
+    }
+
+    /// Resolve `model_id` to a locally known model's CID, alias and fit fact.
+    pub async fn local_model_exec_state(
+        &self,
+        model_id: &str,
+    ) -> Option<(ModelCid, String, LocalExec)> {
+        let cid = self.resolve_local_model_cid(model_id).await?;
+        let installed_alias = self
             .installed
             .read()
             .await
             .values()
-            .find(|installed| installed.model_cid == cid)
-            .map(|installed| installed.model_id.clone())?;
-        self.unoffered.read().await.get(&alias).cloned()
-    }
-
-    /// Every locally installed model withheld from plain local serving, with
-    /// the explanation recorded by [`Self::mark_model_unoffered`].
-    pub async fn withheld_installed_models(&self) -> Vec<(InstalledModel, String)> {
-        let installed = self.installed.read().await;
-        let unoffered = self.unoffered.read().await;
-        let mut records: Vec<(InstalledModel, String)> = installed
-            .values()
-            .filter_map(|model| {
-                unoffered
-                    .get(&model.model_id)
-                    .map(|reason| (model.clone(), reason.clone()))
-            })
-            .collect();
-        records.sort_by(|left, right| {
-            left.0
-                .model_id
-                .cmp(&right.0.model_id)
-                .then_with(|| left.0.model_cid.0.cmp(&right.0.model_cid.0))
-        });
-        records
-    }
-
-    /// One locally installed model withheld from plain local serving, looked
-    /// up by alias (including an Ollama `:latest` tag) or immutable CID, with
-    /// the explanation recorded by [`Self::mark_model_unoffered`].
-    pub async fn withheld_installed_model(
-        &self,
-        model_id: &str,
-    ) -> Option<(InstalledModel, String)> {
-        let requested_cid = ModelCid::from_hex(model_id).ok();
-        let requested_alias = normalize_model_alias(model_id).ok();
-        let installed = self.installed.read().await;
-        let record = if let Some(cid) = requested_cid {
-            installed.values().find(|model| model.model_cid == cid)?
-        } else {
-            let alias = requested_alias?;
-            installed
-                .get(&alias)
-                .or_else(|| {
-                    alias
-                        .strip_suffix(":latest")
-                        .and_then(|bare| installed.get(bare))
-                })
-                .or_else(|| {
-                    if alias.contains(':') {
-                        None
-                    } else {
-                        installed.get(&format!("{alias}:latest"))
-                    }
-                })?
+            .find(|model| model.model_cid == cid)
+            .map(|model| model.model_id.clone());
+        let alias = match installed_alias {
+            Some(alias) => alias,
+            None => self
+                .loaded
+                .read()
+                .await
+                .get(&cid)
+                .map(|caps| caps.model_id.clone())
+                .unwrap_or_else(|| model_id.to_string()),
         };
-        let reason = self.unoffered.read().await.get(&record.model_id)?.clone();
-        Some((record.clone(), reason))
+        let exec = self.local_exec(&cid).await;
+        Some((cid, alias, exec))
+    }
+
+    /// Record that a verified local model may not run as a plain local route
+    /// (it does not fit this computer), with a plain-language explanation.
+    /// Accepts an installed/loaded alias or a content CID.
+    pub async fn mark_model_unoffered(&self, model_id: &str, reason: String) {
+        let cid = match self.resolve_local_model_cid(model_id).await {
+            Some(cid) => cid,
+            None => match ModelCid::from_hex(model_id) {
+                Ok(cid) => cid,
+                Err(_) => return,
+            },
+        };
+        self.set_local_exec(cid, LocalExec::NotEligible { reason })
+            .await;
+        self.stop_model_advertisement(&cid).await;
+    }
+
+    /// The fit reason recorded for a locally known model, if it is not
+    /// eligible for plain local execution. Accepts the alias or the CID.
+    pub async fn unoffered_reason(&self, model_id: &str) -> Option<String> {
+        if let Ok(cid) = ModelCid::from_hex(model_id) {
+            return self
+                .local_exec
+                .read()
+                .await
+                .get(&cid)
+                .and_then(LocalExec::reason)
+                .map(str::to_owned);
+        }
+        let cid = self.resolve_local_model_cid(model_id).await?;
+        self.local_exec
+            .read()
+            .await
+            .get(&cid)
+            .and_then(LocalExec::reason)
+            .map(str::to_owned)
     }
 
     /// Resolve a request-facing alias to the exact immutable content CID.
@@ -3152,7 +3339,7 @@ impl ModelRegistry {
         context_length: u32,
         max_concurrent: u32,
         backend: &str,
-        advertise: bool,
+        local_exec: LocalExec,
     ) -> Result<ModelCapabilities> {
         let normalized_alias = normalize_model_alias(alias)?;
         let cache = self.gguf_hash_cache.clone();
@@ -3188,7 +3375,7 @@ impl ModelRegistry {
             } else {
                 backend
             },
-            advertise,
+            local_exec,
         )
         .await
     }
@@ -3209,7 +3396,7 @@ impl ModelRegistry {
         context_length: u32,
         max_concurrent: u32,
         backend: &str,
-        advertise: bool,
+        local_exec: LocalExec,
     ) -> Result<ModelCapabilities> {
         let normalized_alias = normalize_model_alias(alias)?;
         let cache = self.gguf_hash_cache.clone();
@@ -3250,7 +3437,7 @@ impl ModelRegistry {
             } else {
                 backend
             },
-            advertise,
+            local_exec,
         )
         .await
     }
@@ -3487,18 +3674,22 @@ impl ModelRegistry {
         context_length: u32,
         max_concurrent: u32,
         backend: &str,
-        advertise: bool,
+        local_exec: LocalExec,
     ) -> Result<ModelCapabilities> {
         self.register_installed_content(normalized_alias, model_cid, "gguf", size_bytes)
             .await?;
+        // Record (or update on re-import) the fit fact before any
+        // advertisement decision, so a stale fact never outlives a re-import.
+        self.set_local_exec(model_cid, local_exec).await;
 
-        if let Some(existing) = self
-            .loaded
-            .read()
-            .await
-            .values()
-            .find(|caps| caps.model_id == normalized_alias)
-        {
+        let existing_loaded = {
+            let loaded = self.loaded.read().await;
+            loaded
+                .values()
+                .find(|caps| caps.model_id == normalized_alias)
+                .cloned()
+        };
+        if let Some(existing) = existing_loaded {
             if existing.model_cid != model_cid {
                 bail!(
                     "alias '{}' is already bound locally to verified CID {}; refusing replacement with {}",
@@ -3507,7 +3698,10 @@ impl ModelRegistry {
                     model_cid.to_hex()
                 );
             }
-            return Ok(existing.clone());
+            // A verified local model is always registered in `loaded`. A
+            // re-import may change eligibility, so reconcile the advertisement.
+            self.advertise_loaded(existing.clone()).await?;
+            return Ok(existing);
         }
 
         let caps = ModelCapabilities::now(
@@ -3518,9 +3712,8 @@ impl ModelRegistry {
             max_concurrent,
             backend,
         );
-        if advertise {
-            self.advertise_loaded(caps.clone()).await?;
-        }
+        // Always registers in `loaded`; advertised only when eligible.
+        self.advertise_loaded(caps.clone()).await?;
         Ok(caps)
     }
 
@@ -3680,18 +3873,33 @@ impl ModelRegistry {
         if let Some(task) = self.alias_refresh_tasks.lock().await.remove(&normalized) {
             task.abort();
         }
-        let mut catalog = self.installed.write().await;
-        let last_provider_cid = catalog.get(&normalized).and_then(|installed| {
-            let alias_count = catalog
+        let removed = {
+            let mut catalog = self.installed.write().await;
+            let last_provider_cid = catalog.get(&normalized).and_then(|installed| {
+                let alias_count = catalog
+                    .values()
+                    .filter(|candidate| candidate.model_cid == installed.model_cid)
+                    .count();
+                (alias_count == 1).then_some(installed.model_cid)
+            });
+            if let Some(cid) = last_provider_cid {
+                self.stop_content_provider_refresh(&cid).await;
+            }
+            catalog.remove(&normalized)
+        };
+        if let Some(removed) = &removed {
+            let cid = removed.model_cid;
+            let still_installed = self
+                .installed
+                .read()
+                .await
                 .values()
-                .filter(|candidate| candidate.model_cid == installed.model_cid)
-                .count();
-            (alias_count == 1).then_some(installed.model_cid)
-        });
-        if let Some(cid) = last_provider_cid {
-            self.stop_content_provider_refresh(&cid).await;
+                .any(|model| model.model_cid == cid);
+            let still_loaded = self.loaded.read().await.contains_key(&cid);
+            if !still_installed && !still_loaded {
+                self.local_exec.write().await.remove(&cid);
+            }
         }
-        let removed = catalog.remove(&normalized);
         Ok(removed)
     }
 

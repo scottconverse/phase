@@ -1965,7 +1965,7 @@ async fn verified_gguf_import_binds_alias_worker_path_and_blob_cid() {
             4096,
             1,
             "llama.cpp",
-            true,
+            LocalExec::Eligible,
         )
         .await
         .unwrap();
@@ -2018,7 +2018,7 @@ async fn verified_gguf_import_refuses_silent_alias_replacement() {
             4096,
             1,
             "llama.cpp",
-            true,
+            LocalExec::Eligible,
         )
         .await
         .unwrap();
@@ -2033,7 +2033,7 @@ async fn verified_gguf_import_refuses_silent_alias_replacement() {
             4096,
             1,
             "llama.cpp",
-            true,
+            LocalExec::Eligible,
         )
         .await
         .expect_err("an existing alias must not be silently rebound");
@@ -2443,7 +2443,7 @@ async fn dht_publish_disabled_keeps_local_models_without_dht_writes() {
 }
 
 #[tokio::test]
-async fn unoffered_gguf_is_imported_and_listed_but_not_advertised() {
+async fn not_eligible_gguf_is_registered_loaded_but_not_advertised() {
     let temp = tempfile::tempdir().unwrap();
     let source_root = temp.path().join("source");
     let artifact_root = temp.path().join("artifacts");
@@ -2466,7 +2466,9 @@ async fn unoffered_gguf_is_imported_and_listed_but_not_advertised() {
             4096,
             1,
             "llama.cpp",
-            false,
+            LocalExec::NotEligible {
+                reason: "it needs about 20 GiB but this computer is short by 10 GiB".to_string(),
+            },
         )
         .await
         .unwrap();
@@ -2481,9 +2483,9 @@ async fn unoffered_gguf_is_imported_and_listed_but_not_advertised() {
         .unwrap()
         .is_some());
 
-    // ...but not in the loaded set (so never a local route) and never
-    // advertised as a serving model.
-    assert!(registry.local_models_async().await.is_empty());
+    // ...registered in `loaded` exactly like any verified local model, but
+    // never advertised as servable by this machine alone.
+    assert_eq!(registry.local_models_async().await.len(), 1);
     assert!(transport
         .puts
         .lock()
@@ -2491,18 +2493,12 @@ async fn unoffered_gguf_is_imported_and_listed_but_not_advertised() {
         .iter()
         .all(|(key, _)| !key.starts_with(MODEL_KEY_PREFIX)));
 
-    registry
-        .mark_model_unoffered(
-            "gemma4-26b",
-            "it needs about 20 GiB but this computer is short by 10 GiB".to_string(),
-        )
-        .await;
     let reason = registry.unoffered_reason("GEMMA4-26B").await.unwrap();
     assert!(reason.contains("short by"), "unexpected reason: {reason}");
 }
 
 #[tokio::test]
-async fn withheld_installed_model_lookup_matches_alias_tag_and_cid() {
+async fn local_exec_state_lookup_matches_alias_tag_and_cid() {
     let temp = tempfile::tempdir().unwrap();
     let source_root = temp.path().join("source");
     let artifact_root = temp.path().join("artifacts");
@@ -2524,65 +2520,185 @@ async fn withheld_installed_model_lookup_matches_alias_tag_and_cid() {
             4096,
             1,
             "llama.cpp",
-            false,
+            LocalExec::NotEligible {
+                reason: "it needs about 20 GiB but this computer is short by 10 GiB".to_string(),
+            },
         )
         .await
         .unwrap();
-    let installed_only_source = source_root.join("other-model.gguf");
-    fs::write(&installed_only_source, b"installed only bytes").unwrap();
-    let installed_only = registry
+    let fitting_source = source_root.join("other-model.gguf");
+    fs::write(&fitting_source, b"fitting model bytes").unwrap();
+    let fitting = registry
         .import_verified_gguf(
             store,
             source_root,
-            installed_only_source,
+            fitting_source,
             verified_root,
             "other-model",
             4096,
             1,
             "llama.cpp",
-            false,
+            LocalExec::Eligible,
         )
         .await
         .unwrap();
 
-    registry
-        .mark_model_unoffered(
-            "gemma4-26b",
-            "it needs about 20 GiB but this computer is short by 10 GiB".to_string(),
-        )
-        .await;
-
-    let listed = registry.withheld_installed_models().await;
-    assert_eq!(listed.len(), 1);
-    assert_eq!(listed[0].0.model_id, "gemma4-26b");
-    assert_eq!(listed[0].0.model_cid, withheld.model_cid);
-
+    let by_alias = registry
+        .local_model_exec_state("gemma4-26b")
+        .await
+        .expect("lookup by alias");
+    assert_eq!(by_alias.0, withheld.model_cid);
+    assert_eq!(by_alias.1, "gemma4-26b");
+    assert!(!by_alias.2.is_eligible());
+    assert!(
+        by_alias.2.reason().unwrap().contains("short by"),
+        "{:?}",
+        by_alias.2
+    );
     let by_cid = registry
-        .withheld_installed_model(&withheld.model_cid.to_hex())
+        .local_model_exec_state(&withheld.model_cid.to_hex())
         .await
-        .expect("withheld lookup by CID");
-    assert_eq!(by_cid.0.model_id, "gemma4-26b");
-    assert!(by_cid.1.contains("short by"), "{}", by_cid.1);
+        .expect("lookup by CID");
+    assert_eq!(by_cid.0, withheld.model_cid);
     let by_tag = registry
-        .withheld_installed_model("GEMMA4-26B:latest")
+        .local_model_exec_state("GEMMA4-26B:latest")
         .await
-        .expect("withheld lookup by tagged alias");
-    assert_eq!(by_tag.0.model_cid, withheld.model_cid);
-    assert!(registry
-        .withheld_installed_model("other-model")
+        .expect("lookup by tagged alias");
+    assert_eq!(by_tag.0, withheld.model_cid);
+    let fitting_state = registry
+        .local_model_exec_state("other-model")
         .await
-        .is_none());
+        .expect("fitting model lookup");
+    assert_eq!(fitting_state.0, fitting.model_cid);
+    assert!(fitting_state.2.is_eligible());
+    assert!(registry.unoffered_reason("other-model").await.is_none());
     assert!(registry
-        .withheld_installed_model(&installed_only.model_cid.to_hex())
+        .unoffered_reason(&fitting.model_cid.to_hex())
         .await
         .is_none());
 
-    // Once the model is actually offered/loaded, the note is dropped and it is
-    // no longer reported as withheld.
-    registry.advertise_loaded(withheld.clone()).await.unwrap();
-    assert!(registry.withheld_installed_models().await.is_empty());
+    // Once the model is eligible again, it is no longer reported as withheld.
+    registry
+        .set_local_exec(withheld.model_cid, LocalExec::Eligible)
+        .await;
+    assert!(registry.unoffered_reason("gemma4-26b").await.is_none());
     assert!(registry
-        .withheld_installed_model("gemma4-26b")
+        .local_model_exec_state("gemma4-26b")
         .await
-        .is_none());
+        .unwrap()
+        .2
+        .is_eligible());
+}
+
+const FIT_SHORTFALL_REASON: &str = "it needs about 20 GiB but this computer is short by 10 GiB";
+
+/// Import one tiny local GGUF: `fits_local` false records a per-CID
+/// `LocalExec::NotEligible` fact while still registering the model in
+/// `loaded`; true records `Eligible`.
+async fn import_gguf_for_fit_test(
+    registry: &ModelRegistry,
+    store: Arc<ArtifactStore>,
+    temp: &tempfile::TempDir,
+    alias: &str,
+    fits_local: bool,
+) -> ModelCapabilities {
+    let source_root = temp.path().join("source");
+    let verified_root = temp.path().join("artifacts").join("verified-models");
+    std::fs::create_dir_all(&source_root).unwrap();
+    let source_path = source_root.join(format!("{alias}.gguf"));
+    std::fs::write(&source_path, format!("gguf bytes for {alias}")).unwrap();
+    let exec = if fits_local {
+        LocalExec::Eligible
+    } else {
+        LocalExec::NotEligible {
+            reason: FIT_SHORTFALL_REASON.to_string(),
+        }
+    };
+    registry
+        .import_verified_gguf(
+            store,
+            source_root,
+            source_path,
+            verified_root,
+            alias,
+            4096,
+            1,
+            "llama.cpp",
+            exec,
+        )
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn network_advertisement_for_a_withheld_model_publishes_when_quorum_says_ready() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Arc::new(ArtifactStore::new(temp.path().join("artifacts")).unwrap());
+    let transport = Arc::new(MockTransport::default());
+    let registry = ModelRegistry::new(NodeIdentity::generate(), transport.clone() as _);
+    let caps = import_gguf_for_fit_test(&registry, store, &temp, "gemma4-26b", false).await;
+    assert_eq!(
+        transport.put_count_with_prefix(MODEL_KEY_PREFIX),
+        0,
+        "a withheld model must not be advertised by itself"
+    );
+
+    registry
+        .set_network_advertisement(&caps.model_cid, true)
+        .await
+        .unwrap();
+    assert!(
+        transport.put_count_with_prefix(MODEL_KEY_PREFIX) > 0,
+        "a Ready quorum plan must be able to advertise a withheld model"
+    );
+}
+
+#[tokio::test]
+async fn public_catalog_includes_a_withheld_model_advertised_by_quorum() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Arc::new(ArtifactStore::new(temp.path().join("artifacts")).unwrap());
+    let transport = Arc::new(MockTransport::default());
+    let registry = ModelRegistry::new(NodeIdentity::generate(), transport.clone() as _);
+    let caps = import_gguf_for_fit_test(&registry, store, &temp, "gemma4-26b", false).await;
+    registry
+        .set_network_advertisement(&caps.model_cid, true)
+        .await
+        .unwrap();
+
+    let config = crate::node_config::NodeConfig {
+        public_donate_enabled: true,
+        approved_provide_models: vec!["gemma4-26b".to_string()],
+        ..Default::default()
+    };
+    assert!(
+        registry.publish_public_catalog(&config).await.unwrap(),
+        "a withheld model advertised by a Ready quorum plan must be listed in the public catalog"
+    );
+}
+
+#[tokio::test]
+async fn withdraw_installed_content_clears_the_recorded_fit_fact() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Arc::new(ArtifactStore::new(temp.path().join("artifacts")).unwrap());
+    let transport = Arc::new(MockTransport::default());
+    let registry = ModelRegistry::new(NodeIdentity::generate(), transport as _);
+    let caps = import_gguf_for_fit_test(&registry, store, &temp, "gemma4-26b", false).await;
+    assert!(registry.unoffered_reason("gemma4-26b").await.is_some());
+
+    registry.withdraw(&caps.model_cid).await.unwrap();
+    registry
+        .withdraw_installed_content("gemma4-26b")
+        .await
+        .unwrap();
+    assert!(
+        registry.unoffered_reason("gemma4-26b").await.is_none(),
+        "purging the model must clear its recorded fit fact (alias lookup)"
+    );
+    assert!(
+        registry
+            .unoffered_reason(&caps.model_cid.to_hex())
+            .await
+            .is_none(),
+        "purging the model must clear its recorded fit fact (CID lookup)"
+    );
 }

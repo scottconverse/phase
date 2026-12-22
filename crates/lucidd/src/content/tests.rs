@@ -1153,10 +1153,11 @@ async fn committed_blob_registration_is_exact_and_idempotent() {
 
 /// Reproduces the hub startup sequence: a previously installed GGUF is
 /// restored from the durable catalog, the fit gate says it does not fit this
-/// computer, and the model must end up installed/listed but never in the
-/// loaded set (never a local route) and never advertised.
+/// computer, and the model must end up installed/listed AND registered in
+/// `loaded` (as on upstream) with its NotEligible fit fact recorded, but
+/// never advertised as servable by this machine alone.
 #[tokio::test]
-async fn restored_gguf_that_does_not_fit_is_listed_but_never_loaded_or_advertised() {
+async fn restored_gguf_that_does_not_fit_is_loaded_but_not_advertised() {
     let temp = tempfile::tempdir().unwrap();
     let dht = Arc::new(TestDht::default());
     let store = Arc::new(ArtifactStore::new(temp.path().join("store")).unwrap());
@@ -1182,7 +1183,7 @@ async fn restored_gguf_that_does_not_fit_is_listed_but_never_loaded_or_advertise
     seed_plane.persist_installed_catalog().await.unwrap();
 
     // Next startup: llama.cpp activation is configured, and the fit gate
-    // rejects this model exactly as `local_model_offer` does on the hub.
+    // reports this model as not eligible on the hub.
     let registry = Arc::new(ModelRegistry::new(NodeIdentity::generate(), dht.clone()));
     let plane = ContentPlane::new(
         Arc::new(Discovery::new(Default::default()).unwrap()),
@@ -1196,7 +1197,10 @@ async fn restored_gguf_that_does_not_fit_is_listed_but_never_loaded_or_advertise
                 backend: "llama.cpp".to_string(),
             }),
             local_gguf_offer: Some(LocalGgufOfferGate::new(|_size_bytes| {
-                Err("it needs about 20 GiB but this computer is short by 10 GiB".to_string())
+                crate::registry::LocalExec::NotEligible {
+                    reason: "it needs about 20 GiB but this computer is short by 10 GiB"
+                        .to_string(),
+                }
             })),
             ..Default::default()
         },
@@ -1207,9 +1211,9 @@ async fn restored_gguf_that_does_not_fit_is_listed_but_never_loaded_or_advertise
     assert_eq!(restored.len(), 1);
     // Installed and listed...
     assert_eq!(registry.local_installed_async().await.len(), 1);
-    // ...but never loaded, so the router can never pick it as a local route...
-    assert!(registry.local_models_async().await.is_empty());
-    // ...and the reason is recorded for the circle-capacity refusal.
+    // ...and registered in `loaded` exactly like any verified local model...
+    assert_eq!(registry.local_models_async().await.len(), 1);
+    // ...with the reason recorded for the router's plain capacity refusal.
     let reason = registry
         .unoffered_reason("gemma4-26b")
         .await
@@ -1227,12 +1231,12 @@ async fn restored_gguf_that_does_not_fit_is_listed_but_never_loaded_or_advertise
         .all(|key| !key.starts_with(crate::registry::MODEL_KEY_PREFIX)));
 }
 
-/// The hardware probe now runs after the HTTP API is bound, so the fit gate
-/// can exist before the hardware is known. Until the probe lands the gate
-/// withholds every GGUF: the deferred catalog restore must not activate
-/// anything before the fit check exists.
+/// The hardware probe runs after the HTTP API is bound, so the fit gate can
+/// exist before the hardware is known. Until the probe lands the gate reports
+/// every GGUF as Pending: the model is registered in `loaded` but neither
+/// advertised nor routed locally until it is re-evaluated.
 #[tokio::test]
-async fn deferred_gate_withholds_gguf_until_the_hardware_probe_finishes() {
+async fn deferred_gate_registers_pending_gguf_until_the_hardware_probe_finishes() {
     let temp = tempfile::tempdir().unwrap();
     let dht = Arc::new(TestDht::default());
     let store = Arc::new(ArtifactStore::new(temp.path().join("store")).unwrap());
@@ -1275,8 +1279,8 @@ async fn deferred_gate_withholds_gguf_until_the_hardware_probe_finishes() {
             }),
             local_gguf_offer: Some(LocalGgufOfferGate::new(
                 move |_size_bytes| match gate_hardware.read().unwrap().as_ref() {
-                    Some(()) => Ok(()),
-                    None => Err("the local-model fit check is still running".to_string()),
+                    Some(()) => crate::registry::LocalExec::Eligible,
+                    None => crate::registry::LocalExec::Pending,
                 },
             )),
             ..Default::default()
@@ -1287,14 +1291,15 @@ async fn deferred_gate_withholds_gguf_until_the_hardware_probe_finishes() {
     let restored = plane.restore_installed_catalog().await.unwrap();
     assert_eq!(restored.len(), 1);
     assert_eq!(registry.local_installed_async().await.len(), 1);
-    assert!(
-        registry.local_models_async().await.is_empty(),
-        "no GGUF may be activated before the fit gate exists"
+    assert_eq!(
+        registry.local_models_async().await.len(),
+        1,
+        "a verified local model is always registered in loaded"
     );
     let reason = registry
         .unoffered_reason("gemma4-26b")
         .await
-        .expect("unoffered reason should be recorded");
+        .expect("pending reason should be recorded");
     assert!(
         reason.contains("still running"),
         "unexpected reason: {reason}"
@@ -1305,4 +1310,106 @@ async fn deferred_gate_withholds_gguf_until_the_hardware_probe_finishes() {
         .unwrap()
         .keys()
         .all(|key| !key.starts_with(crate::registry::MODEL_KEY_PREFIX)));
+}
+
+fn probe_pending_gate(
+    probe_ready: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> LocalGgufOfferGate {
+    LocalGgufOfferGate::new(move |_size_bytes| {
+        if probe_ready.load(std::sync::atomic::Ordering::SeqCst) {
+            crate::registry::LocalExec::Eligible
+        } else {
+            crate::registry::LocalExec::Pending
+        }
+    })
+}
+
+/// Re-evaluate models whose fit was pending when the hardware probe lands.
+async fn resolve_pending_fit(registry: &ModelRegistry) {
+    registry
+        .resolve_pending_local_exec(|_size_bytes| crate::registry::LocalExec::Eligible)
+        .await;
+}
+
+/// A pull or catalog restore during the startup hardware probe must not stay
+/// stuck on "the local-model fit check is still running": once the probe
+/// completes the model is re-evaluated, becomes eligible, and is advertised.
+#[tokio::test]
+async fn pull_during_startup_probe_is_reevaluated_when_probe_completes() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let temp = tempfile::tempdir().unwrap();
+    let dht = Arc::new(TestDht::default());
+    let store = Arc::new(ArtifactStore::new(temp.path().join("store")).unwrap());
+    let verified_dir = temp.path().join("verified");
+    let bytes = b"small local model blob";
+    let blob = store.add_blob(bytes).unwrap();
+    let cid = ModelCid::from_hex(blob.as_str()).unwrap();
+
+    let seed_registry = Arc::new(ModelRegistry::new(NodeIdentity::generate(), dht.clone()));
+    let seed_plane = ContentPlane::new(
+        Arc::new(Discovery::new(Default::default()).unwrap()),
+        seed_registry,
+        store.clone(),
+        verified_dir.clone(),
+        ContentPlaneConfig::default(),
+    )
+    .unwrap();
+    seed_plane
+        .register_installed("gemma4-26b", cid, bytes.len() as u64, &None)
+        .await
+        .unwrap();
+    seed_plane.persist_installed_catalog().await.unwrap();
+
+    let probe_ready = Arc::new(AtomicBool::new(false));
+    let registry = Arc::new(ModelRegistry::new(NodeIdentity::generate(), dht.clone()));
+    let plane = ContentPlane::new(
+        Arc::new(Discovery::new(Default::default()).unwrap()),
+        registry.clone(),
+        store,
+        verified_dir,
+        ContentPlaneConfig {
+            local_gguf_activation: Some(LocalGgufActivation {
+                context_length: 8_192,
+                max_concurrent: 1,
+                backend: "llama.cpp".to_string(),
+            }),
+            local_gguf_offer: Some(probe_pending_gate(probe_ready.clone())),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let restored = plane.restore_installed_catalog().await.unwrap();
+    assert_eq!(restored.len(), 1);
+    assert_eq!(registry.local_installed_async().await.len(), 1);
+    // Registered exactly like any verified local model, even while pending.
+    assert_eq!(
+        registry.local_models_async().await.len(),
+        1,
+        "a verified local model is always registered in loaded"
+    );
+    // Nothing is advertised while the fit check is still running.
+    assert!(dht
+        .records
+        .lock()
+        .unwrap()
+        .keys()
+        .all(|key| !key.starts_with(crate::registry::MODEL_KEY_PREFIX)));
+
+    // The probe completes and the pending fit check is re-evaluated.
+    probe_ready.store(true, Ordering::SeqCst);
+    resolve_pending_fit(&registry).await;
+    assert!(
+        dht.records
+            .lock()
+            .unwrap()
+            .keys()
+            .any(|key| key.starts_with(crate::registry::MODEL_KEY_PREFIX)),
+        "an eligible model must be advertised once the probe completes"
+    );
+    assert!(
+        registry.unoffered_reason("gemma4-26b").await.is_none(),
+        "the model must not stay stuck on the fit check"
+    );
 }

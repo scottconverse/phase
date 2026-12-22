@@ -6133,31 +6133,44 @@ fn test_hardware(recommended_max_model_bytes: u64) -> crate::runtime_manager::Ha
 }
 
 #[test]
-fn offer_rule_withholds_a_local_model_that_does_not_fit() {
-    let hardware = test_hardware(16u64 * 1024 * 1024 * 1024);
+fn local_fit_rule_compares_directly_with_recommended_max_model_bytes() {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    let hardware = test_hardware(16 * GIB);
     let cfg = crate::node_config::NodeConfig::default();
 
-    let too_big = local_model_offer(&hardware, &cfg, 16u64 * 1024 * 1024 * 1024);
-    assert!(!too_big.offer, "16 GiB model must not fit a 16 GiB budget");
-    let reason = too_big.reason.expect("withheld model has a reason");
+    // Same rule as starter_models::recommend: no 1.25x + 2 GiB overhead.
+    let fits = local_model_exec(&hardware, &cfg, false, 16 * GIB);
+    assert!(fits.is_eligible(), "a 16 GiB model fits a 16 GiB capacity");
+
+    let too_big = local_model_exec(&hardware, &cfg, false, 17 * GIB);
+    assert!(
+        !too_big.is_eligible(),
+        "17 GiB must not fit a 16 GiB capacity"
+    );
+    let reason = too_big.reason().expect("withheld model has a reason");
     assert!(reason.contains("short by"), "unexpected reason: {reason}");
 
-    let fits = local_model_offer(&hardware, &cfg, 4u64 * 1024 * 1024 * 1024);
-    assert!(fits.offer, "4 GiB model must fit a 16 GiB budget");
-    assert!(fits.reason.is_none());
+    let small = local_model_exec(&hardware, &cfg, false, 4 * GIB);
+    assert!(
+        small.is_eligible(),
+        "4 GiB model must fit a 16 GiB capacity"
+    );
+    assert!(small.reason().is_none());
 }
 
 #[test]
-fn pool_fit_only_widens_the_rule_when_cluster_is_enabled() {
-    // Startup has no helper offers yet, so the pool is this computer's own
-    // budget; turning the circle on cannot offer a model this computer cannot
-    // run. This pins the conservative startup behaviour.
-    let hardware = test_hardware(16u64 * 1024 * 1024 * 1024);
+fn helper_budget_does_not_cap_the_owner_local_models() {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    // The helper budget is what the owner lends to peers; it must not cap
+    // their own local models.
+    let hardware = test_hardware(16 * GIB);
     let cfg = crate::node_config::NodeConfig {
         cluster_enabled: true,
+        cluster_helper_budget_bytes: Some(2 * GIB),
         ..Default::default()
     };
-    assert!(!local_model_offer(&hardware, &cfg, 16u64 * 1024 * 1024 * 1024).offer);
+    assert!(local_model_exec(&hardware, &cfg, false, 4 * GIB).is_eligible());
+    assert!(!local_model_exec(&hardware, &cfg, false, 17 * GIB).is_eligible());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -6222,4 +6235,128 @@ async fn auto_discover_local_models_defaults_false_and_toggles_via_settings() {
         probe_off.json()["existing_inference"]["auto_discover_enabled"],
         false
     );
+}
+
+/// Finding 1(iv): a Ready sharded model must be visible as available locally
+/// in `/api/lucid/models` so Desktop pickers and auto-selection can use it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn models_api_reports_a_ready_sharded_withheld_model_available_locally() {
+    use crate::registry::DhtTransport;
+    use crate::{ModelRegistry, PhaseNetDhtTransport, PolicyEngine};
+    use phase_net::{Discovery, DiscoveryConfig, ReachabilityConfig};
+
+    let temp = tempfile::tempdir().unwrap();
+    let identity = NodeIdentity::generate();
+    let discovery = Arc::new(
+        Discovery::new_with_reachability(
+            DiscoveryConfig {
+                identity: Some(identity.clone()),
+                ..DiscoveryConfig::default()
+            },
+            ReachabilityConfig {
+                outbound_only: true,
+                ..ReachabilityConfig::default()
+            },
+        )
+        .unwrap(),
+    );
+    let transport: Arc<dyn DhtTransport> = Arc::new(PhaseNetDhtTransport::new(discovery.clone()));
+    let registry = Arc::new(ModelRegistry::new(identity.clone(), transport.clone()));
+    let source_root = temp.path().join("source");
+    let artifact_root = temp.path().join("artifacts");
+    let verified_model_dir = artifact_root.join("verified-models");
+    std::fs::create_dir_all(&source_root).unwrap();
+    let source_path = source_root.join("gemma4-26b.gguf");
+    std::fs::write(&source_path, b"withheld model bytes for the models API").unwrap();
+    let store = Arc::new(phase_artifact_server::ArtifactStore::new(artifact_root).unwrap());
+    let caps = registry
+        .import_verified_gguf(
+            store,
+            source_root,
+            source_path,
+            verified_model_dir.clone(),
+            "gemma4-26b",
+            8192,
+            1,
+            "llama.cpp",
+            crate::registry::LocalExec::NotEligible {
+                reason: "it needs about 20 GiB but this computer is short by 10 GiB".to_string(),
+            },
+        )
+        .await
+        .unwrap();
+    let cid_hex = caps.model_cid.to_hex();
+    let cluster = crate::cluster::quorum::test_support::cluster(&cid_hex, 3, &[4, 4]);
+    cluster.poll().await;
+    cluster.poll().await;
+    assert!(matches!(
+        cluster.handle.route_quorum(&cid_hex),
+        crate::cluster::quorum::RouteQuorum::Ready {
+            uses_helpers: true,
+            ..
+        }
+    ));
+
+    let policy = Arc::new(
+        PolicyEngine::load_or_default(Some(temp.path().join("policy.toml")))
+            .await
+            .unwrap(),
+    );
+    let token_path = temp.path().join("control.token");
+    let consumer = crate::consumer::ConsumerControl::open(
+        identity.clone(),
+        transport,
+        policy.clone(),
+        temp.path().join("grants.json"),
+        token_path.clone(),
+    )
+    .unwrap();
+    let token = std::fs::read_to_string(&token_path)
+        .unwrap()
+        .trim()
+        .to_string();
+    let node_config =
+        crate::node_config::NodeConfigStore::load_or_default(Some(temp.path().join("node.toml")))
+            .unwrap();
+    let state = AppState {
+        router: Arc::new(
+            LucidRouter::new(
+                None,
+                registry.clone(),
+                policy.clone(),
+                identity.clone(),
+                discovery.clone(),
+            )
+            .with_cluster_quorum(cluster.handle.clone()),
+        ),
+        client_identity: identity,
+        registry,
+        model_dir: None,
+        artifact_store: None,
+        verified_model_dir: Some(verified_model_dir),
+        content_plane: None,
+        consumer,
+        discovery,
+        policy,
+        node_config,
+        cached_probe: Default::default(),
+        runtime_lock: Default::default(),
+        started_at: tokio::time::Instant::now(),
+        shard_stage_bridge_port: None,
+        tor_socks5_proxy: None,
+    };
+    let app = router(state, false);
+    let response =
+        send_with_bearer(&app, Method::GET, "/api/lucid/models", Some(&token), None).await;
+    assert_eq!(response.status, StatusCode::OK);
+    let body = response.json();
+    let entry = body["models"]
+        .as_array()
+        .and_then(|models| models.iter().find(|m| m["cid"] == cid_hex))
+        .unwrap_or_else(|| panic!("withheld model missing from /api/lucid/models: {body}"));
+    assert_eq!(
+        entry["available_locally"], true,
+        "a Ready sharded model must be available locally: {entry}"
+    );
+    assert_eq!(entry["can_request"], true, "{entry}");
 }

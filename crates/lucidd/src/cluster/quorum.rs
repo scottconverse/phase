@@ -1556,19 +1556,6 @@ impl ModelSource for RegistryModels {
             }
             models.push(self.sliceable_model(cid, caps.model_id.clone()).await);
         }
-        // A verified local GGUF withheld from plain local serving (it does not
-        // fit this computer alone) can still be pooled across the trusted
-        // circle, so plan it whenever slice planning is running.
-        for (installed, _reason) in self.registry.withheld_installed_models().await {
-            if !installed.format.eq_ignore_ascii_case("gguf") {
-                continue;
-            }
-            let cid = installed.model_cid.to_hex();
-            if !seen.insert(cid.clone()) {
-                continue;
-            }
-            models.push(self.sliceable_model(cid, installed.model_id).await);
-        }
         models
     }
 

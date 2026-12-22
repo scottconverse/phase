@@ -940,6 +940,20 @@ impl Router {
         self.local_worker_uses_rpc_offload
     }
 
+    /// True when the operator configured a manual RPC layer / tensor split
+    /// (`--llama-rpc-servers`, `--llama-rpc-peers`, `--llama-tensor-split` or
+    /// a manual `ClusterSplitMode` in the live node config). The operator has
+    /// decided how the model splits, so fit gating treats it as eligible.
+    fn manual_split_configured(&self) -> bool {
+        self.local_worker_uses_rpc_offload
+            || self.public_config.as_ref().is_some_and(|store| {
+                matches!(
+                    store.snapshot().cluster_split_mode(),
+                    crate::node_config::ClusterSplitMode::Manual(_)
+                )
+            })
+    }
+
     /// Attach local evidence-based ordering without changing existing callers.
     pub fn with_evidence_runtime(mut self, evidence: Arc<EvidenceRuntime>) -> Self {
         let expected_observer = node_identity_peer_id(&self.identity);
@@ -1029,6 +1043,10 @@ impl Router {
             // The exact installed alias owns its name even when it is offline.
             return None;
         }
+        let locally_known_cid = match local_exact {
+            Some(caps) => Some(caps.model_cid),
+            None => self.registry.local_model_cid(&requested).await,
+        };
 
         if virtual_alias {
             let residents = self.resident_models.snapshot();
@@ -1110,6 +1128,11 @@ impl Router {
                 return None;
             }
             offers = public_offers;
+            if let Some(expected_cid) = locally_known_cid {
+                // A public offer may serve a locally known alias only when
+                // its content CID matches the locally installed model.
+                offers.retain(|(_, caps)| caps.model_cid == expected_cid);
+            }
             let exact = offers.iter().any(|(_, caps)| matches_requested(caps));
             offers.retain(|(_, caps)| {
                 eligible(caps) && ((virtual_alias && !exact) || matches_requested(caps))
@@ -1279,50 +1302,6 @@ impl Router {
                 .as_deref()
                 .and_then(|alias| find_local_model_by_alias(local_models, alias)),
         };
-        // Last guard: a model recorded as withheld (it does not fit this
-        // computer) is never a local route, even if a stale or unexpected
-        // path left it in the loaded snapshot. Look it up by both the loaded
-        // alias and its CID so tagged aliases resolve too.
-        let mut withheld_local_reason = None;
-        // (cid, installed alias, recorded reason) of a locally installed
-        // model withheld from plain local serving. It can still run sharded
-        // across trusted-circle helpers when its slice plan is ready.
-        let mut withheld_model: Option<(ModelCid, String, String)> = None;
-        // Refusal reason kept when a withheld model's quorum plan cannot run
-        // it. A peer that serves the model may still take the request; this
-        // reason is returned only if the peer lookup finds none.
-        let mut withheld_fallback_refusal: Option<(String, String)> = None;
-        let local_model = match local_model {
-            Some(caps) => {
-                let reason = match self.registry.unoffered_reason(&caps.model_id).await {
-                    Some(reason) => Some(reason),
-                    None => {
-                        self.registry
-                            .unoffered_reason(&caps.model_cid.to_hex())
-                            .await
-                    }
-                };
-                if let Some(reason) = reason {
-                    withheld_local_reason = Some(reason.clone());
-                    withheld_model = Some((caps.model_cid, caps.model_id.clone(), reason));
-                    None
-                } else {
-                    Some(caps)
-                }
-            }
-            None => None,
-        };
-        // The usual withheld case: the model is installed and listed but is
-        // not in the loaded snapshot at all.
-        let withheld_installed = if local_model.is_none() && withheld_model.is_none() {
-            self.registry.withheld_installed_model(model_id).await
-        } else {
-            None
-        };
-        if let Some((installed, reason)) = withheld_installed {
-            withheld_local_reason = Some(reason.clone());
-            withheld_model = Some((installed.model_cid, installed.model_id, reason));
-        }
         let local_has_model = local_model.is_some();
         let local_vision_filtered =
             requires_vision && local_model.is_some_and(|caps| !caps.supports_vision());
@@ -1354,13 +1333,72 @@ impl Router {
                 (self.local_worker_uses_rpc_offload, None)
             }
         };
-
-        // 0. A locally installed model withheld from plain local serving (it
-        //    does not fit this computer) is never a Local route. Under slice
-        //    planning it may still run sharded across trusted-circle helpers;
-        //    decide that at route time from its quorum plan.
-        if let Some((withheld_cid, withheld_alias, shortfall)) = &withheld_model {
-            if local_only {
+        // Per-CID fit fact: a locally known model that does not fit this
+        // computer may not run as a plain LOCAL route. The quorum engine is
+        // authoritative when it has a plan (`Ready { uses_helpers: false }` ->
+        // Local, `Ready { uses_helpers: true }` -> TrustedCircleSharded via the
+        // normal local fast path), and an operator-configured manual split
+        // makes the model eligible. Everything else in the router behaves
+        // exactly like a loaded model on upstream.
+        let not_eligible: Option<(ModelCid, String, String)> = if self.manual_split_configured() {
+            None
+        } else {
+            let state = match local_model {
+                Some(caps) => Some((
+                    caps.model_cid,
+                    caps.model_id.clone(),
+                    self.registry.local_exec(&caps.model_cid).await,
+                )),
+                None => self.registry.local_model_exec_state(model_id).await,
+            };
+            match state {
+                Some((cid, alias, exec)) if !exec.is_eligible() => Some((
+                    cid,
+                    alias,
+                    exec.reason()
+                        .unwrap_or("it does not fit this computer")
+                        .to_string(),
+                )),
+                _ => None,
+            }
+        };
+        let locally_known_cid = match local_model {
+            Some(caps) => Some(caps.model_cid),
+            None => self.registry.local_model_cid(model_id).await,
+        };
+        let mut not_eligible_fallback_refusal: Option<(String, String)> = None;
+        let mut skip_local_fast_path = false;
+        if not_eligible.is_some() {
+            match &quorum_route {
+                crate::cluster::quorum::RouteQuorum::Ready { .. } => {
+                    // The quorum plan is authoritative: the local fast path
+                    // below decides Local vs TrustedCircleSharded, keeping its
+                    // tool, vision and WAN home-coordinator delegation rules.
+                }
+                crate::cluster::quorum::RouteQuorum::NotReady { reason } => {
+                    // No authoritative plan to run it: fall through to a
+                    // trusted-circle peer that serves it, else refuse with the
+                    // retryable quorum reason.
+                    skip_local_fast_path = true;
+                    not_eligible_fallback_refusal = Some((
+                        reason.clone(),
+                        "the model's trusted-circle slices are not all online".to_string(),
+                    ));
+                }
+                crate::cluster::quorum::RouteQuorum::Unmanaged => {
+                    // No quorum plan: fall through to a trusted-circle peer.
+                    skip_local_fast_path = true;
+                }
+            }
+            if local_only
+                && !matches!(
+                    quorum_route,
+                    crate::cluster::quorum::RouteQuorum::Ready {
+                        uses_helpers: false,
+                        ..
+                    }
+                )
+            {
                 let reason = local_only_offload_refusal(model_id);
                 return (
                     RouteDecision {
@@ -1374,64 +1412,6 @@ impl Router {
                     },
                     None,
                 );
-            }
-            if let (Some(quorum), true) = (&self.cluster_quorum, has_local_worker) {
-                match quorum.route_quorum(&withheld_cid.to_hex()) {
-                    crate::cluster::quorum::RouteQuorum::Ready {
-                        uses_helpers: true, ..
-                    } => {
-                        match self.policy.should_serve_self(withheld_alias) {
-                            PolicyDecision::Allow => {}
-                            PolicyDecision::Pause { reason } => {
-                                return (
-                                    RouteDecision {
-                                        local_only,
-                                        via: RouteVia::Refused {
-                                            reason: pause_reason_string(&reason),
-                                        },
-                                        model_id: model_id.to_string(),
-                                        fallback_peers: Vec::new(),
-                                        explanation:
-                                            "operator policy refused local execution while paused"
-                                                .to_string(),
-                                    },
-                                    None,
-                                );
-                            }
-                        }
-                        return (
-                            RouteDecision {
-                                local_only,
-                                via: RouteVia::TrustedCircleSharded,
-                                model_id: model_id.to_string(),
-                                fallback_peers: Vec::new(),
-                                explanation:
-                                    "this model does not fit this computer alone; the local coordinator offloads layers to trusted-circle RPC peers"
-                                        .to_string(),
-                            },
-                            Some(*withheld_cid),
-                        );
-                    }
-                    crate::cluster::quorum::RouteQuorum::Ready {
-                        uses_helpers: false,
-                        ..
-                    } => {
-                        withheld_fallback_refusal = Some((
-                            format!(
-                                "no computer in the circle can run model '{model_id}': {shortfall}, and no peer serves it"
-                            ),
-                            "the model is withheld from plain local serving and its slice plan uses no helpers"
-                                .to_string(),
-                        ));
-                    }
-                    crate::cluster::quorum::RouteQuorum::NotReady { reason } => {
-                        withheld_fallback_refusal = Some((
-                            reason,
-                            "the model's trusted-circle slices are not all online".to_string(),
-                        ));
-                    }
-                    crate::cluster::quorum::RouteQuorum::Unmanaged => {}
-                }
             }
         }
 
@@ -1486,71 +1466,72 @@ impl Router {
         //    authorized remote Trusted Circle peers when this device is in
         //    Client Mode or has local sharing paused.
         if let Some(local_model) = local_model_for_job.filter(|_| has_local_worker) {
-            match self.policy.should_serve_self(policy_model_id) {
-                PolicyDecision::Allow => {}
-                PolicyDecision::Pause { reason } => {
+            if !skip_local_fast_path {
+                match self.policy.should_serve_self(policy_model_id) {
+                    PolicyDecision::Allow => {}
+                    PolicyDecision::Pause { reason } => {
+                        return (
+                            RouteDecision {
+                                local_only,
+                                via: RouteVia::Refused {
+                                    reason: pause_reason_string(&reason),
+                                },
+                                model_id: model_id.to_string(),
+                                fallback_peers: Vec::new(),
+                                explanation: "operator policy refused local execution while paused"
+                                    .to_string(),
+                            },
+                            None,
+                        );
+                    }
+                }
+                if let crate::cluster::quorum::RouteQuorum::NotReady { reason } = quorum_route {
                     return (
                         RouteDecision {
                             local_only,
-                            via: RouteVia::Refused {
-                                reason: pause_reason_string(&reason),
-                            },
+                            via: RouteVia::Refused { reason },
                             model_id: model_id.to_string(),
                             fallback_peers: Vec::new(),
-                            explanation: "operator policy refused local execution while paused"
+                            explanation: "the model's trusted-circle slices are not all online"
                                 .to_string(),
                         },
                         None,
                     );
                 }
-            }
-            if let crate::cluster::quorum::RouteQuorum::NotReady { reason } = quorum_route {
-                return (
-                    RouteDecision {
-                        local_only,
-                        via: RouteVia::Refused { reason },
-                        model_id: model_id.to_string(),
-                        fallback_peers: Vec::new(),
-                        explanation: "the model's trusted-circle slices are not all online"
-                            .to_string(),
-                    },
-                    None,
-                );
-            }
-            // Home-cluster remote delegation: when local execution would have to
-            // shard across WAN helpers (`rtt_ms > WAN_RTT_THRESHOLD_MS`, e.g.
-            // coffee shop <-> home), check if an *enrolled* trusted-circle peer
-            // already serves this exact `model_cid`. Delegating the full prompt
-            // once over `/phase/job-relay/2.0.0` eliminates per-token WAN RTT!
-            if model_uses_offload
-                && !local_only
-                && max_helper_rtt_ms
-                    .is_some_and(|rtt| rtt > crate::cluster::quorum::WAN_RTT_THRESHOLD_MS)
-            {
-                let local_peer = *self.phase_net.local_peer_id();
-                if let Ok(candidates) = self
-                    .registry
-                    .find_peers_for_model(&local_model.model_cid)
-                    .await
+                // Home-cluster remote delegation: when local execution would have to
+                // shard across WAN helpers (`rtt_ms > WAN_RTT_THRESHOLD_MS`, e.g.
+                // coffee shop <-> home), check if an *enrolled* trusted-circle peer
+                // already serves this exact `model_cid`. Delegating the full prompt
+                // once over `/phase/job-relay/2.0.0` eliminates per-token WAN RTT!
+                if model_uses_offload
+                    && !local_only
+                    && max_helper_rtt_ms
+                        .is_some_and(|rtt| rtt > crate::cluster::quorum::WAN_RTT_THRESHOLD_MS)
                 {
-                    let authorized_issuers = self.authorized_issuers();
-                    let trusted_home: Vec<_> = candidates
-                        .into_iter()
-                        .filter(|(peer, caps)| {
-                            *peer != local_peer
-                                && caps.model_cid == local_model.model_cid
-                                && self.remote_peer_allowed(peer, &authorized_issuers, false)
-                                && (!requires_tools
-                                    || tools::backend_supports_tool_calling(&caps.backend))
-                                && (!requires_vision || caps.supports_vision())
-                        })
-                        .collect();
-                    if !trusted_home.is_empty() {
-                        let (ranked, _) = self.rank_remote_candidates(trusted_home).await;
-                        let mut iter = ranked.into_iter();
-                        if let Some((peer_id, caps)) = iter.next() {
-                            let fallback_peers: Vec<PeerId> = iter.map(|(p, _)| p).collect();
-                            return (
+                    let local_peer = *self.phase_net.local_peer_id();
+                    if let Ok(candidates) = self
+                        .registry
+                        .find_peers_for_model(&local_model.model_cid)
+                        .await
+                    {
+                        let authorized_issuers = self.authorized_issuers();
+                        let trusted_home: Vec<_> = candidates
+                            .into_iter()
+                            .filter(|(peer, caps)| {
+                                *peer != local_peer
+                                    && caps.model_cid == local_model.model_cid
+                                    && self.remote_peer_allowed(peer, &authorized_issuers, false)
+                                    && (!requires_tools
+                                        || tools::backend_supports_tool_calling(&caps.backend))
+                                    && (!requires_vision || caps.supports_vision())
+                            })
+                            .collect();
+                        if !trusted_home.is_empty() {
+                            let (ranked, _) = self.rank_remote_candidates(trusted_home).await;
+                            let mut iter = ranked.into_iter();
+                            if let Some((peer_id, caps)) = iter.next() {
+                                let fallback_peers: Vec<PeerId> = iter.map(|(p, _)| p).collect();
+                                return (
                                 RouteDecision {
                                     local_only,
                                     via: RouteVia::Peer { peer_id },
@@ -1563,32 +1544,33 @@ impl Router {
                                 },
                                 Some(caps.model_cid),
                             );
+                            }
                         }
                     }
                 }
-            }
-            let (via, explanation) = if model_uses_offload {
-                (
+                let (via, explanation) = if model_uses_offload {
+                    (
                     RouteVia::TrustedCircleSharded,
                     "local coordinator offloads layers to trusted-circle RPC peers; remote reputation was not consulted"
                         .to_string(),
                 )
-            } else {
-                (
-                    RouteVia::Local,
-                    "local worker is loaded; remote reputation was not consulted".to_string(),
-                )
-            };
-            return (
-                RouteDecision {
-                    local_only,
-                    via,
-                    model_id: model_id.to_string(),
-                    fallback_peers: Vec::new(),
-                    explanation,
-                },
-                Some(local_model.model_cid),
-            );
+                } else {
+                    (
+                        RouteVia::Local,
+                        "local worker is loaded; remote reputation was not consulted".to_string(),
+                    )
+                };
+                return (
+                    RouteDecision {
+                        local_only,
+                        via,
+                        model_id: model_id.to_string(),
+                        fallback_peers: Vec::new(),
+                        explanation,
+                    },
+                    Some(local_model.model_cid),
+                );
+            }
         }
 
         // 4. Preserve Ollama's bare alias lookup after checking both local names.
@@ -1601,17 +1583,27 @@ impl Router {
         } else {
             bare
         };
-        let public_fallback_possible =
-            !requires_tools && !requires_vision && self.public_consuming();
+        // Privacy: a locally installed model never falls back to the public
+        // pool because it is not eligible for plain local execution. It may
+        // only route to a trusted-circle peer that serves it.
+        let public_fallback_possible = !requires_tools
+            && !requires_vision
+            && self.public_consuming()
+            && not_eligible.is_none();
         // Snapshot public metadata *before* deciding whether a primary DHT
         // lookup is permissible. An alias that appears in the public catalog
         // while a private lookup is in flight cannot become a public route
         // for the same request: the persistent key has already been exposed.
-        let (known_public, public_offers) = if public_fallback_possible {
+        let (known_public, mut public_offers) = if public_fallback_possible {
             self.registry.public_model_snapshot(remote_alias).await
         } else {
             (false, Vec::new())
         };
+        if let Some(expected_cid) = locally_known_cid {
+            // A public offer may serve a locally known alias only when its
+            // content CID matches the locally installed/loaded model.
+            public_offers.retain(|(_, caps)| caps.model_cid == expected_cid);
+        }
         let lookup = if public_fallback_possible && (requested_cid.is_some() || known_public) {
             // A text request for a CID (even a cold/unknown one) or a known
             // public alias must never reveal that key to the persistent
@@ -1718,9 +1710,9 @@ impl Router {
         }
 
         // 5. Nobody can serve.
-        // A withheld model whose quorum plan cannot run it keeps that plan's
-        // refusal reason here, once the peer lookup found no serving peer.
-        if let Some((reason, explanation)) = withheld_fallback_refusal {
+        // A not-eligible model whose quorum plan cannot run it keeps that
+        // plan's refusal reason here, once the peer lookup found no peer.
+        if let Some((reason, explanation)) = not_eligible_fallback_refusal {
             return (
                 RouteDecision {
                     local_only,
@@ -1732,13 +1724,10 @@ impl Router {
                 None,
             );
         }
-        // A locally installed model withheld because it does not fit this
-        // computer and that no peer serves gets an explicit explanation,
-        // rather than the generic "no peers serving" refusal.
-        let unoffered = match withheld_local_reason {
-            Some(reason) => Some(reason),
-            None => self.registry.unoffered_reason(model_id).await,
-        };
+        // A locally installed model that does not fit this computer and that
+        // no peer serves gets an explicit plain capacity explanation, rather
+        // than the generic "no peers serving" refusal.
+        let not_eligible_reason = not_eligible.as_ref().map(|(_, _, reason)| reason.clone());
         (
             RouteDecision {
                 local_only,
@@ -1747,7 +1736,7 @@ impl Router {
                         vision_backend_refusal(model_id)
                     } else if tool_filtered {
                         tools::tool_backend_refusal(model_id)
-                    } else if let Some(shortfall) = unoffered {
+                    } else if let Some(shortfall) = not_eligible_reason {
                         format!(
                             "no computer in the circle can run model '{model_id}': {shortfall}, and no peer serves it"
                         )

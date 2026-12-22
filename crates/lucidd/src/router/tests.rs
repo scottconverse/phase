@@ -5145,6 +5145,10 @@ async fn unoffered_local_model_refuses_with_circle_capacity_explanation() {
     let transport: Arc<dyn DhtTransport> = Arc::new(MockDht::default());
     let registry = Arc::new(ModelRegistry::new(identity.clone(), transport));
     registry
+        .advertise_loaded(sample_caps("gemma4-26b", 7))
+        .await
+        .expect("load model");
+    registry
         .mark_model_unoffered(
             "gemma4-26b",
             "it needs about 20 GiB but this computer is short by 10 GiB".to_string(),
@@ -5241,6 +5245,23 @@ async fn registry_with_withheld_gguf_on_transport(
     alias: &str,
     transport: Arc<MockDht>,
 ) -> (tempfile::TempDir, Arc<ModelRegistry>, ModelCid) {
+    registry_with_local_gguf_on_transport(alias, false, transport).await
+}
+
+async fn registry_with_fitting_gguf_on_transport(
+    alias: &str,
+    transport: Arc<MockDht>,
+) -> (tempfile::TempDir, Arc<ModelRegistry>, ModelCid) {
+    registry_with_local_gguf_on_transport(alias, true, transport).await
+}
+
+/// Import one tiny local GGUF: `fits_local` false records it as not eligible
+/// for plain local execution; true leaves it eligible.
+async fn registry_with_local_gguf_on_transport(
+    alias: &str,
+    fits_local: bool,
+    transport: Arc<MockDht>,
+) -> (tempfile::TempDir, Arc<ModelRegistry>, ModelCid) {
     let temp = tempfile::tempdir().unwrap();
     let source_root = temp.path().join("source");
     let artifact_root = temp.path().join("artifacts");
@@ -5250,6 +5271,13 @@ async fn registry_with_withheld_gguf_on_transport(
     std::fs::write(&source_path, format!("withheld model bytes for {alias}")).unwrap();
     let store = Arc::new(phase_artifact_server::ArtifactStore::new(artifact_root).unwrap());
     let registry = Arc::new(ModelRegistry::new(NodeIdentity::generate(), transport));
+    let exec = if fits_local {
+        crate::registry::LocalExec::Eligible
+    } else {
+        crate::registry::LocalExec::NotEligible {
+            reason: WITHHELD_REASON.to_string(),
+        }
+    };
     let caps = registry
         .import_verified_gguf(
             store,
@@ -5260,17 +5288,10 @@ async fn registry_with_withheld_gguf_on_transport(
             8192,
             1,
             "llama.cpp",
-            false,
+            exec,
         )
         .await
         .unwrap();
-    registry
-        .mark_model_unoffered(alias, WITHHELD_REASON.to_string())
-        .await;
-    assert!(
-        registry.local_models_async().await.is_empty(),
-        "a withheld model must not be in the loaded snapshot"
-    );
     (temp, registry, caps.model_cid)
 }
 
@@ -5287,7 +5308,6 @@ fn withheld_router(registry: Arc<ModelRegistry>) -> Router {
         identity,
         build_test_discovery(),
     )
-    .with_local_rpc_offload(true)
 }
 
 #[tokio::test]
@@ -5353,10 +5373,11 @@ async fn withheld_model_with_unready_quorum_refuses_retryably_and_never_routes_l
 }
 
 #[tokio::test]
-async fn withheld_model_with_local_only_plan_refuses_with_capacity_explanation() {
+async fn not_eligible_model_with_local_only_plan_routes_local() {
     let (_temp, registry, cid) = registry_with_withheld_gguf("gemma4-26b").await;
     let cid_hex = cid.to_hex();
     // This computer holds every slice: the plan is ready without helpers.
+    // The quorum engine has a plan, so it is authoritative: route Local.
     let cluster = crate::cluster::quorum::test_support::cluster(&cid_hex, 64, &[]);
     let router = withheld_router(registry).with_cluster_quorum(cluster.handle.clone());
     cluster.poll().await;
@@ -5373,19 +5394,11 @@ async fn withheld_model_with_local_only_plan_refuses_with_capacity_explanation()
 
     let (decision, returned_cid) = router.route_with_cid("gemma4-26b", false).await;
     assert!(
-        !matches!(decision.via, RouteVia::Local),
-        "withheld model must never route local: {:?}",
+        matches!(decision.via, RouteVia::Local),
+        "a Ready plan that uses no helpers routes local: {:?}",
         decision.via
     );
-    let RouteVia::Refused { reason } = &decision.via else {
-        panic!("expected capacity refusal, got {:?}", decision.via);
-    };
-    assert!(
-        reason.contains("no computer in the circle can run model 'gemma4-26b'"),
-        "{reason}"
-    );
-    assert!(reason.contains("short by 10 GiB"), "{reason}");
-    assert!(returned_cid.is_none());
+    assert_eq!(returned_cid, Some(cid));
 }
 
 #[tokio::test]
@@ -5531,7 +5544,7 @@ async fn withheld_model_with_unready_quorum_routes_to_a_peer_that_serves_it() {
 }
 
 #[tokio::test]
-async fn withheld_model_with_local_only_plan_routes_to_a_peer_that_serves_it() {
+async fn not_eligible_model_with_local_only_plan_routes_local_before_a_serving_peer() {
     let transport = Arc::new(MockDht::default());
     let (_temp, registry, cid) =
         registry_with_withheld_gguf_on_transport("gemma4-26b", transport.clone()).await;
@@ -5550,19 +5563,567 @@ async fn withheld_model_with_local_only_plan_routes_to_a_peer_that_serves_it() {
         ),
         "local-only plan should be ready before routing"
     );
-    let (router, serving_peer, _evidence_temp) =
+    let (router, _serving_peer, _evidence_temp) =
         attach_serving_trusted_peer(router, &transport, "gemma4-26b", cid).await;
 
     let (decision, returned_cid) = router.route_with_cid("gemma4-26b", false).await;
     assert!(
-        !matches!(decision.via, RouteVia::Local),
-        "withheld model must never route local: {:?}",
-        decision.via
-    );
-    assert!(
-        matches!(decision.via, RouteVia::Peer { peer_id } if peer_id == serving_peer),
-        "expected route to serving peer {serving_peer}, got {:?}",
+        matches!(decision.via, RouteVia::Local),
+        "the quorum's local-only plan wins over a serving peer: {:?}",
         decision.via
     );
     assert_eq!(returned_cid, Some(cid));
+}
+
+struct RelayDht;
+
+#[async_trait]
+impl DhtTransport for RelayDht {
+    async fn put_record(&self, _key: Vec<u8>, _value: Vec<u8>) -> Result<()> {
+        Ok(())
+    }
+    async fn get_record(&self, _key: Vec<u8>) -> Result<Vec<Vec<u8>>> {
+        Ok(Vec::new())
+    }
+}
+
+/// A circle peer relaying a job for a loaded model that is not eligible for
+/// plain local execution on this host must be accepted (not rejected as "not
+/// loaded on this peer").
+#[tokio::test]
+async fn prepare_inbound_relay_accepts_a_withheld_model_for_a_circle_peer() {
+    use phase_manifest::ManifestBuilder;
+    use phase_protocol::{ChatMessage, ChatRole, InferenceJobSpec, SamplingParams};
+
+    let temp = tempfile::tempdir().unwrap();
+    let source_root = temp.path().join("source");
+    let artifact_root = temp.path().join("artifacts");
+    let verified_root = artifact_root.join("verified-models");
+    std::fs::create_dir_all(&source_root).unwrap();
+    let source_path = source_root.join("gemma4-26b.gguf");
+    std::fs::write(&source_path, b"withheld model bytes for circle relay").unwrap();
+    let store = Arc::new(phase_artifact_server::ArtifactStore::new(artifact_root).unwrap());
+    let registry = Arc::new(ModelRegistry::new(
+        NodeIdentity::generate(),
+        Arc::new(RelayDht) as Arc<dyn DhtTransport>,
+    ));
+    let caps = registry
+        .import_verified_gguf(
+            store,
+            source_root,
+            source_path,
+            verified_root,
+            "gemma4-26b",
+            8192,
+            1,
+            "llama.cpp",
+            crate::registry::LocalExec::NotEligible {
+                reason: WITHHELD_REASON.to_string(),
+            },
+        )
+        .await
+        .unwrap();
+
+    let client = NodeIdentity::generate();
+    let job = JobSpec::Inference(InferenceJobSpec {
+        model_cid: caps.model_cid.to_hex(),
+        messages: vec![ChatMessage {
+            role: ChatRole::User,
+            content: "hello".into(),
+            images: vec![],
+            tool_calls: vec![],
+            tool_call_id: None,
+            name: None,
+        }],
+        prompt: None,
+        resume_from: None,
+        sampling: SamplingParams::default(),
+        max_tokens: Some(32),
+        stream: true,
+        tools: vec![],
+        tool_choice: None,
+        parallel_tool_calls: None,
+    });
+    let manifest = ManifestBuilder::new(job)
+        .expires_at(chrono::Utc::now() + chrono::Duration::minutes(5))
+        .sign_with(&client)
+        .unwrap();
+    let policy = Arc::new(PolicyEngine::new_for_tests(
+        PolicyConfig {
+            authorized_submitters: vec![manifest.signer_pubkey.clone()],
+            ..PolicyConfig::default()
+        },
+        PolicyState::default(),
+    ));
+    let context =
+        InboundRelayContext::new(Arc::new(crate::echo::EchoWorker::new()), registry, policy);
+    let admitted = prepare_inbound_relay(
+        node_identity_peer_id(&client),
+        serde_json::to_vec(&manifest).unwrap(),
+        None,
+        &context,
+        admit_live_slot,
+    )
+    .await
+    .expect("a circle peer must be able to relay a loaded model that is not offered alone");
+    assert_eq!(admitted.2, "gemma4-26b");
+    assert_eq!(admitted.3, PeerTier::TrustedCircle);
+}
+
+/// An operator-configured manual RPC split makes a model that does not fit
+/// this computer alone runnable: the operator decided how to split it.
+#[tokio::test]
+async fn manual_rpc_split_makes_a_withheld_model_runnable() {
+    let (_temp, registry, cid) = registry_with_withheld_gguf("gemma4-26b").await;
+    let router = withheld_router(registry).with_local_rpc_offload(true);
+    let (decision, returned_cid) = router.route_with_cid("gemma4-26b", false).await;
+    assert!(
+        matches!(decision.via, RouteVia::TrustedCircleSharded),
+        "a manual RPC split must make the withheld model runnable, got {:?}",
+        decision.via
+    );
+    assert_eq!(returned_cid, Some(cid));
+}
+
+/// The live node config's manual tensor split counts as the same operator
+/// decision, even when the CLI offload flag was not set.
+#[tokio::test]
+async fn manual_tensor_split_from_live_config_makes_a_withheld_model_runnable() {
+    use crate::node_config::{NodeConfig, NodeConfigStore};
+
+    let identity = NodeIdentity::generate();
+    let transport: Arc<dyn DhtTransport> = Arc::new(MockDht::default());
+    let registry = Arc::new(ModelRegistry::new(identity.clone(), transport));
+    let caps = sample_caps("gemma4-26b", 7);
+    let cid = caps.model_cid;
+    registry.advertise_loaded(caps).await.unwrap();
+    registry
+        .mark_model_unoffered("gemma4-26b", WITHHELD_REASON.to_string())
+        .await;
+    let policy = Arc::new(PolicyEngine::new_for_tests(
+        PolicyConfig::default(),
+        PolicyState::default(),
+    ));
+    let router = Router::new(
+        Some(Arc::new(EchoWorker::new())),
+        registry,
+        policy,
+        identity,
+        build_test_discovery(),
+    )
+    .with_public_config(NodeConfigStore::in_memory(NodeConfig {
+        cluster_enabled: true,
+        cluster_tensor_split: Some("30,70".to_string()),
+        ..Default::default()
+    }));
+    let (decision, returned_cid) = router.route_with_cid("gemma4-26b", false).await;
+    assert!(
+        matches!(decision.via, RouteVia::Local),
+        "a manual tensor split in the live config must make the model runnable, got {:?}",
+        decision.via
+    );
+    assert_eq!(returned_cid, Some(cid));
+}
+
+/// Publish one public-pool offer under `caps`, load it into `registry`'s
+/// public pool snapshot, and return the public peer's id.
+async fn attach_public_pool_offer(
+    registry: &ModelRegistry,
+    transport: &Arc<MockDht>,
+    caps: ModelCapabilities,
+) -> PeerId {
+    use crate::node_config::NodeConfig;
+
+    let public_identity = NodeIdentity::generate();
+    let public_peer = peer_id_of(&public_identity);
+    let public = ModelRegistry::new(public_identity, transport.clone() as Arc<dyn DhtTransport>);
+    public.set_dht_publish_enabled(false);
+    public.advertise_loaded(caps.clone()).await.unwrap();
+    assert!(public
+        .publish_public_catalog(&NodeConfig {
+            public_donate_enabled: true,
+            approved_provide_models: vec![caps.model_id.clone()],
+            ..Default::default()
+        })
+        .await
+        .unwrap());
+    registry
+        .refresh_public_pool_peers(
+            PeerId::random(),
+            vec![phase_net::discovery::RendezvousPeer {
+                namespace: phase_net::discovery::PUBLIC_POOL_NAMESPACE.into(),
+                peer_id: public_peer,
+                addresses: vec!["/ip4/127.0.0.1/tcp/12345".parse().unwrap()],
+                ttl_seconds: 120,
+            }],
+        )
+        .await;
+    public_peer
+}
+
+async fn public_consuming_router(
+    identity: NodeIdentity,
+    registry: Arc<ModelRegistry>,
+    worker: Option<Arc<dyn DynWorker>>,
+) -> (Router, Arc<EphemeralPublicTransport>) {
+    use crate::node_config::{NodeConfig, NodeConfigStore};
+
+    let discovery = discovery_for(&identity);
+    let controller = Arc::new(EphemeralPublicTransport::dedicated(
+        *discovery.local_peer_id(),
+    ));
+    controller.reconcile(true).await.unwrap();
+    let config = NodeConfigStore::in_memory(NodeConfig {
+        public_consume_enabled: true,
+        ..Default::default()
+    });
+    let policy = Arc::new(PolicyEngine::new_for_tests(
+        PolicyConfig::default(),
+        PolicyState::default(),
+    ));
+    let router = Router::new(worker, registry, policy, identity, discovery)
+        .with_public_config(config)
+        .with_public_transport(controller.clone());
+    (router, controller)
+}
+
+/// Baseline: a loaded, eligible local model always wins over a public offer
+/// for the same alias and weights.
+#[tokio::test]
+async fn locally_loaded_model_routes_local_not_public_pool() {
+    let identity = NodeIdentity::generate();
+    let transport = Arc::new(MockDht::default());
+    let registry = Arc::new(ModelRegistry::new(
+        identity.clone(),
+        transport.clone() as Arc<dyn DhtTransport>,
+    ));
+    let caps = sample_caps("gemma4-26b", 42);
+    registry.advertise_loaded(caps.clone()).await.unwrap();
+    attach_public_pool_offer(&registry, &transport, caps.clone()).await;
+    let worker: Arc<dyn DynWorker> = Arc::new(EchoWorker::new());
+    let (router, controller) = public_consuming_router(identity, registry, Some(worker)).await;
+    let (decision, cid) = router.route_with_cid("gemma4-26b", false).await;
+    assert!(
+        matches!(decision.via, RouteVia::Local),
+        "{:?}",
+        decision.via
+    );
+    assert_eq!(cid, Some(caps.model_cid));
+    controller.shutdown().await;
+}
+
+/// Privacy: a locally installed model that is not eligible for plain local
+/// execution must never fall back to the public pool.
+#[tokio::test]
+async fn not_eligible_local_model_never_falls_back_to_public_pool() {
+    let identity = NodeIdentity::generate();
+    let transport = Arc::new(MockDht::default());
+    let registry = Arc::new(ModelRegistry::new(
+        identity.clone(),
+        transport.clone() as Arc<dyn DhtTransport>,
+    ));
+    let caps = sample_caps("gemma4-26b", 42);
+    registry.advertise_loaded(caps.clone()).await.unwrap();
+    registry
+        .mark_model_unoffered("gemma4-26b", WITHHELD_REASON.to_string())
+        .await;
+    attach_public_pool_offer(&registry, &transport, caps.clone()).await;
+    let worker: Arc<dyn DynWorker> = Arc::new(EchoWorker::new());
+    let (router, controller) = public_consuming_router(identity, registry, Some(worker)).await;
+    let (decision, cid) = router.route_with_cid("gemma4-26b", false).await;
+    assert!(
+        !matches!(decision.via, RouteVia::PublicPool { .. }),
+        "a locally installed model must never fall back to the public pool: {:?}",
+        decision.via
+    );
+    assert!(
+        matches!(
+            &decision.via,
+            RouteVia::Refused { reason }
+                if reason.contains("no computer in the circle can run model 'gemma4-26b'")
+                    && reason.contains("short by 10 GiB")
+        ),
+        "expected the plain capacity refusal, got {:?}",
+        decision.via
+    );
+    assert!(cid.is_none());
+    controller.shutdown().await;
+}
+
+/// Privacy: for a locally known alias, a public offer with different weights
+/// must not be selected.
+#[tokio::test]
+async fn public_offer_with_a_different_cid_is_not_used_for_a_locally_installed_alias() {
+    let transport = Arc::new(MockDht::default());
+    let (_temp, registry, _installed_cid) =
+        registry_with_fitting_gguf_on_transport("gemma4-26b", transport.clone()).await;
+    let other = sample_caps("gemma4-26b", 42);
+    attach_public_pool_offer(&registry, &transport, other).await;
+    let identity = NodeIdentity::generate();
+    let (router, controller) = public_consuming_router(identity, registry, None).await;
+    let (decision, cid) = router.route_with_cid("gemma4-26b", false).await;
+    assert!(
+        !matches!(decision.via, RouteVia::PublicPool { .. }),
+        "a public offer with different weights must not serve a locally known alias: {:?}",
+        decision.via
+    );
+    assert!(cid.is_none());
+    controller.shutdown().await;
+}
+
+/// Baseline: a public offer whose CID matches the locally installed CID is
+/// still a valid route when this node cannot run the model itself.
+#[tokio::test]
+async fn public_offer_with_the_installed_cid_is_allowed_for_a_locally_known_alias() {
+    let transport = Arc::new(MockDht::default());
+    let (_temp, registry, installed_cid) =
+        registry_with_fitting_gguf_on_transport("gemma4-26b", transport.clone()).await;
+    let mut same = sample_caps("gemma4-26b", 1);
+    same.model_cid = installed_cid;
+    let public_peer = attach_public_pool_offer(&registry, &transport, same).await;
+    let identity = NodeIdentity::generate();
+    let (router, controller) = public_consuming_router(identity, registry, None).await;
+    let (decision, cid) = router.route_with_cid("gemma4-26b", false).await;
+    assert!(
+        matches!(decision.via, RouteVia::PublicPool { peer_id } if peer_id == public_peer),
+        "a matching-CID public offer should still be usable, got {:?}",
+        decision.via
+    );
+    assert_eq!(cid, Some(installed_cid));
+    controller.shutdown().await;
+}
+
+/// Local-only lockout: on a node where DHT publication is disabled, a model
+/// that was withheld and is then re-imported as fitting must run locally.
+#[tokio::test]
+async fn advertise_with_dht_publication_disabled_does_not_lock_out_a_re_offered_model() {
+    let identity = NodeIdentity::generate();
+    let transport = Arc::new(MockDht::default());
+    let temp = tempfile::tempdir().unwrap();
+    let source_root = temp.path().join("source");
+    let artifact_root = temp.path().join("artifacts");
+    let verified_root = artifact_root.join("verified-models");
+    std::fs::create_dir_all(&source_root).unwrap();
+    let source_path = source_root.join("gemma4-26b.gguf");
+    std::fs::write(&source_path, b"re-offered model bytes").unwrap();
+    let store = Arc::new(phase_artifact_server::ArtifactStore::new(artifact_root).unwrap());
+    let registry = Arc::new(ModelRegistry::new(
+        identity.clone(),
+        transport.clone() as Arc<dyn DhtTransport>,
+    ));
+    registry.set_dht_publish_enabled(false);
+    let caps = registry
+        .import_verified_gguf(
+            store.clone(),
+            source_root.clone(),
+            source_path.clone(),
+            verified_root.clone(),
+            "gemma4-26b",
+            8192,
+            1,
+            "llama.cpp",
+            crate::registry::LocalExec::NotEligible {
+                reason: WITHHELD_REASON.to_string(),
+            },
+        )
+        .await
+        .unwrap();
+    // Re-import the same verified bytes now that the model is offered.
+    registry
+        .import_verified_gguf(
+            store,
+            source_root,
+            source_path,
+            verified_root,
+            "gemma4-26b",
+            8192,
+            1,
+            "llama.cpp",
+            crate::registry::LocalExec::Eligible,
+        )
+        .await
+        .unwrap();
+
+    let policy = Arc::new(PolicyEngine::new_for_tests(
+        PolicyConfig::default(),
+        PolicyState::default(),
+    ));
+    let router = Router::new(
+        Some(Arc::new(EchoWorker::new())),
+        registry,
+        policy,
+        identity,
+        build_test_discovery(),
+    );
+    let (decision, returned_cid) = router.route_with_cid("gemma4-26b", false).await;
+    assert!(
+        matches!(decision.via, RouteVia::Local),
+        "a re-offered model must not stay locked out when DHT publication is disabled: {:?}",
+        decision.via
+    );
+    assert_eq!(returned_cid, Some(caps.model_cid));
+}
+
+/// A Ready helper plan must not bypass the vision requirement: a text-only
+/// model is still refused for an image request.
+#[tokio::test]
+async fn not_eligible_model_plan_for_helpers_is_not_used_for_a_vision_request() {
+    let identity = NodeIdentity::generate();
+    let transport: Arc<dyn DhtTransport> = Arc::new(MockDht::default());
+    let registry = Arc::new(ModelRegistry::new(identity.clone(), transport));
+    let caps = sample_caps("gemma4-26b", 7);
+    let cid_hex = caps.model_cid.to_hex();
+    registry.advertise_loaded(caps).await.unwrap();
+    registry
+        .mark_model_unoffered("gemma4-26b", WITHHELD_REASON.to_string())
+        .await;
+    let cluster = crate::cluster::quorum::test_support::cluster(&cid_hex, 3, &[4, 4]);
+    let policy = Arc::new(PolicyEngine::new_for_tests(
+        PolicyConfig::default(),
+        PolicyState::default(),
+    ));
+    let worker: Arc<dyn DynWorker> = Arc::new(EchoWorker::new());
+    let router = Router::new(
+        Some(worker),
+        registry,
+        policy,
+        identity,
+        build_test_discovery(),
+    )
+    .with_cluster_quorum(cluster.handle.clone());
+    cluster.poll().await;
+    cluster.poll().await;
+    assert!(matches!(
+        cluster.handle.route_quorum(&cid_hex),
+        crate::cluster::quorum::RouteQuorum::Ready {
+            uses_helpers: true,
+            ..
+        }
+    ));
+
+    let (decision, returned_cid) = router
+        .route_with_capabilities("gemma4-26b", false, false, true)
+        .await;
+    assert!(
+        !matches!(
+            decision.via,
+            RouteVia::Local | RouteVia::TrustedCircleSharded
+        ),
+        "a vision request must not run on a text-only model: {:?}",
+        decision.via
+    );
+    assert!(
+        matches!(
+            &decision.via,
+            RouteVia::Refused { reason } if reason.contains("image inputs are not supported")
+        ),
+        "expected the vision refusal, got {:?}",
+        decision.via
+    );
+    assert!(returned_cid.is_none());
+}
+
+/// Over WAN, a Ready helper plan still delegates to an enrolled home peer
+/// that serves the exact model, instead of sharding token-by-token over WAN.
+#[tokio::test(start_paused = true)]
+async fn not_eligible_model_over_wan_delegates_to_an_enrolled_home_peer() {
+    use crate::consumer::ConsumerControl;
+    use crate::policy::{PolicyConfig, PolicyState};
+
+    let temp = tempfile::tempdir().unwrap();
+    let local_identity = NodeIdentity::generate();
+    let home_identity = NodeIdentity::generate();
+    let home_peer = peer_id_of(&home_identity);
+    let transport = Arc::new(MockDht::default());
+
+    let local_registry = Arc::new(ModelRegistry::new(
+        local_identity.clone(),
+        transport.clone() as Arc<dyn DhtTransport>,
+    ));
+    let home_registry = ModelRegistry::new(
+        home_identity.clone(),
+        transport.clone() as Arc<dyn DhtTransport>,
+    );
+    let caps = sample_caps("qwen4-35b", 7);
+    let cid_hex = caps.model_cid.to_hex();
+    local_registry.advertise_loaded(caps.clone()).await.unwrap();
+    local_registry
+        .mark_model_unoffered("qwen4-35b", WITHHELD_REASON.to_string())
+        .await;
+    home_registry.advertise_loaded(caps.clone()).await.unwrap();
+
+    let policy = Arc::new(PolicyEngine::new_for_tests(
+        PolicyConfig::default(),
+        PolicyState::default(),
+    ));
+    let consumer = ConsumerControl::open(
+        local_identity.clone(),
+        transport.clone() as Arc<dyn DhtTransport>,
+        policy.clone(),
+        temp.path().join("consumer.json"),
+        temp.path().join("consumer.token"),
+    )
+    .unwrap();
+    let issuer = ConsumerControl::open(
+        home_identity,
+        transport as Arc<dyn DhtTransport>,
+        Arc::new(PolicyEngine::new_for_tests(
+            PolicyConfig::default(),
+            PolicyState::default(),
+        )),
+        temp.path().join("issuer.json"),
+        temp.path().join("issuer.token"),
+    )
+    .unwrap();
+
+    let cluster = crate::cluster::quorum::test_support::cluster(&cid_hex, 3, &[8]);
+    cluster.poll().await;
+    cluster.poll().await;
+    // Simulate a 45ms WAN link to the helper.
+    cluster.set_helper_rtt_ms(0, Some(45));
+    assert!(matches!(
+        cluster.handle.route_quorum(&cid_hex),
+        crate::cluster::quorum::RouteQuorum::Ready {
+            uses_helpers: true,
+            ..
+        }
+    ));
+
+    let router = Router::new(
+        Some(Arc::new(EchoWorker::new())),
+        local_registry,
+        policy,
+        local_identity,
+        build_test_discovery(),
+    )
+    .with_remote_access(Some(consumer.clone()), true)
+    .with_cluster_quorum(cluster.handle.clone());
+
+    let invitation = issuer.create_invitation(900).await.unwrap();
+    let server = issuer.spawn_server();
+    consumer.enroll(&invitation.invitation).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while consumer.enrollment_status().state != "authorized" {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .expect("home issuer approves enrollment");
+    server.abort();
+
+    let delegated = router.route("qwen4-35b", false).await;
+    assert!(
+        matches!(delegated.via, RouteVia::Peer { peer_id } if peer_id == home_peer),
+        "expected WAN delegation to home peer {home_peer}, got {:?}",
+        delegated.via
+    );
+
+    // Back on the home LAN, the local helper plan is used again.
+    cluster.set_helper_rtt_ms(0, Some(1));
+    let lan = router.route("qwen4-35b", false).await;
+    assert!(
+        matches!(lan.via, RouteVia::TrustedCircleSharded),
+        "on LAN (1ms), should run local sharded instead of delegating; got {:?}",
+        lan.via
+    );
 }
