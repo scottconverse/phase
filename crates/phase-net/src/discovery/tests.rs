@@ -787,6 +787,128 @@ async fn peer_connect_handler_fires_after_identify_registers_peer() {
     );
 }
 
+fn identify_received_event(
+    peer_id: PeerId,
+    connection_id: ConnectionId,
+    key: &libp2p::identity::PublicKey,
+) -> identify::Event {
+    identify::Event::Received {
+        peer_id,
+        connection_id,
+        info: identify::Info {
+            public_key: key.clone(),
+            protocol_version: String::new(),
+            agent_version: String::new(),
+            listen_addrs: vec!["/ip4/8.8.8.8/tcp/443".parse().unwrap()],
+            protocols: Vec::new(),
+            observed_addr: "/ip4/127.0.0.1/tcp/1234".parse().unwrap(),
+            signed_peer_record: None,
+        },
+    }
+}
+
+fn close_driver_connection(driver: &mut Driver, peer_id: PeerId, connection_id: ConnectionId) {
+    futures::executor::block_on(driver.handle_swarm_event(SwarmEvent::ConnectionClosed {
+        peer_id,
+        connection_id,
+        endpoint: libp2p::core::ConnectedPoint::Listener {
+            local_addr: "/ip4/127.0.0.1/tcp/4001".parse().unwrap(),
+            send_back_addr: "/ip4/127.0.0.1/tcp/4002".parse().unwrap(),
+        },
+        num_established: 0,
+        cause: None,
+    }));
+}
+
+#[tokio::test]
+async fn peer_connect_handler_fires_only_once_per_connection() {
+    let discovery = Discovery::new(DiscoveryConfig::default()).expect("discovery");
+    let key = Keypair::generate_ed25519().public();
+    let peer = key.to_peer_id();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<PeerId>::new()));
+    let seen_for_handler = seen.clone();
+    discovery
+        .set_peer_connect_handler(Some(Arc::new(move |peer| {
+            seen_for_handler.lock().unwrap().push(peer);
+        })))
+        .expect("install handler");
+    let connection_id = ConnectionId::new_unchecked(1);
+
+    inspect_kademlia(&discovery, move |driver| {
+        driver.handle_identify_event(identify_received_event(peer, connection_id, &key));
+        // libp2p-identify re-sends Identify on an interval and on pushes.
+        // A second Identify on the same connection must not re-fire.
+        driver.handle_identify_event(identify_received_event(peer, connection_id, &key));
+    })
+    .await;
+
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![peer],
+        "repeated Identify on the same connection must notify only once"
+    );
+}
+
+#[tokio::test]
+async fn peer_connect_handler_fires_again_after_last_connection_closes() {
+    let discovery = Discovery::new(DiscoveryConfig::default()).expect("discovery");
+    let key = Keypair::generate_ed25519().public();
+    let peer = key.to_peer_id();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<PeerId>::new()));
+    let seen_for_handler = seen.clone();
+    discovery
+        .set_peer_connect_handler(Some(Arc::new(move |peer| {
+            seen_for_handler.lock().unwrap().push(peer);
+        })))
+        .expect("install handler");
+    let first = ConnectionId::new_unchecked(1);
+    let second = ConnectionId::new_unchecked(2);
+    let third = ConnectionId::new_unchecked(3);
+
+    inspect_kademlia(&discovery, move |driver| {
+        driver.connection_paths.insert(
+            first,
+            ReachabilityConnection {
+                peer_id: peer,
+                path: ReachabilityPath::Direct,
+            },
+        );
+        driver.handle_identify_event(identify_received_event(peer, first, &key));
+
+        // A second connection to the same peer identifies: still no re-fire.
+        driver.connection_paths.insert(
+            second,
+            ReachabilityConnection {
+                peer_id: peer,
+                path: ReachabilityPath::Direct,
+            },
+        );
+        driver.handle_identify_event(identify_received_event(peer, second, &key));
+
+        // Closing one of two connections must not clear the notified peer.
+        close_driver_connection(driver, peer, first);
+        driver.handle_identify_event(identify_received_event(peer, second, &key));
+
+        // Closing the last connection clears it, so a reconnect notifies again.
+        close_driver_connection(driver, peer, second);
+        driver.connection_paths.insert(
+            third,
+            ReachabilityConnection {
+                peer_id: peer,
+                path: ReachabilityPath::Direct,
+            },
+        );
+        driver.handle_identify_event(identify_received_event(peer, third, &key));
+    })
+    .await;
+
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![peer, peer],
+        "the first connection and a reconnect notify once each; repeated Identifies and a non-last close do not"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rendezvous_loopback_registers_and_discovers_signed_peer_record() {
     let _loopback_test = acquire_loopback_test_gate().await;
