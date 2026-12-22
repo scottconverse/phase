@@ -1571,12 +1571,17 @@ pub enum PublicTextPlacement {
 
 type PublicTextPlacementProvider = Arc<dyn Fn(&str) -> PublicTextPlacement + Send + Sync>;
 
-/// Bridges phase-net connection events to the registry's immediate
+/// Bridges phase-net identify events to the registry's immediate
 /// re-announcement. Only an authorized peer (enrolled or operator-approved)
 /// triggers a pass; the registry performs the once-per-interval limiting.
+///
+/// Holds a [`std::sync::Weak`] reference to the registry so a callback
+/// installed on [`phase_net::discovery::Discovery`] cannot form a strong
+/// reference cycle that prevents [`ModelRegistry::drop`] from running.
 pub struct PeerRepublisher {
-    registry: Arc<ModelRegistry>,
+    registry: std::sync::Weak<ModelRegistry>,
     is_authorized: Arc<dyn Fn(PeerId) -> bool + Send + Sync>,
+    interval: Duration,
 }
 
 impl PeerRepublisher {
@@ -1585,7 +1590,8 @@ impl PeerRepublisher {
         is_authorized: Arc<dyn Fn(PeerId) -> bool + Send + Sync>,
     ) -> Self {
         Self {
-            registry,
+            interval: registry.peer_connect_republish_interval,
+            registry: Arc::downgrade(&registry),
             is_authorized,
         }
     }
@@ -1595,18 +1601,78 @@ impl PeerRepublisher {
         if !(self.is_authorized)(peer) {
             return;
         }
-        self.registry.republish_advertisements().await;
+        let Some(registry) = self.registry.upgrade() else {
+            return;
+        };
+        registry.republish_advertisements().await;
     }
 
     /// Synchronous callback suitable for
-    /// [`phase_net::discovery::Discovery::set_peer_connect_handler`]. The
-    /// re-announcement runs on its own task so the swarm driver never waits.
+    /// [`phase_net::discovery::Discovery::set_peer_connect_handler`]. Events
+    /// are queued on a bounded channel to one coalescing worker task, so the
+    /// swarm driver never waits and at most one worker runs per republisher.
+    /// A notification that arrives inside the throttle window arms one
+    /// guaranteed trailing pass at the end of the window.
     pub fn callback(self: &Arc<Self>) -> phase_net::discovery::PeerConnectHandler {
-        let this = Arc::clone(self);
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let weak_registry = self.registry.clone();
+        let is_authorized = Arc::clone(&self.is_authorized);
+        let interval = self.interval;
+        tokio::spawn(async move {
+            peer_republish_worker(weak_registry, is_authorized, interval, rx).await;
+        });
         Arc::new(move |peer| {
-            let this = Arc::clone(&this);
-            tokio::spawn(async move { this.on_peer_connected(peer).await });
+            let _ = tx.try_send(peer);
         })
+    }
+}
+
+async fn peer_republish_worker(
+    registry: std::sync::Weak<ModelRegistry>,
+    is_authorized: Arc<dyn Fn(PeerId) -> bool + Send + Sync>,
+    interval: Duration,
+    mut rx: tokio::sync::mpsc::Receiver<PeerId>,
+) {
+    let mut last_pass: Option<tokio::time::Instant> = None;
+    let mut trailing_armed = false;
+    loop {
+        let deadline =
+            trailing_armed.then(|| last_pass.unwrap_or_else(tokio::time::Instant::now) + interval);
+        let received = match deadline {
+            Some(deadline) => tokio::select! {
+                message = rx.recv() => Some(message),
+                _ = tokio::time::sleep_until(deadline) => None,
+            },
+            None => Some(rx.recv().await),
+        };
+        let Some(peer) = received else {
+            // Trailing pass window ended with at least one pending event.
+            trailing_armed = false;
+            let Some(registry) = registry.upgrade() else {
+                break;
+            };
+            registry.republish_advertisements_now().await;
+            last_pass = Some(tokio::time::Instant::now());
+            continue;
+        };
+        let Some(peer) = peer else {
+            // Callback and its sender were dropped.
+            break;
+        };
+        if !is_authorized(peer) {
+            continue;
+        }
+        let now = tokio::time::Instant::now();
+        if last_pass.is_some_and(|at| now.duration_since(at) < interval) {
+            trailing_armed = true;
+            continue;
+        }
+        let Some(registry) = registry.upgrade() else {
+            break;
+        };
+        registry.republish_advertisements_now().await;
+        last_pass = Some(tokio::time::Instant::now());
+        trailing_armed = false;
     }
 }
 
@@ -2739,6 +2805,14 @@ impl ModelRegistry {
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
+    /// True only when publication is enabled and not permanently locked off.
+    fn dht_publish_permitted(&self) -> bool {
+        !self
+            .dht_publish_locked_off
+            .load(std::sync::atomic::Ordering::Acquire)
+            && self.dht_publish_enabled()
+    }
+
     /// Restrict DHT publication strictly to the given model aliases (or pass
     /// `None` to allow all loaded/installed models when publication is enabled).
     pub fn set_dht_allowed_models(&self, allowed_models: Option<&[String]>) {
@@ -2953,6 +3027,9 @@ impl ModelRegistry {
     /// regardless of how many peers connect. Concurrent callers that arrive
     /// inside the window return immediately.
     pub async fn republish_advertisements(&self) {
+        if !self.dht_publish_permitted() || !self.has_active_publications().await {
+            return;
+        }
         let now = tokio::time::Instant::now();
         {
             let mut last = self.last_peer_connect_republish.lock().await;
@@ -2965,7 +3042,20 @@ impl ModelRegistry {
         self.republish_advertisements_now().await;
     }
 
+    async fn has_active_publications(&self) -> bool {
+        if !self.alias_refresh_tasks.lock().await.is_empty() {
+            return true;
+        }
+        if !self.provider_refresh_tasks.lock().await.is_empty() {
+            return true;
+        }
+        !self.refresh_tasks.lock().await.is_empty()
+    }
+
     async fn republish_advertisements_now(&self) {
+        if !self.dht_publish_permitted() {
+            return;
+        }
         // Aliases currently refreshed on the timer.
         let aliases = self
             .alias_refresh_tasks
@@ -2974,9 +3064,18 @@ impl ModelRegistry {
             .keys()
             .cloned()
             .collect::<Vec<_>>();
-        let installed = self.installed.read().await.clone();
         for alias in aliases {
-            let Some(model) = installed.get(&alias) else {
+            // Re-check the publication gates right before this record is
+            // signed, and never hold a registry map guard across the put.
+            if !self.is_model_dht_publishable(&alias) {
+                continue;
+            }
+            let still_active = self.alias_refresh_tasks.lock().await.contains_key(&alias);
+            if !still_active {
+                continue;
+            }
+            let model = self.installed.read().await.get(&alias).cloned();
+            let Some(model) = model else {
                 continue;
             };
             refresh_signed_alias(
@@ -2992,6 +3091,7 @@ impl ModelRegistry {
         }
 
         // Content-provider records that the operator explicitly opted into.
+        // These serve content and are gated separately from compute ads.
         let provider_cids = self
             .provider_refresh_tasks
             .lock()
@@ -3008,7 +3108,21 @@ impl ModelRegistry {
             }
         };
         for cid in provider_cids {
-            let Some(model) = installed.values().find(|model| model.model_cid == cid) else {
+            if !self.dht_publish_permitted() {
+                break;
+            }
+            let still_active = self.provider_refresh_tasks.lock().await.contains_key(&cid);
+            if !still_active {
+                continue;
+            }
+            let model = self
+                .installed
+                .read()
+                .await
+                .values()
+                .find(|model| model.model_cid == cid)
+                .cloned();
+            let Some(model) = model else {
                 continue;
             };
             refresh_signed_provider(
@@ -3032,18 +3146,29 @@ impl ModelRegistry {
             .keys()
             .copied()
             .collect::<Vec<_>>();
-        let advertised = {
-            let loaded = self.loaded.read().await;
-            advertised_cids
-                .into_iter()
-                .filter_map(|cid| loaded.get(&cid).cloned())
-                .collect::<Vec<_>>()
-        };
-        for caps in advertised {
+        for cid in advertised_cids {
+            if !self.dht_publish_permitted() {
+                break;
+            }
+            let caps = self.loaded.read().await.get(&cid).cloned();
+            let Some(caps) = caps else {
+                continue;
+            };
+            if !self.is_model_dht_publishable(&caps.model_id) {
+                continue;
+            }
+            let still_active = self.refresh_tasks.lock().await.contains_key(&cid);
+            if !still_active {
+                continue;
+            }
             refresh_signed_advertisement(self.transport.as_ref(), &self.identity, &caps).await;
         }
 
-        // Signed catalog entry.
+        // Signed catalog entry, only while publication is still enabled and
+        // at least one advertisement remains active.
+        if !self.dht_publish_permitted() || !self.has_active_publications().await {
+            return;
+        }
         if let Err(error) = publish_model_catalog(
             &self.transport,
             &self.identity,

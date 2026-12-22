@@ -3011,9 +3011,10 @@ impl Discovery {
         Ok(())
     }
 
-    /// Install or clear the callback invoked for every newly established
-    /// connection. The callback runs on the swarm driver task, so it must
-    /// return promptly; do real work on its own task.
+    /// Install or clear the callback invoked for every peer whose Identify
+    /// exchange has been received and registered with Kademlia. The callback
+    /// runs on the swarm driver task, so it must return promptly; do real work
+    /// on its own task.
     pub fn set_peer_connect_handler(&self, handler: Option<PeerConnectHandler>) -> Result<()> {
         let mut slot = self
             .peer_connect_handler
@@ -5948,14 +5949,6 @@ impl Driver {
                 self.connection_paths
                     .insert(connection_id, ReachabilityConnection { peer_id, path });
                 info!(%peer_id, ?path, "Connected to peer");
-                let peer_connect = self
-                    .peer_connect_handler
-                    .read()
-                    .ok()
-                    .and_then(|slot| slot.as_ref().cloned());
-                if let Some(handler) = peer_connect {
-                    handler(peer_id);
-                }
                 if !endpoint.is_relayed() {
                     self.finish_relay_listens(peer_id, None);
                 }
@@ -6089,6 +6082,16 @@ impl Driver {
                     }
                     self.add_kademlia_address(peer_id, &address);
                     self.swarm.add_peer_address(peer_id, address);
+                }
+                // Notify only after Identify has registered the peer's
+                // addresses with Kademlia, so a republish pass can reach it.
+                let peer_connect = self
+                    .peer_connect_handler
+                    .read()
+                    .ok()
+                    .and_then(|slot| slot.as_ref().cloned());
+                if let Some(handler) = peer_connect {
+                    handler(peer_id);
                 }
             }
             identify::Event::Error { peer_id, error, .. } => {
