@@ -4195,6 +4195,34 @@ mod tests {
     }
 
     #[test]
+    fn resolve_llama_server_for_probe_honors_explicit_runtime_dir() {
+        let dir = TempDir::new().unwrap();
+        let runtime_root = dir.path().join("runtime");
+        let managed = runtime_root.join(format!("{PINNED_LLAMA_CPP_TAG}-windows-x86_64-vulkan"));
+        fs::create_dir_all(&managed).unwrap();
+        let binary = managed.join(llama_server_exe_name());
+        fs::write(&binary, b"placeholder").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let cfg = NodeConfig::default();
+        assert_eq!(
+            resolve_llama_server_for_probe(&cfg, Some(&runtime_root)),
+            Some(binary.canonicalize().unwrap()),
+            "probe lookup must use probe_system_in's explicit runtime_dir, not the global dir"
+        );
+        // A relative configured path is never used for the probe.
+        let mut relative = NodeConfig::default();
+        relative.llama_server_binary = Some(PathBuf::from("llama-server"));
+        assert_eq!(
+            resolve_llama_server_for_probe(&relative, Some(&runtime_root)),
+            Some(binary.canonicalize().unwrap())
+        );
+    }
+
+    #[test]
     fn run_command_with_timeout_captures_success_and_rejects_failure() {
         #[cfg(windows)]
         let (mut ok, mut fail) = (
