@@ -350,39 +350,75 @@ pub(crate) fn is_busy_dispatch_error(error: &RouterError) -> bool {
     }
 }
 
-/// Relay failures that happen while opening the stream or before its first
-/// frame arrives. Nothing has been streamed to the caller yet, so under load
-/// these are transient and the caller may retry. Matched by the exact strings
-/// `phase-net`/this module produce; a failure after the first frame is never
-/// in this set.
-fn is_transient_relay_open_error(error: &RouterError) -> bool {
-    const TRANSIENT_OPEN: [&str; 3] = [
-        "open live relay",
-        "write live relay open envelope",
-        "read live relay frame length",
-    ];
+/// Relay failures that are definitive refusals decided by operator policy or
+/// submitter authorization. Ranked above transport failures during failover
+/// so an offline peer cannot hide them.
+fn is_policy_or_auth_refusal(error: &RouterError) -> bool {
     match error {
-        RouterError::Relay(reason) => TRANSIENT_OPEN.iter().any(|needle| reason.contains(needle)),
+        RouterError::Refused { .. } => true,
+        RouterError::Relay(reason) => {
+            let Some(refusal) = reason.strip_prefix("peer refused: ") else {
+                return false;
+            };
+            refusal.starts_with(POLICY_REFUSAL_PREFIX) || refusal.contains("not authorized")
+        }
         _ => false,
     }
 }
 
 /// Pick the error to surface after every peer attempt failed before any
-/// output: a busy refusal wins (the caller retries on `503`); if every
-/// attempt failed only in the transient pre-frame window, report busy too;
-/// otherwise keep the first error unchanged.
+/// output. Rank: busy (the caller retries on `503`), then a policy or
+/// authorization refusal, then any other failure. Among equals the first
+/// attempt's error is kept.
 fn select_failover_error(errors: Vec<RouterError>) -> RouterError {
-    if let Some(index) = errors.iter().position(is_busy_dispatch_error) {
-        return errors.into_iter().nth(index).expect("index in range");
+    errors
+        .into_iter()
+        .min_by_key(|error| {
+            if is_busy_dispatch_error(error) {
+                0u8
+            } else if is_policy_or_auth_refusal(error) {
+                1
+            } else {
+                2
+            }
+        })
+        .expect("first error present")
+}
+
+/// Maximum characters kept for one attempt summary in the aggregated
+/// failover log line.
+const FAILOVER_LOG_REASON_MAX_CHARS: usize = 120;
+
+/// One attempt's error reduced to a log-safe, bounded summary. A remote peer
+/// controls the `Rejected` reason text, so that text is never logged raw:
+/// known refusal categories become fixed labels, and any other error text
+/// has control characters removed, whitespace collapsed, and length capped.
+fn failover_log_summary(error: &RouterError) -> String {
+    if is_busy_dispatch_error(error) {
+        return "busy".to_string();
     }
-    if !errors.is_empty() && errors.iter().all(is_transient_relay_open_error) {
-        let reasons: Vec<String> = errors.iter().map(ToString::to_string).collect();
-        return RouterError::Relay(format!(
-            "peer refused: busy: every peer relay failed before the first frame ({})",
-            reasons.join("; ")
-        ));
+    if is_policy_or_auth_refusal(error) {
+        return "refused: policy or authorization".to_string();
     }
-    errors.into_iter().next().expect("first error present")
+    if matches!(error, RouterError::Relay(reason) if reason.starts_with("peer refused: ")) {
+        return "peer refused (other)".to_string();
+    }
+    let cleaned: String = error
+        .to_string()
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() <= FAILOVER_LOG_REASON_MAX_CHARS {
+        collapsed
+    } else {
+        let mut bounded: String = collapsed
+            .chars()
+            .take(FAILOVER_LOG_REASON_MAX_CHARS)
+            .collect();
+        bounded.push('…');
+        bounded
+    }
 }
 
 impl RouteDecision {
@@ -2042,12 +2078,13 @@ impl Router {
                                 }
                             }
                         }
-                        let reasons: Vec<String> = errors.iter().map(ToString::to_string).collect();
+                        let reasons: Vec<String> =
+                            errors.iter().map(failover_log_summary).collect();
                         let final_error = select_failover_error(errors);
                         warn!(
                             attempts = reasons.len(),
                             reasons = %reasons.join(" | "),
-                            error = %final_error,
+                            error = %failover_log_summary(&final_error),
                             "all peer attempts failed; surfacing the final dispatch error"
                         );
                         Err(final_error)

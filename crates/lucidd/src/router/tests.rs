@@ -4145,6 +4145,54 @@ fn failover_busy_outranks_policy_or_auth_refusal() {
     }
 }
 
+/// The aggregated failover log line never carries raw remote text: refusal
+/// categories become fixed labels, and remaining errors are sanitized
+/// (no control characters) and bounded in length.
+#[test]
+fn failover_log_summary_sanitizes_and_bounds_remote_text() {
+    let busy = RouterError::Relay(format!("peer refused: busy: {}", "x".repeat(500)));
+    assert_eq!(failover_log_summary(&busy), "busy");
+
+    let auth = RouterError::Relay(
+        "peer refused: submitter not authorized or signer does not match delivering PeerId".into(),
+    );
+    assert_eq!(
+        failover_log_summary(&auth),
+        "refused: policy or authorization"
+    );
+
+    let policy = RouterError::Relay("peer refused: policy: secret operator detail".into());
+    assert_eq!(
+        failover_log_summary(&policy),
+        "refused: policy or authorization"
+    );
+
+    let other = RouterError::Relay(format!(
+        "peer refused: {}\n\u{1b}[31mspoof",
+        "remote".repeat(100)
+    ));
+    assert_eq!(failover_log_summary(&other), "peer refused (other)");
+
+    let long = RouterError::Relay(format!("open live relay: {}\n\u{7}tail", "a".repeat(500)));
+    let summary = failover_log_summary(&long);
+    assert!(
+        summary.chars().count() <= FAILOVER_LOG_REASON_MAX_CHARS + 1,
+        "summary must be bounded: {summary}"
+    );
+    assert!(
+        summary.ends_with('…'),
+        "long text must be truncated: {summary}"
+    );
+    assert!(
+        !summary.chars().any(char::is_control),
+        "control characters must be removed: {summary:?}"
+    );
+    assert!(
+        !summary.contains("tail"),
+        "text past the cap must be dropped: {summary}"
+    );
+}
+
 // --- Admission is re-checked after a queue wait --------------------------
 
 /// Drain a relay run to its last frame, which must be a pre-dispatch
