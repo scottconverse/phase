@@ -2056,6 +2056,10 @@ fn parse_llama_list_devices(output: &str) -> Vec<LlamaDevice> {
         }
         let integrated = if backend.eq_ignore_ascii_case("vulkan") {
             uma_flags.get(&index).copied()
+        } else if backend.eq_ignore_ascii_case("cuda") {
+            // CUDA devices are discrete GPUs; there is no integrated CUDA
+            // device on Windows x86_64.
+            Some(false)
         } else {
             None
         };
@@ -4416,6 +4420,7 @@ mod tests {
         assert_eq!(cuda.len(), 1);
         assert_eq!(cuda[0].backend, "CUDA");
         assert_eq!(cuda[0].index, 12);
+        assert_eq!(cuda[0].integrated, Some(false));
     }
 
     #[test]
@@ -5195,7 +5200,7 @@ mod tests {
         drop(guard);
         let logs = String::from_utf8_lossy(&buffer.0.lock().unwrap()).into_owned();
         assert!(
-            logs.contains("WARN") && logs.contains("llama-server --list-devices probe failed"),
+            logs.contains("WARN") && logs.contains("llama-server device probe failed"),
             "{logs}"
         );
         assert!(logs.contains("exited with status 3"), "{logs}");
