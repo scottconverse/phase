@@ -728,6 +728,9 @@ pub struct StarterContext {
     pub content_plane: Option<Arc<ContentPlane>>,
     /// A live llama.cpp worker serves imported GGUFs without a restart.
     pub local_llama_worker: bool,
+    /// True only when the operator passed an explicit manual RPC / tensor
+    /// split CLI flag (same fact the router and worker gate use).
+    pub cli_manual_split: bool,
 }
 
 pub struct StarterModels {
@@ -741,12 +744,20 @@ pub struct StarterModels {
 
 /// Local execution eligibility for a downloaded starter model: the same
 /// `recommended_max_model_bytes` rule as `recommend()`, using the device
-/// capacity the download was started with.
+/// capacity the download was started with. A real operator manual split
+/// (explicit CLI flags, or the live config's cluster + helper + manual
+/// `cluster_tensor_split`) makes the model eligible, matching every other
+/// local-run path.
 fn starter_local_exec(
     capacity: DeviceCapacity,
     spec: &StarterModelSpec,
+    node_cfg: &crate::node_config::NodeConfig,
+    cli_manual_split: bool,
 ) -> crate::registry::LocalExec {
     use crate::registry::LocalExec;
+    if cli_manual_split || node_cfg.manual_rpc_split_configured() {
+        return LocalExec::Eligible;
+    }
     let capacity_bytes = capacity.local_model_bytes;
     if capacity_bytes > 0 && spec.model.size_bytes <= capacity_bytes {
         return LocalExec::Eligible;
@@ -1298,7 +1309,12 @@ impl StarterModels {
             .as_ref()
             .and_then(|plane| plane.local_context_length())
             .unwrap_or(STARTER_CONTEXT_LENGTH);
-        let exec = starter_local_exec(capacity, spec);
+        let exec = starter_local_exec(
+            capacity,
+            spec,
+            &self.ctx.node_config.snapshot(),
+            self.ctx.cli_manual_split,
+        );
         let imported = self
             .ctx
             .registry
@@ -1849,6 +1865,7 @@ mod tests {
             verified_model_dir: verified.clone(),
             content_plane: None,
             local_llama_worker,
+            cli_manual_split: false,
         }));
         Harness {
             _temp: temp,
@@ -2526,9 +2543,83 @@ mod tests {
         assert!(fits_with_manual_split(&hardware, &cfg, true, big));
         let manual_cfg = crate::node_config::NodeConfig {
             cluster_enabled: true,
+            cluster_rpc_peers: vec![phase_net::PeerId::random().to_string()],
             cluster_tensor_split: Some("30,70".to_string()),
             ..Default::default()
         };
         assert!(fits_with_manual_split(&hardware, &manual_cfg, false, big));
+        // Leftover split with the cluster off or no helper is not manual.
+        let leftover_off = crate::node_config::NodeConfig {
+            cluster_enabled: false,
+            cluster_rpc_peers: vec![phase_net::PeerId::random().to_string()],
+            cluster_tensor_split: Some("30,70".to_string()),
+            ..Default::default()
+        };
+        assert!(!fits_with_manual_split(
+            &hardware,
+            &leftover_off,
+            false,
+            big
+        ));
+        let leftover_no_helper = crate::node_config::NodeConfig {
+            cluster_enabled: true,
+            cluster_tensor_split: Some("30,70".to_string()),
+            ..Default::default()
+        };
+        assert!(!fits_with_manual_split(
+            &hardware,
+            &leftover_no_helper,
+            false,
+            big
+        ));
+    }
+
+    /// Item 8(c): the starter hot-import path must honor a real manual split.
+    #[tokio::test]
+    async fn starter_hot_import_honors_a_manual_split() {
+        let h = harness(true);
+        let spec = installed_fake(&h, "fake-starter");
+        let dir = h.artifacts.join(STARTER_DIR_NAME).join(spec.id);
+        h.node_config
+            .update(|cfg| {
+                cfg.cluster_enabled = true;
+                cfg.cluster_rpc_peers = vec![phase_net::PeerId::random().to_string()];
+                cfg.set_cluster_tensor_split(Some("30,70".to_string()));
+                Ok(())
+            })
+            .unwrap();
+        // Capacity 0 ("could not be measured") would normally withhold it,
+        // but the operator's manual split makes it eligible.
+        h.starters
+            .register(spec, &dir, DeviceCapacity::default())
+            .await
+            .unwrap();
+        let cid = spec.model_cid().unwrap();
+        assert!(
+            h.registry.local_exec(&cid).await.is_eligible(),
+            "starter hot-import must honor the live manual split"
+        );
+
+        // Auto slice planning with saved helpers is not a manual split.
+        let h = harness(true);
+        let spec = installed_fake(&h, "fake-starter");
+        let dir = h.artifacts.join(STARTER_DIR_NAME).join(spec.id);
+        h.node_config
+            .update(|cfg| {
+                cfg.cluster_enabled = true;
+                cfg.cluster_auto_split = true;
+                cfg.cluster_rpc_peers = vec![phase_net::PeerId::random().to_string()];
+                Ok(())
+            })
+            .unwrap();
+        h.starters
+            .register(spec, &dir, DeviceCapacity::default())
+            .await
+            .unwrap();
+        let cid = spec.model_cid().unwrap();
+        assert!(
+            !h.registry.local_exec(&cid).await.is_eligible(),
+            "auto slice planning must not make an unmeasured model eligible"
+        );
     }
 }

@@ -4927,6 +4927,7 @@ async fn capability_public_bridge_only_catalog_and_receipt_round_trip() {
             policy: client_policy.clone(),
             node_config: client_config.clone(),
             cached_probe: Default::default(),
+            fit_hardware: Default::default(),
             runtime_lock: Default::default(),
             started_at: TokioInstant::now(),
             shard_stage_bridge_port: None,
@@ -5587,11 +5588,12 @@ impl DhtTransport for RelayDht {
     }
 }
 
-/// A circle peer relaying a job for a loaded model that is not eligible for
-/// plain local execution on this host must be accepted (not rejected as "not
-/// loaded on this peer").
+/// Item 2: inbound relay must check the local-run choke point for both
+/// circle and public peers. A withheld model with no Ready quorum plan is
+/// refused with the plain capacity reason (not "not loaded on this peer"),
+/// while a Ready sharded plan accepts it (Michael's finding 1(ii)).
 #[tokio::test]
-async fn prepare_inbound_relay_accepts_a_withheld_model_for_a_circle_peer() {
+async fn prepare_inbound_relay_accepts_a_withheld_model_only_with_a_ready_plan() {
     use phase_manifest::ManifestBuilder;
     use phase_protocol::{ChatMessage, ChatRole, InferenceJobSpec, SamplingParams};
 
@@ -5655,17 +5657,65 @@ async fn prepare_inbound_relay_accepts_a_withheld_model_for_a_circle_peer() {
         },
         PolicyState::default(),
     ));
-    let context =
-        InboundRelayContext::new(Arc::new(crate::echo::EchoWorker::new()), registry, policy);
+    let bytes = serde_json::to_vec(&manifest).unwrap();
+
+    // No quorum plan: refused with the fit capacity reason, not "not loaded".
+    let context_no_plan = InboundRelayContext::new(
+        Arc::new(crate::echo::EchoWorker::new()),
+        registry.clone(),
+        policy.clone(),
+    );
+    let refused = prepare_inbound_relay(
+        node_identity_peer_id(&client),
+        bytes.clone(),
+        None,
+        &context_no_plan,
+        admit_live_slot,
+    )
+    .await;
+    let reason = match refused {
+        Err(reason) => reason,
+        Ok(_) => panic!("a withheld model with no Ready plan must be refused"),
+    };
+    assert!(
+        !reason.contains("not loaded on this peer"),
+        "refusal must carry the capacity reason: {reason}"
+    );
+    assert!(
+        reason.contains("cannot run on this peer") && reason.contains("short by 10 GiB"),
+        "expected capacity refusal, got: {reason}"
+    );
+
+    // Ready sharded plan: accepted (Michael's finding 1(ii)).
+    let cid_hex = caps.model_cid.to_hex();
+    let cluster = crate::cluster::quorum::test_support::cluster(&cid_hex, 3, &[4, 4]);
+    cluster.poll().await;
+    cluster.poll().await;
+    assert!(matches!(
+        cluster.handle.route_quorum(&cid_hex),
+        crate::cluster::quorum::RouteQuorum::Ready {
+            uses_helpers: true,
+            ..
+        }
+    ));
+    let gate = Arc::new(crate::registry::LocalRunGate::new(
+        registry.clone(),
+        Some(cluster.handle.clone()),
+        None,
+        false,
+    ));
+    let context_ready =
+        InboundRelayContext::new(Arc::new(crate::echo::EchoWorker::new()), registry, policy)
+            .with_local_run_gate(gate);
     let admitted = prepare_inbound_relay(
         node_identity_peer_id(&client),
-        serde_json::to_vec(&manifest).unwrap(),
+        bytes,
         None,
-        &context,
+        &context_ready,
         admit_live_slot,
     )
     .await
-    .expect("a circle peer must be able to relay a loaded model that is not offered alone");
+    .expect("a circle peer must be able to relay a Ready sharded model");
     assert_eq!(admitted.2, "gemma4-26b");
     assert_eq!(admitted.3, PeerTier::TrustedCircle);
 }
@@ -5675,7 +5725,9 @@ async fn prepare_inbound_relay_accepts_a_withheld_model_for_a_circle_peer() {
 #[tokio::test]
 async fn manual_rpc_split_makes_a_withheld_model_runnable() {
     let (_temp, registry, cid) = registry_with_withheld_gguf("gemma4-26b").await;
-    let router = withheld_router(registry).with_local_rpc_offload(true);
+    let router = withheld_router(registry)
+        .with_local_rpc_offload(true)
+        .with_cli_manual_split(true);
     let (decision, returned_cid) = router.route_with_cid("gemma4-26b", false).await;
     assert!(
         matches!(decision.via, RouteVia::TrustedCircleSharded),
@@ -5686,7 +5738,7 @@ async fn manual_rpc_split_makes_a_withheld_model_runnable() {
 }
 
 /// The live node config's manual tensor split counts as the same operator
-/// decision, even when the CLI offload flag was not set.
+/// decision when cluster mode is on and a helper peer is configured.
 #[tokio::test]
 async fn manual_tensor_split_from_live_config_makes_a_withheld_model_runnable() {
     use crate::node_config::{NodeConfig, NodeConfigStore};
@@ -5711,18 +5763,100 @@ async fn manual_tensor_split_from_live_config_makes_a_withheld_model_runnable() 
         identity,
         build_test_discovery(),
     )
+    .with_local_rpc_offload(true)
     .with_public_config(NodeConfigStore::in_memory(NodeConfig {
         cluster_enabled: true,
+        cluster_rpc_peers: vec![PeerId::random().to_string()],
         cluster_tensor_split: Some("30,70".to_string()),
         ..Default::default()
     }));
     let (decision, returned_cid) = router.route_with_cid("gemma4-26b", false).await;
     assert!(
-        matches!(decision.via, RouteVia::Local),
+        matches!(decision.via, RouteVia::TrustedCircleSharded),
         "a manual tensor split in the live config must make the model runnable, got {:?}",
         decision.via
     );
     assert_eq!(returned_cid, Some(cid));
+}
+
+/// Item 1: cluster on + Auto split + one saved helper activates the worker's
+/// RPC offload, but it is automatic slice planning, not an operator manual
+/// split. The fit gate must still hold for a withheld model without a Ready
+/// plan.
+#[tokio::test]
+async fn auto_split_with_a_saved_helper_is_not_a_manual_split() {
+    use crate::node_config::{NodeConfig, NodeConfigStore};
+
+    let (_temp, registry, _cid) = registry_with_withheld_gguf("gemma4-26b").await;
+    let router = withheld_router(registry)
+        .with_local_rpc_offload(true)
+        .with_public_config(NodeConfigStore::in_memory(NodeConfig {
+            cluster_enabled: true,
+            cluster_auto_split: true,
+            cluster_rpc_peers: vec![PeerId::random().to_string()],
+            ..Default::default()
+        }));
+    let (decision, returned_cid) = router.route_with_cid("gemma4-26b", false).await;
+    assert!(
+        matches!(
+            &decision.via,
+            RouteVia::Refused { reason }
+                if reason.contains("no computer in the circle can run model 'gemma4-26b'")
+                    && reason.contains("short by 10 GiB")
+        ),
+        "auto slice planning with saved helpers must not open the gate: {:?}",
+        decision.via
+    );
+    assert!(returned_cid.is_none());
+}
+
+/// Item 1: a leftover `cluster_tensor_split` with the cluster off, or with no
+/// helper peer configured, is configuration residue, not a manual split.
+#[tokio::test]
+async fn leftover_tensor_split_without_cluster_or_helpers_is_not_a_manual_split() {
+    use crate::node_config::{NodeConfig, NodeConfigStore};
+
+    for (label, cfg) in [
+        (
+            "cluster off",
+            NodeConfig {
+                cluster_enabled: false,
+                cluster_rpc_peers: vec![PeerId::random().to_string()],
+                cluster_tensor_split: Some("30,70".to_string()),
+                ..Default::default()
+            },
+        ),
+        (
+            "no helper",
+            NodeConfig {
+                cluster_enabled: true,
+                cluster_rpc_peers: Vec::new(),
+                cluster_tensor_split: Some("30,70".to_string()),
+                ..Default::default()
+            },
+        ),
+    ] {
+        let (_temp, registry, _cid) = registry_with_withheld_gguf("gemma4-26b").await;
+        let router = withheld_router(registry).with_public_config(NodeConfigStore::in_memory(cfg));
+        let (decision, returned_cid) = router.route_with_cid("gemma4-26b", false).await;
+        assert!(
+            !matches!(
+                decision.via,
+                RouteVia::Local | RouteVia::TrustedCircleSharded
+            ),
+            "{label}: leftover split must not open the gate: {:?}",
+            decision.via
+        );
+        assert!(
+            matches!(
+                &decision.via,
+                RouteVia::Refused { reason } if reason.contains("short by 10 GiB")
+            ),
+            "{label}: expected capacity refusal, got {:?}",
+            decision.via
+        );
+        assert!(returned_cid.is_none(), "{label}");
+    }
 }
 
 /// Publish one public-pool offer under `caps`, load it into `registry`'s
@@ -5887,6 +6021,102 @@ async fn public_offer_with_the_installed_cid_is_allowed_for_a_locally_known_alia
     assert!(
         matches!(decision.via, RouteVia::PublicPool { peer_id } if peer_id == public_peer),
         "a matching-CID public offer should still be usable, got {:?}",
+        decision.via
+    );
+    assert_eq!(cid, Some(installed_cid));
+    controller.shutdown().await;
+}
+
+/// Item 3: a virtual alias (`auto`) must not pick a public offer for an
+/// alias that a locally installed model answers unless the public offer has
+/// the exact installed CID (and the user separately enabled public
+/// consumption).
+#[tokio::test]
+async fn virtual_auto_alias_never_picks_a_public_offer_with_different_weights() {
+    let transport = Arc::new(MockDht::default());
+    let (_temp, registry, _installed_cid) =
+        registry_with_withheld_gguf_on_transport("gemma4-26b", transport.clone()).await;
+    let other = sample_caps("gemma4-26b", 42);
+    attach_public_pool_offer(&registry, &transport, other).await;
+    let worker: Arc<dyn DynWorker> = Arc::new(EchoWorker::new());
+    let (router, controller) =
+        public_consuming_router(NodeIdentity::generate(), registry, Some(worker)).await;
+    let ready = router.ready_chat_model("auto", false, false).await;
+    assert!(
+        !matches!(
+            ready.as_ref().map(|ready| &ready.decision.via),
+            Some(RouteVia::PublicPool { .. })
+        ),
+        "auto must not pick a public offer with different weights: {:?}",
+        ready.map(|ready| ready.decision.via)
+    );
+    assert!(
+        ready.is_none(),
+        "auto has no permitted local plan and no matching public offer"
+    );
+    controller.shutdown().await;
+}
+
+/// Baseline: `auto` may use a public offer whose CID matches the locally
+/// installed model when the user enabled public consumption.
+#[tokio::test]
+async fn virtual_auto_alias_may_pick_a_matching_cid_public_offer() {
+    let transport = Arc::new(MockDht::default());
+    let (_temp, registry, installed_cid) =
+        registry_with_withheld_gguf_on_transport("gemma4-26b", transport.clone()).await;
+    let mut same = sample_caps("gemma4-26b", 1);
+    same.model_cid = installed_cid;
+    let public_peer = attach_public_pool_offer(&registry, &transport, same).await;
+    let worker: Arc<dyn DynWorker> = Arc::new(EchoWorker::new());
+    let (router, controller) =
+        public_consuming_router(NodeIdentity::generate(), registry, Some(worker)).await;
+    let ready = router
+        .ready_chat_model("auto", false, false)
+        .await
+        .expect("matching-CID public offer should remain usable for auto");
+    assert!(
+        matches!(ready.decision.via, RouteVia::PublicPool { peer_id } if peer_id == public_peer),
+        "{:?}",
+        ready.decision.via
+    );
+    assert_eq!(ready.caps.model_cid, installed_cid);
+    controller.shutdown().await;
+}
+
+/// Item 3: the explicit public-only route uses the same CID comparison for a
+/// locally known alias, so it never silently resolves to different weights.
+#[tokio::test]
+async fn public_only_route_requires_the_installed_cid_for_a_locally_known_alias() {
+    let transport = Arc::new(MockDht::default());
+    let (_temp, registry, installed_cid) =
+        registry_with_fitting_gguf_on_transport("gemma4-26b", transport.clone()).await;
+    let other = sample_caps("gemma4-26b", 42);
+    attach_public_pool_offer(&registry, &transport, other).await;
+    let (router, controller) =
+        public_consuming_router(NodeIdentity::generate(), registry, None).await;
+    let (decision, cid) = router.route_public_only("gemma4-26b").await;
+    assert!(
+        !matches!(decision.via, RouteVia::PublicPool { .. }),
+        "public-only must not pick different weights for a locally installed alias: {:?}",
+        decision.via
+    );
+    assert_ne!(cid, Some(installed_cid));
+    assert!(cid.is_none());
+    controller.shutdown().await;
+
+    // With the exact installed CID, the explicit public-only route works.
+    let transport = Arc::new(MockDht::default());
+    let (_temp, registry, installed_cid) =
+        registry_with_fitting_gguf_on_transport("gemma4-26b", transport.clone()).await;
+    let mut same = sample_caps("gemma4-26b", 1);
+    same.model_cid = installed_cid;
+    let public_peer = attach_public_pool_offer(&registry, &transport, same).await;
+    let (router, controller) =
+        public_consuming_router(NodeIdentity::generate(), registry, None).await;
+    let (decision, cid) = router.route_public_only("gemma4-26b").await;
+    assert!(
+        matches!(decision.via, RouteVia::PublicPool { peer_id } if peer_id == public_peer),
+        "{:?}",
         decision.via
     );
     assert_eq!(cid, Some(installed_cid));
@@ -6126,4 +6356,210 @@ async fn not_eligible_model_over_wan_delegates_to_an_enrolled_home_peer() {
         "on LAN (1ms), should run local sharded instead of delegating; got {:?}",
         lan.via
     );
+}
+
+/// Round 2: one table-driven walk over every local-run path with a
+/// NotEligible CID and no Ready quorum plan / no real manual split. None may
+/// permit or start a local worker.
+#[tokio::test]
+async fn not_eligible_model_with_no_plan_blocks_every_local_run_path() {
+    use phase_manifest::ManifestBuilder;
+    use phase_protocol::{
+        ChatMessage, ChatRole, EmbeddingJobSpec, InferenceJobSpec, SamplingParams,
+    };
+
+    fn inference_manifest(client: &NodeIdentity, cid_hex: &str) -> SignedManifest<JobSpec> {
+        ManifestBuilder::new(JobSpec::Inference(InferenceJobSpec {
+            model_cid: cid_hex.to_string(),
+            messages: vec![ChatMessage {
+                role: ChatRole::User,
+                content: "hello".into(),
+                images: vec![],
+                tool_calls: vec![],
+                tool_call_id: None,
+                name: None,
+            }],
+            prompt: None,
+            resume_from: None,
+            sampling: SamplingParams::default(),
+            max_tokens: Some(32),
+            stream: true,
+            tools: vec![],
+            tool_choice: None,
+            parallel_tool_calls: None,
+        }))
+        .expires_at(chrono::Utc::now() + chrono::Duration::minutes(5))
+        .sign_with(client)
+        .unwrap()
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let transport = Arc::new(MockDht::default());
+    let (_model_temp, registry, cid) =
+        registry_with_withheld_gguf_on_transport("gemma4-26b", transport).await;
+    let cid_hex = cid.to_hex();
+    let client = NodeIdentity::generate();
+    let manifest = inference_manifest(&client, &cid_hex);
+    let policy = Arc::new(PolicyEngine::new_for_tests(
+        PolicyConfig {
+            authorized_submitters: vec![manifest.signer_pubkey.clone()],
+            ..PolicyConfig::default()
+        },
+        PolicyState::default(),
+    ));
+    let identity = NodeIdentity::generate();
+    let router = Router::new(
+        Some(Arc::new(EchoWorker::new())),
+        registry.clone(),
+        policy.clone(),
+        identity.clone(),
+        build_test_discovery(),
+    );
+
+    // Router selection paths (chat and vision requirements).
+    let chat_route = router.route_with_cid("gemma4-26b", false).await.0.via;
+    let vision_route = router
+        .route_with_capabilities("gemma4-26b", false, false, true)
+        .await
+        .0
+        .via;
+
+    // Dispatch paths: a stale/hand-built Local or Sharded decision must be
+    // refused before the worker sees the job.
+    let local_decision = RouteDecision {
+        local_only: false,
+        via: RouteVia::Local,
+        model_id: "gemma4-26b".to_string(),
+        fallback_peers: Vec::new(),
+        explanation: "test".to_string(),
+    };
+    let sharded_decision = RouteDecision {
+        via: RouteVia::TrustedCircleSharded,
+        ..local_decision.clone()
+    };
+    let local_dispatch = router
+        .execute(&local_decision, manifest.clone())
+        .await
+        .is_ok();
+    let sharded_dispatch = router
+        .execute(&sharded_decision, manifest.clone())
+        .await
+        .is_ok();
+    let embed_manifest = ManifestBuilder::new(JobSpec::Embedding(EmbeddingJobSpec {
+        model_cid: cid_hex.clone(),
+        input: vec!["hello".to_string()],
+    }))
+    .expires_at(chrono::Utc::now() + chrono::Duration::minutes(5))
+    .sign_with(&client)
+    .unwrap();
+    let embedding_dispatch = router
+        .execute(&local_decision, embed_manifest)
+        .await
+        .is_ok();
+
+    // Inbound relay: circle and public tiers.
+    let bytes = serde_json::to_vec(&manifest).unwrap();
+    let circle_context = InboundRelayContext::new(
+        Arc::new(crate::echo::EchoWorker::new()),
+        registry.clone(),
+        policy.clone(),
+    );
+    let relay_circle = prepare_inbound_relay(
+        node_identity_peer_id(&client),
+        bytes.clone(),
+        None,
+        &circle_context,
+        admit_live_slot,
+    )
+    .await
+    .is_ok();
+    let stranger = NodeIdentity::generate();
+    let public_manifest = inference_manifest(&stranger, &cid_hex);
+    let public_policy = Arc::new(PolicyEngine::new_for_tests(
+        PolicyConfig::default(),
+        PolicyState::default(),
+    ));
+    let mut public_context = InboundRelayContext::new(
+        Arc::new(crate::echo::EchoWorker::new()),
+        registry.clone(),
+        public_policy,
+    );
+    public_context.public_config = Some(crate::node_config::NodeConfigStore::in_memory(
+        crate::node_config::NodeConfig {
+            public_donate_enabled: true,
+            approved_provide_models: vec!["gemma4-26b".to_string()],
+            ..Default::default()
+        },
+    ));
+    let relay_public = prepare_inbound_relay(
+        node_identity_peer_id(&stranger),
+        serde_json::to_vec(&public_manifest).unwrap(),
+        None,
+        &public_context,
+        admit_live_slot,
+    )
+    .await
+    .is_ok();
+
+    // Worker activation / keep-warm / inference path (the worker-level choke
+    // point).
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join(format!("{cid_hex}.gguf")), b"GGUF").unwrap();
+    let gate = Arc::new(crate::registry::LocalRunGate::registry_only(
+        registry.clone(),
+    ));
+    let worker = crate::worker_llama::LlamaCppWorker::new(
+        NodeIdentity::generate(),
+        crate::worker_llama::LlamaCppConfig {
+            model_dir: dir.path().to_path_buf(),
+            local_run_gate: Some(gate.clone()),
+            ..Default::default()
+        },
+    );
+    let worker_activate = worker.activate_model(&cid_hex, false, false).await.is_ok();
+    let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+    let worker_keep_warm = worker
+        .activate_model_keep_warm(&cid_hex, cancel_rx)
+        .await
+        .is_ok();
+    let (targets, denied) = crate::worker_llama::keep_warm::permit_keep_warm_targets(
+        &gate,
+        crate::worker_llama::keep_warm::KeepWarmTargets {
+            pins: vec![cid_hex.clone()],
+            model_cids: vec![cid_hex.clone()],
+            hydrate: true,
+        },
+    )
+    .await;
+    let keep_warm_target = !targets.model_cids.is_empty();
+    assert_eq!(denied.len(), 1, "the keep-warm target must be denied");
+
+    let table: Vec<(&str, bool)> = vec![
+        (
+            "router chat route",
+            matches!(chat_route, RouteVia::Local | RouteVia::TrustedCircleSharded),
+        ),
+        (
+            "router vision route",
+            matches!(
+                vision_route,
+                RouteVia::Local | RouteVia::TrustedCircleSharded
+            ),
+        ),
+        ("router local dispatch", local_dispatch),
+        ("router sharded dispatch", sharded_dispatch),
+        ("router embedding dispatch", embedding_dispatch),
+        ("inbound relay circle", relay_circle),
+        ("inbound relay public", relay_public),
+        ("worker activate", worker_activate),
+        ("worker keep-warm load", worker_keep_warm),
+        ("keep-warm target permit", keep_warm_target),
+    ];
+    for (path, started) in table {
+        assert!(
+            !started,
+            "{path} started a local worker for a NotEligible CID with no plan"
+        );
+    }
+    drop(temp);
 }

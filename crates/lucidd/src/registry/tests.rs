@@ -2702,3 +2702,207 @@ async fn withdraw_installed_content_clears_the_recorded_fit_fact() {
         "purging the model must clear its recorded fit fact (CID lookup)"
     );
 }
+
+/// Item 5: re-evaluating facts is idempotent and covers every recorded fact,
+/// not only `Pending`: removing a manual split makes the model NotEligible
+/// again and stops its advertisement; adding a split later makes it Eligible
+/// and advertised again.
+#[tokio::test]
+async fn reevaluate_local_exec_follows_manual_split_removal_and_addition() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Arc::new(ArtifactStore::new(temp.path().join("artifacts")).unwrap());
+    let transport = Arc::new(MockTransport::default());
+    let registry = ModelRegistry::new(NodeIdentity::generate(), transport.clone() as _);
+    let caps = import_gguf_for_fit_test(&registry, store, &temp, "gemma4-26b", true).await;
+    let cid = caps.model_cid;
+    assert!(registry.local_exec(&cid).await.is_eligible());
+    assert!(
+        registry.refresh_tasks.lock().await.contains_key(&cid),
+        "an eligible model is advertised"
+    );
+
+    // Remove the manual split: the recorded Eligible fact must be
+    // re-evaluated to NotEligible and its advertisement stopped.
+    registry
+        .resolve_pending_local_exec(|_size_bytes| LocalExec::NotEligible {
+            reason: FIT_SHORTFALL_REASON.to_string(),
+        })
+        .await;
+    assert!(
+        !registry.local_exec(&cid).await.is_eligible(),
+        "removing the split must make the model NotEligible again"
+    );
+    assert!(
+        registry.unoffered_reason("gemma4-26b").await.is_some(),
+        "the new fit reason must be recorded"
+    );
+    assert!(
+        !registry.refresh_tasks.lock().await.contains_key(&cid),
+        "the withheld model's advertisement must stop"
+    );
+
+    // Add a split later: Eligible again and advertised.
+    let puts_before = transport.put_count_with_prefix(MODEL_KEY_PREFIX);
+    registry
+        .resolve_pending_local_exec(|_size_bytes| LocalExec::Eligible)
+        .await;
+    assert!(registry.local_exec(&cid).await.is_eligible());
+    assert!(
+        registry.refresh_tasks.lock().await.contains_key(&cid),
+        "an eligible model must be advertised again"
+    );
+    assert!(
+        transport.put_count_with_prefix(MODEL_KEY_PREFIX) > puts_before,
+        "adding a split later must republish the advertisement"
+    );
+}
+
+/// Item 8(d): a recorded "capacity could not be measured" (0) fact is covered
+/// by the same re-evaluation.
+#[tokio::test]
+async fn recorded_unmeasured_capacity_fact_is_reevaluated() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Arc::new(ArtifactStore::new(temp.path().join("artifacts")).unwrap());
+    let transport = Arc::new(MockTransport::default());
+    let registry = ModelRegistry::new(NodeIdentity::generate(), transport.clone() as _);
+    let source_root = temp.path().join("source");
+    let verified_root = temp.path().join("artifacts").join("verified-models");
+    std::fs::create_dir_all(&source_root).unwrap();
+    let source_path = source_root.join("gemma4-26b.gguf");
+    std::fs::write(&source_path, b"gguf bytes for unmeasured capacity").unwrap();
+    let caps = registry
+        .import_verified_gguf(
+            store,
+            source_root,
+            source_path,
+            verified_root,
+            "gemma4-26b",
+            4096,
+            1,
+            "llama.cpp",
+            LocalExec::NotEligible {
+                reason:
+                    "it needs about 2 GiB but this computer's memory capacity could not be measured"
+                        .to_string(),
+            },
+        )
+        .await
+        .unwrap();
+    let cid = caps.model_cid;
+    assert!(!registry.local_exec(&cid).await.is_eligible());
+
+    registry
+        .resolve_pending_local_exec(|_size_bytes| LocalExec::Eligible)
+        .await;
+    assert!(
+        registry.local_exec(&cid).await.is_eligible(),
+        "a capacity-0 fact must be re-evaluated once the probe measures capacity"
+    );
+    assert!(registry.refresh_tasks.lock().await.contains_key(&cid));
+}
+
+/// Item 6: a quorum-forced advertisement survives a non-forced re-activation
+/// or re-import of a NotEligible CID.
+#[tokio::test]
+async fn quorum_forced_advertisement_survives_reactivation_and_reimport() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Arc::new(ArtifactStore::new(temp.path().join("artifacts")).unwrap());
+    let transport = Arc::new(MockTransport::default());
+    let registry = ModelRegistry::new(NodeIdentity::generate(), transport.clone() as _);
+    let caps = import_gguf_for_fit_test(&registry, store.clone(), &temp, "gemma4-26b", false).await;
+    let cid = caps.model_cid;
+    registry
+        .set_network_advertisement(&cid, true)
+        .await
+        .unwrap();
+    assert!(registry.refresh_tasks.lock().await.contains_key(&cid));
+
+    // Re-activation path calls non-forced `advertise_loaded`.
+    let puts_before = transport.put_count_with_prefix(MODEL_KEY_PREFIX);
+    let loaded = registry.local_models_async().await;
+    registry.advertise_loaded(loaded[0].clone()).await.unwrap();
+    assert!(
+        registry.refresh_tasks.lock().await.contains_key(&cid),
+        "a non-forced re-activation must not clear a quorum-forced advertisement"
+    );
+    assert!(
+        transport.put_count_with_prefix(MODEL_KEY_PREFIX) > puts_before,
+        "the forced advertisement must stay published"
+    );
+
+    // Re-import path also calls non-forced `advertise_loaded`.
+    let puts_before = transport.put_count_with_prefix(MODEL_KEY_PREFIX);
+    import_gguf_for_fit_test(&registry, store, &temp, "gemma4-26b", false).await;
+    assert!(
+        registry.refresh_tasks.lock().await.contains_key(&cid),
+        "a re-import must not clear a quorum-forced advertisement"
+    );
+    assert!(transport.put_count_with_prefix(MODEL_KEY_PREFIX) > puts_before);
+}
+
+/// Item 6: toggling DHT providing off and back on keeps a quorum-forced
+/// advertisement.
+#[tokio::test]
+async fn quorum_forced_advertisement_survives_providing_toggle() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Arc::new(ArtifactStore::new(temp.path().join("artifacts")).unwrap());
+    let transport = Arc::new(MockTransport::default());
+    let registry = ModelRegistry::new(NodeIdentity::generate(), transport.clone() as _);
+    let caps = import_gguf_for_fit_test(&registry, store, &temp, "gemma4-26b", false).await;
+    let cid = caps.model_cid;
+    registry
+        .set_network_advertisement(&cid, true)
+        .await
+        .unwrap();
+    assert!(registry.refresh_tasks.lock().await.contains_key(&cid));
+
+    registry
+        .sync_network_publication_for_models(false, None)
+        .await
+        .unwrap();
+    assert!(!registry.refresh_tasks.lock().await.contains_key(&cid));
+    let puts_before = transport.put_count_with_prefix(MODEL_KEY_PREFIX);
+    registry
+        .sync_network_publication_for_models(true, None)
+        .await
+        .unwrap();
+    assert!(
+        registry.refresh_tasks.lock().await.contains_key(&cid),
+        "re-enabling providing must restore the quorum-forced advertisement"
+    );
+    assert!(transport.put_count_with_prefix(MODEL_KEY_PREFIX) > puts_before);
+}
+
+/// Item 6: the quorum's own withdrawal clears the forced flag; a later
+/// non-forced advertisement must not resurrect it.
+#[tokio::test]
+async fn quorum_withdrawal_clears_the_forced_advertisement() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Arc::new(ArtifactStore::new(temp.path().join("artifacts")).unwrap());
+    let transport = Arc::new(MockTransport::default());
+    let registry = ModelRegistry::new(NodeIdentity::generate(), transport.clone() as _);
+    let caps = import_gguf_for_fit_test(&registry, store, &temp, "gemma4-26b", false).await;
+    let cid = caps.model_cid;
+    registry
+        .set_network_advertisement(&cid, true)
+        .await
+        .unwrap();
+    assert!(registry.refresh_tasks.lock().await.contains_key(&cid));
+    registry
+        .set_network_advertisement(&cid, false)
+        .await
+        .unwrap();
+    assert!(!registry.refresh_tasks.lock().await.contains_key(&cid));
+
+    let puts_before = transport.put_count_with_prefix(MODEL_KEY_PREFIX);
+    let loaded = registry.local_models_async().await;
+    registry.advertise_loaded(loaded[0].clone()).await.unwrap();
+    assert!(
+        !registry.refresh_tasks.lock().await.contains_key(&cid),
+        "after the quorum's withdrawal a non-forced call must not re-advertise"
+    );
+    assert_eq!(
+        transport.put_count_with_prefix(MODEL_KEY_PREFIX),
+        puts_before
+    );
+}

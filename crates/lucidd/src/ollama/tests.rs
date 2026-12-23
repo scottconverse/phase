@@ -1467,6 +1467,7 @@ async fn test_app_with_bind(
         ))
         .unwrap(),
         cached_probe: Default::default(),
+        fit_hardware: Default::default(),
         runtime_lock: Default::default(),
         started_at: tokio::time::Instant::now(),
         shard_stage_bridge_port: None,
@@ -3425,6 +3426,7 @@ async fn tor_socks5_mode_reports_status_and_blocks_clearnet_downloads_and_provid
         policy,
         node_config,
         cached_probe: Default::default(),
+        fit_hardware: Default::default(),
         runtime_lock: Default::default(),
         started_at: tokio::time::Instant::now(),
         shard_stage_bridge_port: None,
@@ -3574,6 +3576,7 @@ async fn cluster_summary_query_skips_disk_model_scan_and_returns_immediately() {
         policy,
         node_config,
         cached_probe: Default::default(),
+        fit_hardware: Default::default(),
         runtime_lock: Default::default(),
         started_at: tokio::time::Instant::now(),
         shard_stage_bridge_port: None,
@@ -3852,6 +3855,7 @@ async fn circle_peers_exposed_in_peers_cluster_and_metadata_only_telemetry() {
         policy,
         node_config,
         cached_probe: Default::default(),
+        fit_hardware: Default::default(),
         runtime_lock: Default::default(),
         started_at: tokio::time::Instant::now(),
         shard_stage_bridge_port: None,
@@ -4034,6 +4038,7 @@ async fn make_wasm_test_app(
         policy: policy.clone(),
         node_config,
         cached_probe: Default::default(),
+        fit_hardware: Default::default(),
         runtime_lock: Default::default(),
         started_at: tokio::time::Instant::now(),
         shard_stage_bridge_port: None,
@@ -4901,6 +4906,7 @@ async fn public_pool_catalog_excludes_private_dht_models_and_preserves_public_po
         policy,
         node_config,
         cached_probe: Default::default(),
+        fit_hardware: Default::default(),
         runtime_lock: Default::default(),
         started_at: tokio::time::Instant::now(),
         shard_stage_bridge_port: None,
@@ -6340,6 +6346,7 @@ async fn models_api_reports_a_ready_sharded_withheld_model_available_locally() {
         policy,
         node_config,
         cached_probe: Default::default(),
+        fit_hardware: Default::default(),
         runtime_lock: Default::default(),
         started_at: tokio::time::Instant::now(),
         shard_stage_bridge_port: None,
@@ -6359,4 +6366,119 @@ async fn models_api_reports_a_ready_sharded_withheld_model_available_locally() {
         "a Ready sharded model must be available locally: {entry}"
     );
     assert_eq!(entry["can_request"], true, "{entry}");
+}
+
+/// Item 7: `/api/lucid/models` must not offer a withheld model with no
+/// Ready plan and no serving peer as available locally or requestable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn models_api_hides_a_withheld_model_with_no_plan_and_no_peer() {
+    use crate::registry::DhtTransport;
+    use crate::{ModelRegistry, PhaseNetDhtTransport, PolicyEngine};
+    use phase_net::{Discovery, DiscoveryConfig, ReachabilityConfig};
+
+    let temp = tempfile::tempdir().unwrap();
+    let identity = NodeIdentity::generate();
+    let discovery = Arc::new(
+        Discovery::new_with_reachability(
+            DiscoveryConfig {
+                identity: Some(identity.clone()),
+                ..DiscoveryConfig::default()
+            },
+            ReachabilityConfig {
+                outbound_only: true,
+                ..ReachabilityConfig::default()
+            },
+        )
+        .unwrap(),
+    );
+    let transport: Arc<dyn DhtTransport> = Arc::new(PhaseNetDhtTransport::new(discovery.clone()));
+    let registry = Arc::new(ModelRegistry::new(identity.clone(), transport.clone()));
+    let source_root = temp.path().join("source");
+    let artifact_root = temp.path().join("artifacts");
+    let verified_model_dir = artifact_root.join("verified-models");
+    std::fs::create_dir_all(&source_root).unwrap();
+    let source_path = source_root.join("gemma4-26b.gguf");
+    std::fs::write(&source_path, b"withheld model bytes for the models API").unwrap();
+    let store = Arc::new(phase_artifact_server::ArtifactStore::new(artifact_root).unwrap());
+    let caps = registry
+        .import_verified_gguf(
+            store,
+            source_root,
+            source_path,
+            verified_model_dir.clone(),
+            "gemma4-26b",
+            8192,
+            1,
+            "llama.cpp",
+            crate::registry::LocalExec::NotEligible {
+                reason: "it needs about 20 GiB but this computer is short by 10 GiB".to_string(),
+            },
+        )
+        .await
+        .unwrap();
+    let cid_hex = caps.model_cid.to_hex();
+
+    let policy = Arc::new(
+        PolicyEngine::load_or_default(Some(temp.path().join("policy.toml")))
+            .await
+            .unwrap(),
+    );
+    let token_path = temp.path().join("control.token");
+    let consumer = crate::consumer::ConsumerControl::open(
+        identity.clone(),
+        transport,
+        policy.clone(),
+        temp.path().join("grants.json"),
+        token_path.clone(),
+    )
+    .unwrap();
+    let token = std::fs::read_to_string(&token_path)
+        .unwrap()
+        .trim()
+        .to_string();
+    let node_config =
+        crate::node_config::NodeConfigStore::load_or_default(Some(temp.path().join("node.toml")))
+            .unwrap();
+    let state = AppState {
+        router: Arc::new(LucidRouter::new(
+            None,
+            registry.clone(),
+            policy.clone(),
+            identity.clone(),
+            discovery.clone(),
+        )),
+        client_identity: identity,
+        registry,
+        model_dir: None,
+        artifact_store: None,
+        verified_model_dir: Some(verified_model_dir),
+        content_plane: None,
+        consumer,
+        discovery,
+        policy,
+        node_config,
+        cached_probe: Default::default(),
+        fit_hardware: Default::default(),
+        runtime_lock: Default::default(),
+        started_at: tokio::time::Instant::now(),
+        shard_stage_bridge_port: None,
+        tor_socks5_proxy: None,
+    };
+    let app = router(state, false);
+    let response =
+        send_with_bearer(&app, Method::GET, "/api/lucid/models", Some(&token), None).await;
+    assert_eq!(response.status, StatusCode::OK);
+    let body = response.json();
+    let entry = body["models"]
+        .as_array()
+        .and_then(|models| models.iter().find(|m| m["cid"] == cid_hex))
+        .unwrap_or_else(|| panic!("withheld model missing from /api/lucid/models: {body}"));
+    assert_eq!(
+        entry["available_locally"], false,
+        "a withheld model with no plan must not be available locally: {entry}"
+    );
+    assert_eq!(
+        entry["can_request"], false,
+        "a withheld model with no plan and no serving peer must not be requestable: {entry}"
+    );
 }

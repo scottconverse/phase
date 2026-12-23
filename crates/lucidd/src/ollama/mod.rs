@@ -431,6 +431,10 @@ pub struct AppState {
     pub policy: Arc<crate::policy::PolicyEngine>,
     pub node_config: Arc<crate::node_config::NodeConfigStore>,
     pub cached_probe: Arc<tokio::sync::RwLock<Option<crate::runtime_manager::SystemProbe>>>,
+    /// Hardware capacity read by the content-plane fit gate. Kept in step
+    /// with `cached_probe` on every probe refresh so pull eligibility never
+    /// uses stale hardware.
+    pub fit_hardware: Arc<std::sync::RwLock<Option<crate::runtime_manager::HardwareCapability>>>,
     pub runtime_lock: Arc<tokio::sync::Mutex<()>>,
     pub started_at: tokio::time::Instant,
     /// Optional loopback port for the Tier-1 Trusted-Circle `ShardWorker` stage
@@ -1393,6 +1397,7 @@ fn build_router(
                 verified_model_dir: verified_model_dir.clone(),
                 content_plane: state.content_plane.clone(),
                 local_llama_worker: state.model_dir.is_some(),
+                cli_manual_split: state.router.cli_manual_split_configured(),
             }),
         )),
         _ => None,
@@ -3338,8 +3343,15 @@ async fn handle_control_telemetry(
     )
 }
 
+fn publish_fit_hardware(state: &AppState, hardware: &crate::runtime_manager::HardwareCapability) {
+    if let Ok(mut slot) = state.fit_hardware.write() {
+        *slot = Some(hardware.clone());
+    }
+}
+
 async fn current_or_fresh_probe(state: &AppState) -> crate::runtime_manager::SystemProbe {
     if let Some(existing) = state.cached_probe.read().await.clone() {
+        publish_fit_hardware(state, &existing.hardware);
         let cfg = state.node_config.snapshot();
         let mut copy = existing;
         copy.onboarding_completed = cfg.onboarding_completed;
@@ -3349,7 +3361,7 @@ async fn current_or_fresh_probe(state: &AppState) -> crate::runtime_manager::Sys
     let cfg = state.node_config.snapshot();
     let probe = crate::runtime_manager::probe_system(&cfg).await;
     *state.cached_probe.write().await = Some(probe.clone());
-    reevaluate_pending_local_exec(state).await;
+    reevaluate_all_local_exec(state).await;
     probe
 }
 
@@ -3368,27 +3380,24 @@ async fn local_exec_for_path(
 async fn local_exec_for_size(state: &AppState, size_bytes: u64) -> crate::registry::LocalExec {
     let probe = current_or_fresh_probe(state).await;
     let cfg = state.node_config.snapshot();
-    let manual_split = state.router.local_worker_uses_rpc_offload();
+    let manual_split = state.router.cli_manual_split_configured();
     local_model_exec(&probe.hardware, &cfg, manual_split, size_bytes)
 }
 
-/// Re-evaluate models whose fit check was pending when the hardware probe
-/// lands, using the cached probe and the live node config.
-async fn reevaluate_pending_local_exec(state: &AppState) {
-    let Some(hardware) = state
-        .cached_probe
-        .read()
-        .await
-        .as_ref()
-        .map(|probe| probe.hardware.clone())
-    else {
+/// Re-evaluate every locally recorded fit fact against the cached hardware
+/// probe and the live node config. Called from every probe refresh and from
+/// the settings update hook so a fact never goes stale.
+async fn reevaluate_all_local_exec(state: &AppState) {
+    let Some(probe) = state.cached_probe.read().await.clone() else {
         return;
     };
-    let manual_split = state.router.local_worker_uses_rpc_offload();
+    publish_fit_hardware(state, &probe.hardware);
+    let hardware = probe.hardware;
+    let manual_split = state.router.cli_manual_split_configured();
     let store = state.node_config.clone();
     state
         .registry
-        .resolve_pending_local_exec(|size_bytes| {
+        .reevaluate_local_exec(|size_bytes| {
             let cfg = store.snapshot();
             local_model_exec(&hardware, &cfg, manual_split, size_bytes)
         })
@@ -3413,7 +3422,7 @@ async fn handle_control_probe_refresh(
     let cfg = state.node_config.snapshot();
     let probe = crate::runtime_manager::probe_system(&cfg).await;
     *state.cached_probe.write().await = Some(probe.clone());
-    reevaluate_pending_local_exec(&state).await;
+    reevaluate_all_local_exec(&state).await;
     control_response(StatusCode::OK, serde_json::json!(probe))
 }
 
@@ -3443,11 +3452,7 @@ pub fn local_model_exec(
     size_bytes: u64,
 ) -> crate::registry::LocalExec {
     use crate::registry::LocalExec;
-    let manual_split = cli_manual_split
-        || matches!(
-            node_cfg.cluster_split_mode(),
-            crate::node_config::ClusterSplitMode::Manual(_)
-        );
+    let manual_split = cli_manual_split || node_cfg.manual_rpc_split_configured();
     if manual_split {
         return LocalExec::Eligible;
     }
@@ -3655,9 +3660,18 @@ async fn handle_control_models(State(state): State<AppState>, headers: HeaderMap
             .find(|r| r.caps.model_cid == m.model_cid)
             .map(|r| r.providers.iter().filter(|p| is_trusted_circle(p)).count())
             .unwrap_or(0);
-        let is_loaded_locally = loaded.iter().any(|c| c.model_cid == m.model_cid);
+        let locally_permitted = state
+            .router
+            .local_run_permit(&m.model_cid)
+            .await
+            .is_permitted();
         let has_remote_provider = peer_count > 0;
-        let can_request = is_loaded_locally || has_remote_provider;
+        // Report a model as available locally only when the single local-run
+        // choke point permits it (Eligible, Ready quorum plan, or a real
+        // manual split). A withheld model with no plan is offered only when a
+        // trusted-circle peer serves it (`can_request`, not available locally).
+        let available_locally = locally_permitted;
+        let can_request = locally_permitted || has_remote_provider;
         let fallback_fits_local = probe.hardware.recommended_max_model_bytes == 0
             || m.size_bytes <= probe.hardware.recommended_max_model_bytes;
         let fit = evaluate_model_pool_fit(
@@ -3693,7 +3707,7 @@ async fn handle_control_models(State(state): State<AppState>, headers: HeaderMap
             "quantization": serde_json::Value::Null,
             "peer_count": peer_count,
             "on_device": true,
-            "available_locally": is_loaded_locally,
+            "available_locally": available_locally,
             "providing": providing,
             "pinned": node_cfg.is_cluster_model_pinned(&m.model_id)
                 || node_cfg.is_cluster_model_pinned(&cid_hex),
@@ -3736,6 +3750,16 @@ async fn handle_control_models(State(state): State<AppState>, headers: HeaderMap
         } else {
             vec!["text"]
         };
+        let locally_permitted = state
+            .router
+            .local_run_permit(&caps.model_cid)
+            .await
+            .is_permitted();
+        let peer_count = remote
+            .iter()
+            .find(|r| r.caps.model_cid == caps.model_cid)
+            .map(|r| r.providers.iter().filter(|p| is_trusted_circle(p)).count())
+            .unwrap_or(0);
         seen_names.insert(caps.model_id.to_ascii_lowercase());
         entries.push(serde_json::json!({
             "id": caps.model_id,
@@ -3744,13 +3768,13 @@ async fn handle_control_models(State(state): State<AppState>, headers: HeaderMap
             "source": "local",
             "size_bytes": 0,
             "quantization": caps.quantization,
-            "peer_count": 0,
+            "peer_count": peer_count,
             "on_device": true,
-            "available_locally": true,
+            "available_locally": locally_permitted,
             "providing": providing,
             "pinned": node_cfg.is_cluster_model_pinned(&caps.model_id)
                 || node_cfg.is_cluster_model_pinned(&cid_hex),
-            "can_request": true,
+            "can_request": locally_permitted || peer_count > 0,
             "supports_vision": supports_vision,
             "modalities": modalities,
             "fits_local": fit.fits_local,
@@ -4833,6 +4857,7 @@ async fn handle_control_folders(
 
     let probe = crate::runtime_manager::probe_system(&cfg).await;
     *state.cached_probe.write().await = Some(probe.clone());
+    reevaluate_all_local_exec(&state).await;
     control_response(
         StatusCode::OK,
         serde_json::json!({
@@ -5239,6 +5264,11 @@ async fn handle_control_settings(
         {
             tracing::warn!(error = %err, "failed to sync DHT model publication after settings update");
         }
+    }
+    // Fit inputs read by the local-model rule changed (cluster on/off, helper
+    // peers, manual split): re-evaluate every recorded fit fact.
+    if rpc_config_changed {
+        reevaluate_all_local_exec(&state).await;
     }
     control_response(
         StatusCode::OK,
@@ -5945,6 +5975,7 @@ async fn handle_control_runtime_setup(
 
     let refreshed = crate::runtime_manager::probe_system(&updated).await;
     *state.cached_probe.write().await = Some(refreshed.clone());
+    reevaluate_all_local_exec(&state).await;
     control_response(
         StatusCode::OK,
         serde_json::json!({

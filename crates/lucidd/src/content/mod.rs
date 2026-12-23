@@ -1037,6 +1037,26 @@ impl ContentPlane {
         self.registry
             .set_local_exec(installed.model_cid, exec.clone())
             .await;
+        // Pending race: a probe landing between the first check and the write
+        // above can run its single re-evaluation pass before the Pending fact
+        // exists. Re-check now that the fact is recorded; if the probe has
+        // landed, record and use the resolved answer.
+        let exec = if exec.is_pending() {
+            match &self.config.local_gguf_offer {
+                Some(gate) => {
+                    let recheck = gate.check(installed.size_bytes);
+                    if !recheck.is_pending() {
+                        self.registry
+                            .set_local_exec(installed.model_cid, recheck.clone())
+                            .await;
+                    }
+                    recheck
+                }
+                None => exec,
+            }
+        } else {
+            exec
+        };
         if !exec.is_eligible() {
             tracing::info!(
                 model = %installed.model_id,

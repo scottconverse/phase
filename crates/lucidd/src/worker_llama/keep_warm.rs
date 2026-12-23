@@ -193,6 +193,27 @@ pub(super) fn is_keep_warm(inner: &Inner, key: &str) -> bool {
         .contains(key)
 }
 
+/// Filter keep-warm targets through the single local-run choke point.
+/// Returns the permitted targets and the denied `(cid, reason)` pairs; a
+/// denied pin is skipped with a clear reason instead of being retried.
+pub async fn permit_keep_warm_targets(
+    gate: &crate::registry::LocalRunGate,
+    mut targets: KeepWarmTargets,
+) -> (KeepWarmTargets, Vec<(String, String)>) {
+    let mut permitted = Vec::with_capacity(targets.model_cids.len());
+    let mut denied = Vec::new();
+    for cid in &targets.model_cids {
+        match gate.permit_hex(cid).await {
+            crate::registry::LocalRunPermit::Permitted => permitted.push(cid.clone()),
+            crate::registry::LocalRunPermit::Denied { reason } => {
+                denied.push((cid.clone(), reason))
+            }
+        }
+    }
+    targets.model_cids = permitted;
+    (targets, denied)
+}
+
 /// Resolve when `changes` moves; never when absent. A closed channel is
 /// dropped so polling continues on the interval alone.
 pub(super) async fn changed_or_pending(changes: &mut Option<watch::Receiver<u64>>) {
@@ -213,15 +234,26 @@ enum PinnedStatus {
     Unavailable,
     /// Its slice quorum is not ready; quorum updates wake the reconciler.
     NotReady,
+    /// The local-run choke point refuses it right now (does not fit and no
+    /// Ready quorum plan / no real manual split).
+    NotPermitted,
     /// Loading it now would evict or retire another loaded model.
     Blocked,
     /// Missing and loadable.
     Cold,
 }
 
-fn pinned_status(inner: &Inner, cid: &str) -> PinnedStatus {
+async fn pinned_status(inner: &Inner, cid: &str) -> PinnedStatus {
     if resolve_model_path(&inner.config.model_dir, cid).is_err() {
         return PinnedStatus::Unavailable;
+    }
+    if let Some(gate) = &inner.config.local_run_gate {
+        if matches!(
+            gate.permit_model(cid).await,
+            crate::registry::LocalRunPermit::Denied { .. }
+        ) {
+            return PinnedStatus::NotPermitted;
+        }
     }
     let plan = match &inner.config.cluster_quorum {
         Some(quorum) => match quorum.spawn_plan(cid) {
@@ -465,12 +497,15 @@ impl KeepWarmReconciler {
             return TickOutcome::Idle;
         }
         for cid in &targets.model_cids {
-            match pinned_status(&inner, cid) {
+            match pinned_status(&inner, cid).await {
                 PinnedStatus::Warm => {
                     self.backoff.observe_warm(cid, now);
                     continue;
                 }
-                PinnedStatus::Unavailable | PinnedStatus::NotReady | PinnedStatus::Blocked => {
+                PinnedStatus::Unavailable
+                | PinnedStatus::NotReady
+                | PinnedStatus::NotPermitted
+                | PinnedStatus::Blocked => {
                     continue;
                 }
                 PinnedStatus::Cold => {
@@ -1043,5 +1078,111 @@ mod tests {
         backoff.note_warmed(PINNED, t1);
         backoff.observe_warm(PINNED, t1 + KEEP_WARM_STABLE_WINDOW);
         assert_eq!(backoff.failures(PINNED), 0);
+    }
+
+    struct NoDht;
+
+    #[async_trait::async_trait]
+    impl crate::registry::DhtTransport for NoDht {
+        async fn put_record(&self, _key: Vec<u8>, _value: Vec<u8>) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn get_record(&self, _key: Vec<u8>) -> anyhow::Result<Vec<Vec<u8>>> {
+            Ok(Vec::new())
+        }
+    }
+
+    async fn withheld_registry_with_pinned_model() -> Arc<crate::registry::ModelRegistry> {
+        let registry = Arc::new(crate::registry::ModelRegistry::new(
+            NodeIdentity::generate(),
+            Arc::new(NoDht),
+        ));
+        let cid = crate::ModelCid::from_hex(PINNED).unwrap();
+        registry
+            .advertise_loaded(crate::ModelCapabilities::now(
+                "pinned-model",
+                cid,
+                "Q4_K_M",
+                4096,
+                1,
+                "llama.cpp",
+            ))
+            .await
+            .unwrap();
+        registry
+            .set_local_exec(
+                cid,
+                crate::registry::LocalExec::NotEligible {
+                    reason: "it needs about 20 GiB but this computer is short by 10 GiB"
+                        .to_string(),
+                },
+            )
+            .await;
+        registry
+    }
+
+    /// Item 4: keep-warm targets are filtered through the single local-run
+    /// choke point; a withheld pinned model with no Ready plan is skipped
+    /// with the capacity reason and never starts a load.
+    #[tokio::test]
+    async fn keep_warm_skips_a_withheld_pin_without_a_ready_plan() {
+        let registry = withheld_registry_with_pinned_model().await;
+        let gate = Arc::new(crate::registry::LocalRunGate::registry_only(
+            registry.clone(),
+        ));
+        let (permitted, denied) = permit_keep_warm_targets(&gate, targets(&[PINNED], true)).await;
+        assert!(permitted.model_cids.is_empty());
+        assert_eq!(denied.len(), 1);
+        assert!(denied[0].1.contains("short by 10 GiB"), "{:?}", denied);
+
+        let dir = tempfile::tempdir().unwrap();
+        let shared: SharedTargets = Arc::new(std::sync::Mutex::new(targets(&[PINNED], true)));
+        let worker = worker_with_files(&dir, &[PINNED], &shared, |config| {
+            config.local_run_gate = Some(gate.clone());
+        });
+        let mut reconciler = reconciler(&worker);
+        assert_eq!(reconciler.tick(Instant::now()).await, TickOutcome::Idle);
+        assert!(reconciler.in_flight.is_none());
+        assert_eq!(reconciler.backoff.failures(PINNED), 0);
+        let (_tx, rx) = watch::channel(false);
+        let error = worker
+            .activate_model_keep_warm(PINNED, rx)
+            .await
+            .expect_err("a withheld pin must not start a load");
+        assert!(
+            error.to_string().contains("cannot run on this computer"),
+            "{error}"
+        );
+
+        // A real manual split permits the same pin.
+        let manual_gate = Arc::new(crate::registry::LocalRunGate::new(
+            registry.clone(),
+            None,
+            None,
+            true,
+        ));
+        let (permitted, denied) =
+            permit_keep_warm_targets(&manual_gate, targets(&[PINNED], true)).await;
+        assert!(denied.is_empty());
+        assert_eq!(permitted.model_cids, vec![PINNED.to_string()]);
+
+        // A Ready quorum plan permits the same pin.
+        let cluster = crate::cluster::quorum::test_support::cluster(PINNED, 3, &[4, 4]);
+        cluster.poll().await;
+        cluster.poll().await;
+        assert!(matches!(
+            cluster.handle.route_quorum(PINNED),
+            crate::cluster::quorum::RouteQuorum::Ready { .. }
+        ));
+        let quorum_gate = Arc::new(crate::registry::LocalRunGate::new(
+            registry,
+            Some(cluster.handle.clone()),
+            None,
+            false,
+        ));
+        let (permitted, denied) =
+            permit_keep_warm_targets(&quorum_gate, targets(&[PINNED], true)).await;
+        assert!(denied.is_empty());
+        assert_eq!(permitted.model_cids, vec![PINNED.to_string()]);
     }
 }

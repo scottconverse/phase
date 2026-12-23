@@ -1451,12 +1451,165 @@ impl LocalExec {
         matches!(self, Self::Eligible)
     }
 
+    pub fn is_pending(&self) -> bool {
+        matches!(self, Self::Pending)
+    }
+
     pub fn reason(&self) -> Option<&str> {
         match self {
             Self::Eligible => None,
             Self::NotEligible { reason } => Some(reason),
             Self::Pending => Some("the local-model fit check is still running"),
         }
+    }
+}
+
+/// Answer from the single local-run choke point: may THIS computer load and
+/// run the model with content CID `cid` right now?
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LocalRunPermit {
+    Permitted,
+    Denied {
+        /// Plain-language reason the model may not run here now.
+        reason: String,
+    },
+}
+
+impl LocalRunPermit {
+    pub fn is_permitted(&self) -> bool {
+        matches!(self, Self::Permitted)
+    }
+
+    pub fn denial_reason(&self) -> Option<&str> {
+        match self {
+            Self::Permitted => None,
+            Self::Denied { reason } => Some(reason),
+        }
+    }
+}
+
+/// The one choke point every path that can start a local inference worker for
+/// a model must call. It answers:
+///
+/// - the per-CID fit fact is `Eligible`, or
+/// - the operator configured a real manual RPC / tensor split (CLI flags
+///   given explicitly, or `cluster_enabled` + helper peers + a manual
+///   `cluster_tensor_split` in the live node config), or
+/// - the quorum engine has a `Ready` plan for this CID.
+///
+/// `NotEligible` and `Pending` are denied otherwise, with a plain-language
+/// reason (never "not loaded").
+#[derive(Clone)]
+pub struct LocalRunGate {
+    registry: Arc<ModelRegistry>,
+    cluster_quorum: Option<crate::cluster::quorum::QuorumHandle>,
+    node_config: Option<Arc<crate::node_config::NodeConfigStore>>,
+    cli_manual_split: bool,
+}
+
+impl std::fmt::Debug for LocalRunGate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LocalRunGate")
+            .field("cli_manual_split", &self.cli_manual_split)
+            .field("has_cluster_quorum", &self.cluster_quorum.is_some())
+            .field("has_node_config", &self.node_config.is_some())
+            .finish()
+    }
+}
+
+impl LocalRunGate {
+    pub fn new(
+        registry: Arc<ModelRegistry>,
+        cluster_quorum: Option<crate::cluster::quorum::QuorumHandle>,
+        node_config: Option<Arc<crate::node_config::NodeConfigStore>>,
+        cli_manual_split: bool,
+    ) -> Self {
+        Self {
+            registry,
+            cluster_quorum,
+            node_config,
+            cli_manual_split,
+        }
+    }
+
+    /// Fail-closed gate with only the registry fit fact (no quorum, no live
+    /// config, no CLI manual split). `NotEligible` and `Pending` are denied.
+    pub fn registry_only(registry: Arc<ModelRegistry>) -> Self {
+        Self::new(registry, None, None, false)
+    }
+
+    pub fn cli_manual_split(&self) -> bool {
+        self.cli_manual_split
+    }
+
+    /// Whether a real manual split is configured right now.
+    pub fn manual_split_configured(&self) -> bool {
+        self.cli_manual_split
+            || self
+                .node_config
+                .as_ref()
+                .is_some_and(|store| store.snapshot().manual_rpc_split_configured())
+    }
+
+    pub async fn permit(&self, cid: &ModelCid) -> LocalRunPermit {
+        local_run_permit(
+            &self.registry,
+            self.cluster_quorum.as_ref(),
+            self.manual_split_configured(),
+            cid,
+        )
+        .await
+    }
+
+    pub async fn permit_hex(&self, cid_hex: &str) -> LocalRunPermit {
+        match ModelCid::from_hex(cid_hex) {
+            Ok(cid) => self.permit(&cid).await,
+            Err(error) => LocalRunPermit::Denied {
+                reason: format!("invalid model CID '{cid_hex}': {error}"),
+            },
+        }
+    }
+
+    /// Resolve an alias or CID to a local model CID, then ask [`Self::permit`].
+    /// An unknown local model is denied.
+    pub async fn permit_model(&self, model_id: &str) -> LocalRunPermit {
+        if let Ok(cid) = ModelCid::from_hex(model_id) {
+            return self.permit(&cid).await;
+        }
+        match self.registry.local_model_cid(model_id).await {
+            Some(cid) => self.permit(&cid).await,
+            None => LocalRunPermit::Denied {
+                reason: format!("model '{model_id}' is not a known local model"),
+            },
+        }
+    }
+}
+
+/// The choke point function shared by [`LocalRunGate`], the router and the
+/// worker.
+pub async fn local_run_permit(
+    registry: &ModelRegistry,
+    cluster_quorum: Option<&crate::cluster::quorum::QuorumHandle>,
+    manual_split: bool,
+    cid: &ModelCid,
+) -> LocalRunPermit {
+    let exec = registry.local_exec(cid).await;
+    if exec.is_eligible() || manual_split {
+        return LocalRunPermit::Permitted;
+    }
+    if let Some(quorum) = cluster_quorum {
+        if matches!(
+            quorum.route_quorum(&cid.to_hex()),
+            crate::cluster::quorum::RouteQuorum::Ready { .. }
+        ) {
+            return LocalRunPermit::Permitted;
+        }
+    }
+    LocalRunPermit::Denied {
+        reason: exec
+            .reason()
+            .unwrap_or("it does not fit this computer")
+            .to_string(),
     }
 }
 
@@ -1486,6 +1639,13 @@ pub struct ModelRegistry {
     /// exactly like upstream, and only plain local execution is gated.
     /// Absent entries mean [`LocalExec::Eligible`].
     local_exec: Arc<RwLock<HashMap<ModelCid, LocalExec>>>,
+
+    /// CIDs whose DHT advertisement was forced by the quorum engine
+    /// (`set_network_advertisement(cid, true)`). Remembered per CID so a
+    /// non-forced re-import / re-activation or a providing toggle off/on
+    /// cannot clear a quorum-forced advertisement. Only the quorum's own
+    /// withdrawal or a real withdraw/purge removes the entry.
+    forced_advertisements: Arc<Mutex<HashSet<ModelCid>>>,
 
     /// Serializes alias conflict checks with installed-catalog insertion so
     /// concurrent pulls cannot both pass the check and race to rebind a name.
@@ -2446,6 +2606,7 @@ impl ModelRegistry {
             loaded: Arc::new(RwLock::new(HashMap::new())),
             installed: Arc::new(RwLock::new(HashMap::new())),
             local_exec: Arc::new(RwLock::new(HashMap::new())),
+            forced_advertisements: Arc::new(Mutex::new(HashSet::new())),
             install_registration: Arc::new(Mutex::new(())),
             refresh_tasks: Arc::new(Mutex::new(HashMap::new())),
             alias_refresh_tasks: Arc::new(Mutex::new(HashMap::new())),
@@ -2536,6 +2697,7 @@ impl ModelRegistry {
             loaded: Arc::new(RwLock::new(HashMap::new())),
             installed: Arc::new(RwLock::new(HashMap::new())),
             local_exec: Arc::new(RwLock::new(HashMap::new())),
+            forced_advertisements: Arc::new(Mutex::new(HashSet::new())),
             install_registration: Arc::new(Mutex::new(())),
             refresh_tasks: Arc::new(Mutex::new(HashMap::new())),
             alias_refresh_tasks: Arc::new(Mutex::new(HashMap::new())),
@@ -2836,7 +2998,11 @@ impl ModelRegistry {
             );
         }
         let cid = caps.model_cid;
-        let eligible = force_advertise || self.local_exec(&cid).await.is_eligible();
+        if force_advertise {
+            self.forced_advertisements.lock().await.insert(cid);
+        }
+        let forced = self.forced_advertisements.lock().await.contains(&cid);
+        let eligible = forced || self.local_exec(&cid).await.is_eligible();
 
         if !eligible || !self.is_model_dht_publishable(&caps.model_id) {
             {
@@ -2943,6 +3109,9 @@ impl ModelRegistry {
         advertised: bool,
     ) -> Result<()> {
         if advertised {
+            // Remember the quorum's forced choice even while DHT publication
+            // is off, so toggling providing back on re-publishes it.
+            self.forced_advertisements.lock().await.insert(*model_cid);
             if !self.dht_publish_enabled() {
                 return Ok(());
             }
@@ -2961,6 +3130,7 @@ impl ModelRegistry {
                 None => Ok(()),
             }
         } else {
+            self.forced_advertisements.lock().await.remove(model_cid);
             self.stop_model_advertisement(model_cid).await;
             Ok(())
         }
@@ -2989,6 +3159,7 @@ impl ModelRegistry {
             .await
             .values()
             .any(|installed| installed.model_cid == *model_cid);
+        self.forced_advertisements.lock().await.remove(model_cid);
         if !still_installed {
             self.local_exec.write().await.remove(model_cid);
         }
@@ -3074,10 +3245,13 @@ impl ModelRegistry {
 
     /// Reconcile advertisement state with `model_cid`'s current eligibility,
     /// e.g. after a pending fit check is re-evaluated once the hardware probe
-    /// finishes. An eligible loaded model is advertised if it was not yet;
-    /// a withheld model's single-machine advertisement is stopped.
+    /// finishes. An eligible loaded model (or one the quorum forced to be
+    /// advertised) is advertised if it was not yet; a withheld model's
+    /// single-machine advertisement is stopped unless the quorum forced it.
     pub async fn reconcile_local_exec_advertisement(&self, model_cid: &ModelCid) {
-        if self.local_exec(model_cid).await.is_eligible() {
+        let forced = self.forced_advertisements.lock().await.contains(model_cid);
+        let eligible = self.local_exec(model_cid).await.is_eligible();
+        if eligible || forced {
             if !self.dht_publish_enabled() {
                 return;
             }
@@ -3089,7 +3263,12 @@ impl ModelRegistry {
             if let Some(mut caps) = caps {
                 caps.advertised_at = unix_ms_now();
                 caps.valid_until = caps.advertised_at + ADVERTISEMENT_TTL.as_millis() as u64;
-                if let Err(error) = self.advertise_loaded(caps).await {
+                let result = if forced {
+                    self.advertise_loaded_forced(caps).await
+                } else {
+                    self.advertise_loaded(caps).await
+                };
+                if let Err(error) = result {
                     warn!(
                         cid = %model_cid.to_hex(),
                         %error,
@@ -3102,33 +3281,36 @@ impl ModelRegistry {
         }
     }
 
-    /// Re-evaluate every locally installed model whose fit check was still
-    /// pending (for example a pull during the startup hardware probe) with
-    /// `decide(size_bytes)`. Eligible results are advertised at once.
-    pub async fn resolve_pending_local_exec(
+    /// Re-evaluate the fit fact for EVERY locally installed model with
+    /// `decide(size_bytes)` and reconcile its advertisement. Idempotent and
+    /// safe to call again whenever an input changes: the hardware probe
+    /// (including a recorded capacity of 0, "could not be measured") or the
+    /// live node config (manual split, cluster on/off, helper peers).
+    pub async fn reevaluate_local_exec(
         &self,
         mut decide: impl FnMut(u64) -> LocalExec,
     ) -> Vec<ModelCid> {
-        let pending: Vec<InstalledModel> = {
-            let installed = self.installed.read().await;
-            let exec = self.local_exec.read().await;
-            installed
-                .values()
-                .filter(|model| matches!(exec.get(&model.model_cid), Some(LocalExec::Pending)))
-                .cloned()
-                .collect()
-        };
-        let mut resolved = Vec::with_capacity(pending.len());
-        for model in pending {
+        let installed: Vec<InstalledModel> =
+            self.installed.read().await.values().cloned().collect();
+        let mut evaluated = Vec::with_capacity(installed.len());
+        for model in installed {
             let exec = decide(model.size_bytes);
-            self.set_local_exec(model.model_cid, exec.clone()).await;
-            resolved.push(model.model_cid);
-            if exec.is_eligible() {
-                self.reconcile_local_exec_advertisement(&model.model_cid)
-                    .await;
-            }
+            self.set_local_exec(model.model_cid, exec).await;
+            evaluated.push(model.model_cid);
+            self.reconcile_local_exec_advertisement(&model.model_cid)
+                .await;
         }
-        resolved
+        evaluated
+    }
+
+    /// Backwards-compatible name for [`Self::reevaluate_local_exec`]: it no
+    /// longer stops at `Pending` entries, so a fact recorded after a probe
+    /// pass (or a capacity of 0) is still re-evaluated.
+    pub async fn resolve_pending_local_exec(
+        &self,
+        decide: impl FnMut(u64) -> LocalExec,
+    ) -> Vec<ModelCid> {
+        self.reevaluate_local_exec(decide).await
     }
 
     /// Resolve `model_id` (alias, `:latest` alias or CID) to the CID of a
@@ -3898,6 +4080,7 @@ impl ModelRegistry {
             let still_loaded = self.loaded.read().await.contains_key(&cid);
             if !still_installed && !still_loaded {
                 self.local_exec.write().await.remove(&cid);
+                self.forced_advertisements.lock().await.remove(&cid);
             }
         }
         Ok(removed)

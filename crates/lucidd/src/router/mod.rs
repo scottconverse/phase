@@ -506,6 +506,10 @@ pub struct Router {
     public_config: Option<Arc<crate::node_config::NodeConfigStore>>,
     public_transport: Option<Arc<EphemeralPublicTransport>>,
     local_worker_uses_rpc_offload: bool,
+    /// True only when the operator passed an explicit RPC / tensor-split CLI
+    /// flag (`--llama-rpc-servers`, `--llama-rpc-peers`,
+    /// `--llama-tensor-split`). Persisted auto-planning peers do not count.
+    cli_manual_split: bool,
     resident_models: ResidentModels,
     redundant_config: RedundantVerificationConfig,
     redundant_gate: Arc<Semaphore>,
@@ -656,6 +660,7 @@ impl Router {
             public_config: None,
             public_transport: None,
             local_worker_uses_rpc_offload: false,
+            cli_manual_split: false,
             resident_models: ResidentModels::none(),
             redundant_config: RedundantVerificationConfig::default(),
             redundant_gate: Arc::new(Semaphore::new(1)),
@@ -849,10 +854,20 @@ impl Router {
         }
         let remote_alias = normalize_model_alias(model_id).unwrap_or_else(|_| model_id.to_string());
         let authorized_issuers = self.authorized_issuers();
-        let offers = self
+        let mut offers = self
             .registry
             .find_public_pool_peers_by_model_id(&remote_alias)
             .await;
+        // Same CID comparison as the ordinary route: a public offer for an
+        // alias answered by a locally installed model must carry the exact
+        // installed CID, even on the explicit public-only route, so it never
+        // silently resolves to different weights.
+        let local_public_cids = self
+            .local_public_cids_for(&remote_alias, is_virtual_chat_alias(&remote_alias))
+            .await;
+        if !local_public_cids.is_empty() {
+            offers.retain(|(_, caps)| local_public_cids.contains(&caps.model_cid));
+        }
         let candidates = self.eligible_public_candidates(offers, &authorized_issuers);
         let (peers, ranking_explanation) = self.rank_remote_candidates(candidates).await;
         if let Some((peer_id, caps)) = peers.into_iter().next() {
@@ -940,18 +955,68 @@ impl Router {
         self.local_worker_uses_rpc_offload
     }
 
-    /// True when the operator configured a manual RPC layer / tensor split
-    /// (`--llama-rpc-servers`, `--llama-rpc-peers`, `--llama-tensor-split` or
-    /// a manual `ClusterSplitMode` in the live node config). The operator has
-    /// decided how the model splits, so fit gating treats it as eligible.
+    /// Mark the local worker as configured by an explicit operator manual
+    /// RPC / tensor-split CLI flag. This is separate from
+    /// [`Self::with_local_rpc_offload`], which is also true for automatic
+    /// slice planning with saved helper peers.
+    pub fn with_cli_manual_split(mut self, cli_manual_split: bool) -> Self {
+        self.cli_manual_split = cli_manual_split;
+        self
+    }
+
+    /// True only when the operator passed an explicit manual-split CLI flag.
+    pub fn cli_manual_split_configured(&self) -> bool {
+        self.cli_manual_split
+    }
+
+    /// True when the operator configured a real manual RPC layer / tensor
+    /// split: explicit CLI flags, or the live node config has cluster mode on,
+    /// at least one helper, and a manual `cluster_tensor_split`. Automatic
+    /// slice planning peers (cluster on + Auto + saved helpers) never count.
     fn manual_split_configured(&self) -> bool {
-        self.local_worker_uses_rpc_offload
-            || self.public_config.as_ref().is_some_and(|store| {
-                matches!(
-                    store.snapshot().cluster_split_mode(),
-                    crate::node_config::ClusterSplitMode::Manual(_)
-                )
-            })
+        self.cli_manual_split
+            || self
+                .public_config
+                .as_ref()
+                .is_some_and(|store| store.snapshot().manual_rpc_split_configured())
+    }
+
+    /// The single local-run choke point for this router's registry, quorum
+    /// engine, live node config and CLI manual-split fact.
+    pub async fn local_run_permit(&self, cid: &ModelCid) -> crate::registry::LocalRunPermit {
+        crate::registry::local_run_permit(
+            &self.registry,
+            self.cluster_quorum.as_ref(),
+            self.manual_split_configured(),
+            cid,
+        )
+        .await
+    }
+
+    /// Local content CIDs that a request for `requested` is answered by. For
+    /// an explicit alias/CID that is the locally known CID; for a virtual
+    /// alias (`auto` / `lucid`) it is every locally loaded chat-capable model.
+    /// A public offer may serve such a request only when its CID is in this
+    /// set (and the separate `public_consume_enabled` choice is on).
+    async fn local_public_cids_for(
+        &self,
+        requested: &str,
+        virtual_alias: bool,
+    ) -> HashSet<ModelCid> {
+        if virtual_alias {
+            return self
+                .registry
+                .local_models_async()
+                .await
+                .into_iter()
+                .filter(|caps| caps.supports_chat())
+                .map(|caps| caps.model_cid)
+                .collect();
+        }
+        match self.registry.local_model_cid(requested).await {
+            Some(cid) => HashSet::from([cid]),
+            None => HashSet::new(),
+        }
     }
 
     /// Attach local evidence-based ordering without changing existing callers.
@@ -1128,9 +1193,15 @@ impl Router {
                 return None;
             }
             offers = public_offers;
-            if let Some(expected_cid) = locally_known_cid {
-                // A public offer may serve a locally known alias only when
-                // its content CID matches the locally installed model.
+            // A public offer may serve a request answered by a locally
+            // installed model only when its content CID matches the local
+            // model's CID. A virtual alias names no alias itself, so compare
+            // against every locally loaded chat model. `public_consume_enabled`
+            // (checked by `public_fallback_possible`) is the separate choice.
+            let local_public_cids = self.local_public_cids_for(&requested, virtual_alias).await;
+            if !local_public_cids.is_empty() {
+                offers.retain(|(_, caps)| local_public_cids.contains(&caps.model_cid));
+            } else if let Some(expected_cid) = locally_known_cid {
                 offers.retain(|(_, caps)| caps.model_cid == expected_cid);
             }
             let exact = offers.iter().any(|(_, caps)| matches_requested(caps));
@@ -1333,33 +1404,30 @@ impl Router {
                 (self.local_worker_uses_rpc_offload, None)
             }
         };
-        // Per-CID fit fact: a locally known model that does not fit this
-        // computer may not run as a plain LOCAL route. The quorum engine is
-        // authoritative when it has a plan (`Ready { uses_helpers: false }` ->
-        // Local, `Ready { uses_helpers: true }` -> TrustedCircleSharded via the
-        // normal local fast path), and an operator-configured manual split
-        // makes the model eligible. Everything else in the router behaves
-        // exactly like a loaded model on upstream.
-        let not_eligible: Option<(ModelCid, String, String)> = if self.manual_split_configured() {
-            None
-        } else {
+        // Per-CID fit fact through the single local-run choke point: a locally
+        // known model that does not fit this computer may not run as a plain
+        // LOCAL route unless the quorum engine has a Ready plan
+        // (`Ready { uses_helpers: false }` -> Local, `Ready { uses_helpers: true }`
+        // -> TrustedCircleSharded via the normal local fast path) or a real
+        // manual RPC / tensor split is configured. Everything else in the
+        // router behaves exactly like a loaded model on upstream.
+        let not_eligible: Option<(ModelCid, String, String)> = {
             let state = match local_model {
-                Some(caps) => Some((
-                    caps.model_cid,
-                    caps.model_id.clone(),
-                    self.registry.local_exec(&caps.model_cid).await,
-                )),
-                None => self.registry.local_model_exec_state(model_id).await,
+                Some(caps) => Some((caps.model_cid, caps.model_id.clone())),
+                None => self
+                    .registry
+                    .local_model_exec_state(model_id)
+                    .await
+                    .map(|(cid, alias, _exec)| (cid, alias)),
             };
             match state {
-                Some((cid, alias, exec)) if !exec.is_eligible() => Some((
-                    cid,
-                    alias,
-                    exec.reason()
-                        .unwrap_or("it does not fit this computer")
-                        .to_string(),
-                )),
-                _ => None,
+                Some((cid, alias)) => match self.local_run_permit(&cid).await {
+                    crate::registry::LocalRunPermit::Permitted => None,
+                    crate::registry::LocalRunPermit::Denied { reason } => {
+                        Some((cid, alias, reason))
+                    }
+                },
+                None => None,
             }
         };
         let locally_known_cid = match local_model {
@@ -2022,6 +2090,25 @@ impl Router {
                     .as_ref()
                     .ok_or(RouterError::NoLocalWorker)?
                     .clone();
+                // Defense in depth: every local dispatch re-checks the single
+                // local-run choke point, even for a stale or hand-built route.
+                let job_model_cid = match &job.payload {
+                    JobSpec::Inference(spec) => ModelCid::from_hex(&spec.model_cid).ok(),
+                    JobSpec::Embedding(spec) => ModelCid::from_hex(&spec.model_cid).ok(),
+                    _ => None,
+                };
+                if let Some(cid) = job_model_cid {
+                    if let crate::registry::LocalRunPermit::Denied { reason } =
+                        self.local_run_permit(&cid).await
+                    {
+                        return Err(RouterError::Refused {
+                            reason: format!(
+                                "no computer in the circle can run model '{}': {reason}",
+                                decision.model_id
+                            ),
+                        });
+                    }
+                }
                 let local_only = decision.local_only;
                 let Some(queue) = self.slot_queue.as_ref() else {
                     let (handle, stream) =
@@ -4187,6 +4274,9 @@ struct InboundRelayContext {
     telemetry: Option<Arc<crate::ollama::TelemetryTracker>>,
     /// Whether the local worker dispatches layers over trusted-circle shard-RPC.
     sharded_route: bool,
+    /// The single local-run choke point: a relayed job for a model this
+    /// computer may not load and run now is refused with the fit reason.
+    local_run_gate: Arc<crate::registry::LocalRunGate>,
     /// When set (Auto mode with implicit local worker), inbound remote jobs
     /// fail closed unless `providing_enabled` is currently `true` in `node.toml`.
     auto_providing_config: Option<Arc<crate::node_config::NodeConfigStore>>,
@@ -4210,6 +4300,9 @@ impl InboundRelayContext {
         slots: Arc<SlotQueue>,
     ) -> Self {
         Self {
+            local_run_gate: Arc::new(crate::registry::LocalRunGate::registry_only(
+                registry.clone(),
+            )),
             worker,
             registry,
             policy,
@@ -4221,6 +4314,13 @@ impl InboundRelayContext {
             auto_providing_config: None,
             public_config: None,
         }
+    }
+
+    /// Attach the full local-run choke point (registry fit fact, quorum plan,
+    /// live node config manual split and CLI manual-split fact).
+    pub fn with_local_run_gate(mut self, gate: Arc<crate::registry::LocalRunGate>) -> Self {
+        self.local_run_gate = gate;
+        self
     }
 
     fn providing_allowed(&self, tier: PeerTier) -> Result<(), &'static str> {
@@ -4408,6 +4508,17 @@ async fn prepare_inbound_relay<S>(
         .iter()
         .find(|caps| caps.model_cid == requested_cid)
         .ok_or_else(|| format!("model CID '{model_cid}' not loaded on this peer"))?;
+    // A loaded model that cannot run on this computer now (does not fit and
+    // no Ready quorum plan / no real manual split) is refused with the plain
+    // capacity reason, never "not loaded".
+    if let crate::registry::LocalRunPermit::Denied { reason } =
+        context.local_run_gate.permit(&requested_cid).await
+    {
+        return Err(format!(
+            "model '{}' cannot run on this peer: {reason}",
+            local_model.model_id
+        ));
+    }
     if matches!(&job.payload, JobSpec::Inference(spec) if spec.uses_tools())
         && !tools::backend_supports_tool_calling(&local_model.backend)
     {
@@ -4734,8 +4845,10 @@ pub fn make_inbound_relay_handlers_with_public_config(
     sharded_route: bool,
     auto_providing_config: Option<Arc<crate::node_config::NodeConfigStore>>,
     public_config: Arc<crate::node_config::NodeConfigStore>,
+    local_run_gate: Arc<crate::registry::LocalRunGate>,
 ) -> InboundRelayHandlers {
-    let mut context = InboundRelayContext::with_queue(worker, registry, policy, queue);
+    let mut context = InboundRelayContext::with_queue(worker, registry, policy, queue)
+        .with_local_run_gate(local_run_gate);
     context.telemetry = Some(telemetry);
     context.sharded_route = sharded_route;
     context.auto_providing_config = auto_providing_config;
@@ -5834,6 +5947,43 @@ mod public_pool_tests {
         assert!(
             authorize_inbound_submitter(&context, &manifest, node_identity_peer_id(&client))
                 .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn public_inbound_relay_refuses_a_withheld_model_without_a_ready_plan() {
+        let client = NodeIdentity::generate();
+        let manifest = sign(&client, text_job());
+        let context = context(true, PolicyConfig::default()).await;
+        context
+            .registry
+            .set_local_exec(
+                ModelCid([1; 32]),
+                crate::registry::LocalExec::NotEligible {
+                    reason: "it needs about 20 GiB but this computer is short by 10 GiB"
+                        .to_string(),
+                },
+            )
+            .await;
+        let result = prepare_inbound_relay(
+            node_identity_peer_id(&client),
+            serde_json::to_vec(&manifest).unwrap(),
+            None,
+            &context,
+            admit_live_slot,
+        )
+        .await;
+        let reason = match result {
+            Err(reason) => reason,
+            Ok(_) => panic!("a public peer must not run a withheld model with no Ready plan"),
+        };
+        assert!(
+            !reason.contains("not loaded on this peer"),
+            "refusal must carry the capacity reason: {reason}"
+        );
+        assert!(
+            reason.contains("cannot run on this peer") && reason.contains("short by 10 GiB"),
+            "expected capacity refusal, got: {reason}"
         );
     }
 

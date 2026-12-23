@@ -272,6 +272,11 @@ pub struct LlamaCppConfig {
     /// ready is not loaded. A loaded instance whose plan changes is retired.
     pub cluster_quorum: Option<QuorumHandle>,
 
+    /// The single local-run choke point. When set, every cold load
+    /// (inference, embeddings, activation, keep-warm, preload) must be
+    /// permitted by it before any `llama-server` child starts.
+    pub local_run_gate: Option<Arc<crate::registry::LocalRunGate>>,
+
     /// Coordinator context for zero-push trusted-source slice hydration
     /// (`/phase/shard-hydrate/1.0.0` + `/phase/shard-rpc/2.0.0`).
     pub slice_hydration: Option<SliceHydrationContext>,
@@ -461,6 +466,7 @@ impl Default for LlamaCppConfig {
             public_cluster_gate: None,
             kv_cache_q8: false,
             cluster_quorum: None,
+            local_run_gate: None,
             slice_hydration: None,
             keep_warm: None,
         }
@@ -1361,6 +1367,18 @@ impl LlamaCppWorker {
         } else {
             model_id.to_string()
         };
+        // Single local-run choke point: never start a llama-server child for a
+        // model this computer may not load and run now (inference, embeddings,
+        // explicit activation, keep-warm and preload all land here).
+        if let Some(gate) = &self.inner.config.local_run_gate {
+            if let crate::registry::LocalRunPermit::Denied { reason } =
+                gate.permit_model(model_id).await
+            {
+                return Err(WorkerError::Other(format!(
+                    "model '{model_id}' cannot run on this computer: {reason}"
+                )));
+            }
+        }
         // Slice planning manages generation loads; embedding instances then
         // run on this device alone.
         let managed = self.inner.config.cluster_quorum.is_some();
@@ -2075,6 +2093,21 @@ impl LlamaCppWorker {
         Ok(())
     }
 
+    /// Check the single local-run choke point for `model_id` (no-op when no
+    /// gate is configured, e.g. library-level worker tests).
+    async fn require_local_run_permit(&self, model_id: &str) -> Result<(), WorkerError> {
+        if let Some(gate) = &self.inner.config.local_run_gate {
+            if let crate::registry::LocalRunPermit::Denied { reason } =
+                gate.permit_model(model_id).await
+            {
+                return Err(WorkerError::Other(format!(
+                    "model '{model_id}' cannot run on this computer: {reason}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Pre-warm a local generation model on demand (for example when switching
     /// models in the desktop chat picker). Validates that the target model is
     /// available and permitted before unloading other idle models so a failed
@@ -2086,6 +2119,7 @@ impl LlamaCppWorker {
         unload_others: bool,
     ) -> Result<(), WorkerError> {
         self.require_rpc_offload_allowed()?;
+        self.require_local_run_permit(model_id).await?;
         if let Err(detail) = resolve_model_path(&self.inner.config.model_dir, model_id) {
             tracing::warn!(
                 model = %model_id,
@@ -2128,6 +2162,7 @@ impl LlamaCppWorker {
             return Err(WorkerError::Other(MODEL_LOAD_CANCELLED_MSG.to_string()));
         }
         self.require_rpc_offload_allowed()?;
+        self.require_local_run_permit(model_id).await?;
         if let Err(detail) = resolve_model_path(&self.inner.config.model_dir, model_id) {
             tracing::warn!(
                 model = %model_id,

@@ -369,6 +369,17 @@ impl NodeConfig {
         }
     }
 
+    /// True when the operator made an explicit manual RPC / tensor split
+    /// choice that the local worker actually uses: the cluster is enabled,
+    /// at least one helper peer is configured, and a manual
+    /// `cluster_tensor_split` is set. A leftover split with the cluster off
+    /// or no helper peer is configuration residue, not a manual split.
+    pub fn manual_rpc_split_configured(&self) -> bool {
+        self.cluster_enabled
+            && !self.cluster_rpc_peers.is_empty()
+            && matches!(self.cluster_split_mode(), ClusterSplitMode::Manual(_))
+    }
+
     /// Set or clear the manual split. Setting one turns automatic splitting
     /// off, so the two never disagree.
     pub fn set_cluster_tensor_split(&mut self, split: Option<String>) {

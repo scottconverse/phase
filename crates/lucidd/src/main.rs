@@ -1782,12 +1782,52 @@ async fn finish_approved_hydration_import(
     }
 }
 
+/// Publish one shared hardware probe result to every fit consumer: the cached
+/// probe used by the API, the fit slot read by the content-plane gate, the
+/// waiter notification, and a full re-evaluation of every recorded fit fact.
+#[allow(clippy::too_many_arguments)]
+async fn record_shared_probe(
+    cached: &Arc<tokio::sync::RwLock<Option<lucidd::runtime_manager::SystemProbe>>>,
+    ready: &Arc<tokio::sync::Notify>,
+    store: &Arc<lucidd::node_config::NodeConfigStore>,
+    fit_hardware: &Arc<std::sync::RwLock<Option<lucidd::runtime_manager::HardwareCapability>>>,
+    registry: &Arc<ModelRegistry>,
+    cli_manual_split: bool,
+    probe: lucidd::runtime_manager::SystemProbe,
+) {
+    if let Ok(mut slot) = fit_hardware.write() {
+        *slot = Some(probe.hardware.clone());
+    }
+    *cached.write().await = Some(probe.clone());
+    ready.notify_waiters();
+    reevaluate_fit_facts(registry, store, cli_manual_split, &probe.hardware).await;
+}
+
+async fn reevaluate_fit_facts(
+    registry: &Arc<ModelRegistry>,
+    store: &Arc<lucidd::node_config::NodeConfigStore>,
+    cli_manual_split: bool,
+    hardware: &lucidd::runtime_manager::HardwareCapability,
+) {
+    registry
+        .reevaluate_local_exec(|size_bytes| {
+            let cfg = store.snapshot();
+            lucidd::ollama::local_model_exec(hardware, &cfg, cli_manual_split, size_bytes)
+        })
+        .await;
+}
+
 /// Wait for the single shared startup hardware probe. If it never reports
-/// within the deadline, run the one fallback scan and cache it.
+/// within the deadline, run the one fallback scan and publish it through the
+/// same path as the normal probe task (cache, fit slot, and re-evaluation).
+#[allow(clippy::too_many_arguments)]
 async fn await_shared_probe(
     cached: &Arc<tokio::sync::RwLock<Option<lucidd::runtime_manager::SystemProbe>>>,
     ready: &Arc<tokio::sync::Notify>,
     store: &Arc<lucidd::node_config::NodeConfigStore>,
+    fit_hardware: &Arc<std::sync::RwLock<Option<lucidd::runtime_manager::HardwareCapability>>>,
+    registry: &Arc<ModelRegistry>,
+    cli_manual_split: bool,
 ) -> lucidd::runtime_manager::SystemProbe {
     loop {
         let notified = ready.notified();
@@ -1802,7 +1842,16 @@ async fn await_shared_probe(
                 return probe;
             }
             let probe = lucidd::runtime_manager::probe_system(&store.snapshot()).await;
-            *cached.write().await = Some(probe.clone());
+            record_shared_probe(
+                cached,
+                ready,
+                store,
+                fit_hardware,
+                registry,
+                cli_manual_split,
+                probe.clone(),
+            )
+            .await;
             return probe;
         }
     }
@@ -2017,6 +2066,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // peers in `node.toml`, load them for the local `llama-cpp` worker.
     let (llama_rpc_peers, effective_tensor_split) =
         resolve_effective_rpc_offload(&cli, &node_cfg, worker_choice)?;
+    // A real manual split is only the operator's explicit choice: one of the
+    // RPC / tensor-split CLI flags given on this launch, or a manual split in
+    // the live node config with cluster mode on and helper peers configured.
+    // Auto slice planning with saved `cluster_rpc_peers` is not a manual split.
+    let cli_manual_split = !cli.llama_rpc_servers.is_empty()
+        || !cli.llama_rpc_peers.is_empty()
+        || cli.llama_tensor_split.is_some();
     if !llama_rpc_peers.is_empty() && worker_choice != Some(WorkerChoice::LlamaCpp) {
         return Err("--llama-rpc-peers requires a llama-cpp worker (--worker llama-cpp)".into());
     }
@@ -2476,6 +2532,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Automatic slice planning (Wave 4 slice quorums): shared by the worker,
     // the router and the HTTP layer; driven by the engine started below.
     let mut cluster_quorum: Option<lucidd::cluster::quorum::QuorumHandle> = None;
+    // Single local-run choke point, shared by the worker, the router, the
+    // inbound relay handlers and the keep-warm target resolver.
+    let mut local_run_gate: Option<Arc<lucidd::registry::LocalRunGate>> = None;
     // Defer multi-GB GGUF SHA-256 verification and catalog restoration until
     // right after loopback HTTP binds so desktop/CLI clients connect in <1s.
     struct DeferredLlamaHydration {
@@ -2698,6 +2757,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     quorum_handle.set_exclude_local(startup_cfg.cluster_exclude_local);
                     cluster_quorum = Some(quorum_handle);
                 }
+                let run_gate = Arc::new(lucidd::registry::LocalRunGate::new(
+                    registry.clone(),
+                    cluster_quorum.clone(),
+                    Some(node_config_store.clone()),
+                    cli_manual_split,
+                ));
+                local_run_gate = Some(run_gate.clone());
                 let config = LlamaCppConfig {
                     server_binary_path,
                     model_dir: verified_model_dir,
@@ -2710,6 +2776,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     tensor_split: effective_tensor_split.clone(),
                     kv_cache_q8: cli.llama_kv_cache_q8,
                     cluster_quorum: cluster_quorum.clone(),
+                    local_run_gate: Some(run_gate.clone()),
                     slice_hydration: Some(lucidd::worker_llama::SliceHydrationContext {
                         cache_dir: cli
                             .artifact_dir
@@ -2733,15 +2800,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     // local models, never under Tor, never reloaded while paused.
                     keep_warm: Some({
                         use lucidd::worker_llama::keep_warm::{
-                            resolve_keep_warm_targets, KeepWarmPins,
+                            permit_keep_warm_targets, resolve_keep_warm_targets, KeepWarmPins,
                         };
                         let store = node_config_store.clone();
                         let registry = registry.clone();
                         let policy = policy.clone();
                         let catalog = registry.clone();
+                        let gate = run_gate.clone();
+                        // Log a skipped pinned model once per denial, never on
+                        // every 15s reconciler pass.
+                        let denied_logged = Arc::new(std::sync::Mutex::new(
+                            std::collections::HashSet::<String>::new(),
+                        ));
                         KeepWarmPins::new(move || {
                             let config = store.snapshot();
                             let registry = registry.clone();
+                            let gate = gate.clone();
+                            let denied_logged = denied_logged.clone();
                             let paused = policy.remote_compute_paused();
                             Box::pin(async move {
                                 let mut local = Vec::new();
@@ -2753,7 +2828,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         local.push((caps.model_id, caps.model_cid.to_hex()));
                                     }
                                 }
-                                resolve_keep_warm_targets(&config, local, paused, tor_socks5_active)
+                                let targets = resolve_keep_warm_targets(
+                                    &config,
+                                    local,
+                                    paused,
+                                    tor_socks5_active,
+                                );
+                                // Keep-warm is a local-run path: only models the
+                                // single choke point permits may be pinned warm.
+                                let (targets, denied) =
+                                    permit_keep_warm_targets(&gate, targets).await;
+                                let denied_now: std::collections::HashSet<String> =
+                                    denied.iter().map(|(cid, _)| cid.clone()).collect();
+                                for (cid_hex, reason) in &denied {
+                                    if let Ok(mut logged) = denied_logged.lock() {
+                                        if logged.insert(cid_hex.clone()) {
+                                            tracing::info!(
+                                                model = %cid_hex,
+                                                %reason,
+                                                "pinned model skipped for keep-warm: it cannot run on this computer"
+                                            );
+                                        }
+                                    }
+                                }
+                                if let Ok(mut logged) = denied_logged.lock() {
+                                    logged.retain(|cid| denied_now.contains(cid));
+                                }
+                                targets
                             })
                         })
                         .with_changes(node_config_store.subscribe_changes())
@@ -2877,6 +2978,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     };
+    let local_run_gate = local_run_gate.unwrap_or_else(|| {
+        Arc::new(lucidd::registry::LocalRunGate::new(
+            registry.clone(),
+            cluster_quorum.clone(),
+            Some(node_config_store.clone()),
+            cli_manual_split,
+        ))
+    });
 
     // One set of execution slots for everything that runs on the local
     // worker: this node's own HTTP requests and v1/v2 relay jobs from peers
@@ -2941,6 +3050,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             local_worker_uses_rpc_offload,
             auto_providing_gate,
             node_config_store.clone(),
+            local_run_gate.clone(),
         );
         if let Err(e) = discovery.set_job_relay_handler(Some(handlers.batch)).await {
             tracing::warn!(error = %e, "set_job_relay_handler failed");
@@ -3132,6 +3242,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     .with_public_transport(public_transport.clone())
     .with_canary_qualifier(canary_qualifier)
     .with_local_rpc_offload(local_worker_uses_rpc_offload)
+    .with_cli_manual_split(cli_manual_split)
     .with_resident_models(resident_models.clone())
     .with_evidence_runtime(evidence)
     .with_redundant_verification(redundant_config);
@@ -3164,26 +3275,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let probe_cache = cached_probe.clone();
         let fit_slot = fit_hardware.clone();
         let probe_notify = probe_notify.clone();
+        let probe_slot = fit_hardware.clone();
         let probe_store = node_config_store.clone();
         let probe_registry = registry.clone();
-        let manual_split = local_worker_uses_rpc_offload;
+        let manual_split = cli_manual_split;
         tokio::spawn(async move {
             let cfg = probe_store.snapshot();
             let result = lucidd::runtime_manager::probe_system(&cfg).await;
-            if let Ok(mut slot) = fit_slot.write() {
-                *slot = Some(result.hardware.clone());
-            }
-            *probe_cache.write().await = Some(result);
-            probe_notify.notify_waiters();
-            let hardware = fit_slot.read().ok().and_then(|slot| slot.clone());
-            if let Some(hardware) = hardware {
-                probe_registry
-                    .resolve_pending_local_exec(|size_bytes| {
-                        let cfg = probe_store.snapshot();
-                        lucidd::ollama::local_model_exec(&hardware, &cfg, manual_split, size_bytes)
-                    })
-                    .await;
-            }
+            record_shared_probe(
+                &probe_cache,
+                &probe_notify,
+                &probe_store,
+                &probe_slot,
+                &probe_registry,
+                manual_split,
+                result,
+            )
+            .await;
         });
     }
     // Fit gate for every path that can activate an installed GGUF (startup
@@ -3192,7 +3300,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let local_gguf_offer = (worker_choice == Some(WorkerChoice::LlamaCpp)).then(|| {
         let fit_slot = fit_hardware.clone();
         let store = node_config_store.clone();
-        let manual_split = local_worker_uses_rpc_offload;
+        let manual_split = cli_manual_split;
         lucidd::content::LocalGgufOfferGate::new(move |size_bytes| {
             let hardware = fit_slot.read().ok().and_then(|slot| slot.clone());
             let Some(hardware) = hardware else {
@@ -3407,6 +3515,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         policy: policy.clone(),
         node_config: node_config_store.clone(),
         cached_probe: cached_probe.clone(),
+        fit_hardware: fit_hardware.clone(),
         runtime_lock: Arc::new(tokio::sync::Mutex::new(())),
         started_at: tokio::time::Instant::now(),
         shard_stage_bridge_port: cli.shard_stage_bridge_port,
@@ -3500,6 +3609,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         lucidd::policy::AcSleepGuard::start(policy.clone(), node_config_store.clone());
 
     let registry_for_hydration = registry.clone();
+    let fit_hardware_for_hydration = fit_hardware.clone();
+    let registry_gate_for_hydration = registry.clone();
     let llama_ctx_size_for_hydration = cli.llama_ctx_size as u32;
 
     tracing::info!(
@@ -3548,9 +3659,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             {
                 // Wait for the single shared hardware probe (no duplicate
                 // scan) before deciding each model's local execution fit.
-                let probe =
-                    await_shared_probe(&cached_probe, &probe_notify, &node_config_for_hydration)
-                        .await;
+                let probe = await_shared_probe(
+                    &cached_probe,
+                    &probe_notify,
+                    &node_config_for_hydration,
+                    &fit_hardware_for_hydration,
+                    &registry_gate_for_hydration,
+                    cli_manual_split,
+                )
+                .await;
                 let mut advertised = 0usize;
                 let mut not_offered = 0usize;
                 for dir in &scan_dirs {
@@ -3577,7 +3694,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let exec = lucidd::ollama::local_model_exec(
                             &probe.hardware,
                             &node_config_for_hydration.snapshot(),
-                            local_worker_uses_rpc_offload,
+                            cli_manual_split,
                             size_bytes,
                         );
                         match registry_for_hydration
@@ -3675,7 +3792,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let exec = lucidd::ollama::local_model_exec(
                         &probe.hardware,
                         &node_config_for_hydration.snapshot(),
-                        local_worker_uses_rpc_offload,
+                        cli_manual_split,
                         size_bytes,
                     );
                     match registry_for_hydration
@@ -5390,5 +5507,133 @@ mod tests {
             "the mismatched starter must be removed from loaded"
         );
         assert!(registry.unoffered_reason("gemma-3-4b-it").await.is_none());
+    }
+}
+
+#[cfg(test)]
+mod fallback_probe_tests {
+    use super::*;
+
+    struct NullDht;
+
+    #[async_trait::async_trait]
+    impl lucidd::registry::DhtTransport for NullDht {
+        async fn put_record(&self, _key: Vec<u8>, _value: Vec<u8>) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn get_record(&self, _key: Vec<u8>) -> anyhow::Result<Vec<Vec<u8>>> {
+            Ok(Vec::new())
+        }
+    }
+
+    fn fake_probe(recommended_max_model_bytes: u64) -> lucidd::runtime_manager::SystemProbe {
+        lucidd::runtime_manager::SystemProbe {
+            hardware: lucidd::runtime_manager::HardwareCapability {
+                os: "test".into(),
+                arch: "test".into(),
+                cpu_cores: 8,
+                total_memory_bytes: 64 << 30,
+                available_memory_bytes: 32 << 30,
+                gpu_backend: "metal".into(),
+                gpu_name: None,
+                gpu_vram_bytes: None,
+                gpu_count: 1,
+                recommended_max_model_bytes,
+                summary: "test".into(),
+                device_name: "test".into(),
+                free_disk_bytes: 0,
+                can_contribute: true,
+                contribute_reason: None,
+                recommended_memory_budget_bytes: 0,
+                max_memory_budget_bytes: 0,
+                recommended_disk_budget_bytes: 0,
+                max_disk_budget_bytes: 0,
+            },
+            existing_inference: lucidd::runtime_manager::ExistingInferenceStatus {
+                ollama_running: false,
+                ollama_version: None,
+                ollama_store_found: false,
+                lmstudio_store_found: false,
+                lmstudio_running: false,
+                auto_discover_enabled: false,
+                detected_engines: Vec::new(),
+            },
+            runtime: lucidd::runtime_manager::RuntimeBinaryStatus {
+                status: "not_installed".into(),
+                installed_tag: None,
+                latest_tag: String::new(),
+                update_available: false,
+                pinned_path: None,
+                pinned_sha256: None,
+                detected_path: None,
+                downloadable_tag: None,
+                downloadable_backend: None,
+                downloadable_size_bytes: None,
+            },
+            discovered_models: Vec::new(),
+            onboarding_completed: false,
+            providing_enabled: false,
+        }
+    }
+
+    /// Item 8(b): the shared-probe fallback path publishes the probe to the
+    /// cache, the fit slot and re-evaluates pending facts (the old fallback
+    /// filled only the cache, leaving pulls Pending).
+    #[tokio::test]
+    async fn record_shared_probe_fills_fit_slot_and_resolves_pending_facts() {
+        let temp = tempfile::tempdir().unwrap();
+        let source_root = temp.path().join("source");
+        let artifact_root = temp.path().join("artifacts");
+        let verified_root = artifact_root.join("verified-models");
+        std::fs::create_dir_all(&source_root).unwrap();
+        let source_path = source_root.join("gemma-3-4b-it.gguf");
+        std::fs::write(&source_path, b"pending starter bytes").unwrap();
+        let store = Arc::new(phase_artifact_server::ArtifactStore::new(artifact_root).unwrap());
+        let registry = Arc::new(lucidd::registry::ModelRegistry::new(
+            NodeIdentity::generate(),
+            Arc::new(NullDht),
+        ));
+        let caps = registry
+            .import_verified_gguf_file(
+                store,
+                source_root,
+                source_path,
+                None,
+                verified_root,
+                "gemma-3-4b-it",
+                8192,
+                1,
+                "llama.cpp",
+                lucidd::registry::LocalExec::Pending,
+            )
+            .await
+            .unwrap();
+        let store_config = Arc::new(lucidd::node_config::NodeConfigStore::in_memory(
+            lucidd::node_config::NodeConfig::default(),
+        ));
+        let cached: Arc<tokio::sync::RwLock<Option<lucidd::runtime_manager::SystemProbe>>> =
+            Arc::new(tokio::sync::RwLock::new(None));
+        let fit_slot: Arc<std::sync::RwLock<Option<lucidd::runtime_manager::HardwareCapability>>> =
+            Arc::new(std::sync::RwLock::new(None));
+        let ready = Arc::new(tokio::sync::Notify::new());
+        record_shared_probe(
+            &cached,
+            &ready,
+            &store_config,
+            &fit_slot,
+            &registry,
+            false,
+            fake_probe(64 << 30),
+        )
+        .await;
+        assert!(cached.read().await.is_some());
+        assert!(
+            fit_slot.read().unwrap().is_some(),
+            "the fallback must also fill the fit slot the content gate reads"
+        );
+        assert!(
+            registry.local_exec(&caps.model_cid).await.is_eligible(),
+            "pending pulls must be re-evaluated when the fallback probe lands"
+        );
     }
 }

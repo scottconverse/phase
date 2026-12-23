@@ -1413,3 +1413,81 @@ async fn pull_during_startup_probe_is_reevaluated_when_probe_completes() {
         "the model must not stay stuck on the fit check"
     );
 }
+
+/// Item 8(a): a probe landing between the first gate check (Pending) and the
+/// fit-fact write must not leave the model stuck on Pending. The activation
+/// re-checks the gate after recording the Pending fact; a probe that has
+/// landed by then resolves to Eligible and advertises immediately.
+#[tokio::test]
+async fn pending_gate_answer_is_rechecked_after_recording() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let temp = tempfile::tempdir().unwrap();
+    let dht = Arc::new(TestDht::default());
+    let store = Arc::new(ArtifactStore::new(temp.path().join("store")).unwrap());
+    let verified_dir = temp.path().join("verified");
+    let bytes = b"small local model blob";
+    let blob = store.add_blob(bytes).unwrap();
+    let cid = ModelCid::from_hex(blob.as_str()).unwrap();
+
+    let seed_registry = Arc::new(ModelRegistry::new(NodeIdentity::generate(), dht.clone()));
+    let seed_plane = ContentPlane::new(
+        Arc::new(Discovery::new(Default::default()).unwrap()),
+        seed_registry,
+        store.clone(),
+        verified_dir.clone(),
+        ContentPlaneConfig::default(),
+    )
+    .unwrap();
+    seed_plane
+        .register_installed("gemma4-26b", cid, bytes.len() as u64, &None)
+        .await
+        .unwrap();
+    seed_plane.persist_installed_catalog().await.unwrap();
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let gate_calls = calls.clone();
+    let registry = Arc::new(ModelRegistry::new(NodeIdentity::generate(), dht.clone()));
+    let plane = ContentPlane::new(
+        Arc::new(Discovery::new(Default::default()).unwrap()),
+        registry.clone(),
+        store,
+        verified_dir,
+        ContentPlaneConfig {
+            local_gguf_activation: Some(LocalGgufActivation {
+                context_length: 8_192,
+                max_concurrent: 1,
+                backend: "llama.cpp".to_string(),
+            }),
+            // First check says Pending (the probe had not landed yet); every
+            // later check sees the landed probe and says Eligible.
+            local_gguf_offer: Some(LocalGgufOfferGate::new(move |_size_bytes| {
+                if gate_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    crate::registry::LocalExec::Pending
+                } else {
+                    crate::registry::LocalExec::Eligible
+                }
+            })),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    plane.restore_installed_catalog().await.unwrap();
+    assert!(
+        calls.load(Ordering::SeqCst) >= 2,
+        "the gate must be re-checked after recording Pending"
+    );
+    assert!(
+        registry.local_exec(&cid).await.is_eligible(),
+        "a Pending answer must not stay stuck after the probe lands"
+    );
+    assert!(
+        dht.records
+            .lock()
+            .unwrap()
+            .keys()
+            .any(|key| key.starts_with(crate::registry::MODEL_KEY_PREFIX)),
+        "the resolved Eligible model must be advertised"
+    );
+}
