@@ -762,7 +762,7 @@ async fn peer_connect_handler_fires_after_identify_registers_peer() {
         })))
         .expect("install handler");
     let listen_address: Multiaddr = "/ip4/8.8.8.8/tcp/443".parse().unwrap();
-    let expected_address = listen_address.clone();
+    let expected_address = listen_address.clone().with_p2p(peer).unwrap();
 
     let kademlia_addresses = inspect_kademlia(&discovery, move |driver| {
         driver.handle_identify_event(identify::Event::Received {
