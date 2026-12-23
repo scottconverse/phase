@@ -2160,19 +2160,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         transport.clone(),
         alias_replay_path,
     )?);
-    if matches!(effective_mode, NodeMode::ConsumeOnly) {
+    match startup_dht_publication(
+        matches!(effective_mode, NodeMode::ConsumeOnly),
+        cli.mode == NodeMode::Auto && cli.worker.is_none(),
+        node_cfg.providing_enabled,
+        worker_choice == Some(WorkerChoice::LlamaCpp)
+            && !node_cfg.approved_model_sources.is_empty(),
+    ) {
         // Consume-only (including Tor Join-Only) permanently suppresses DHT
         // publication so live control mutations can never advertise local models.
-        registry.lock_dht_publish_disabled();
-    } else if cli.mode == NodeMode::Auto && cli.worker.is_none() && !node_cfg.providing_enabled {
+        StartupDhtPublication::LockedOff => registry.lock_dht_publish_disabled(),
         // Local-only Auto mode keeps verified local models usable locally
         // without publishing aliases or catalogs onto Kademlia until opted in.
-        registry.set_dht_publish_enabled(false);
-    } else if cli.mode == NodeMode::Auto && cli.worker.is_none() {
-        // Auto mode with sharing enabled restricts DHT publication strictly to
-        // operator-approved models so private local models are never published
-        // on startup scans or subsequent imports.
-        registry.set_dht_allowed_models(Some(&node_cfg.approved_provide_models));
+        StartupDhtPublication::Disabled => registry.set_dht_publish_enabled(false),
+        // Restrict DHT publication strictly to operator-approved models so
+        // private local models are never published on startup scans or
+        // subsequent imports. This also holds with an explicit `--worker`
+        // whenever admin-approved model sources are imported: an approved
+        // source is not by itself consent to share.
+        StartupDhtPublication::ApprovedOnly => {
+            registry.set_dht_allowed_models(Some(&node_cfg.approved_provide_models));
+        }
+        StartupDhtPublication::Unrestricted => {}
     }
 
     // Operator policy. The engine seeds `~/.config/lucidd/policy.toml`
@@ -2564,11 +2573,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             format!("cannot read --model-dir {}: {error}", dir.display())
                         })?;
                     }
-                    let approved_sources = if cli.model_dir.is_none() {
-                        node_cfg.approved_model_sources.clone()
-                    } else {
-                        Vec::new()
-                    };
+                    // Admin-approved sources are imported with or without
+                    // `--model-dir`: the flag adds a folder to scan, it does
+                    // not withdraw an approval.
+                    let approved_sources = node_cfg.approved_model_sources.clone();
                     deferred_llama_hydration = Some(DeferredLlamaHydration {
                         model_dir,
                         verified_model_dir: verified_model_dir.clone(),
@@ -4310,6 +4318,39 @@ fn validate_http_bind_addr(addr: SocketAddr) -> Result<(), String> {
     Ok(())
 }
 
+/// How startup limits the DHT publication of local models.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StartupDhtPublication {
+    /// Never publish, and no live setting can turn publication on.
+    LockedOff,
+    /// Do not publish until the operator turns sharing on.
+    Disabled,
+    /// Publish only the models in `approved_provide_models`.
+    ApprovedOnly,
+    /// Publish every loaded model (explicit worker over `--model-dir` only).
+    Unrestricted,
+}
+
+/// Decide the startup DHT publication rule. `imports_approved_sources` is
+/// true when this start imports `approved_model_sources`; those entries can
+/// be approved for local use only, so they must never widen publication.
+fn startup_dht_publication(
+    consume_only: bool,
+    auto_without_worker: bool,
+    providing_enabled: bool,
+    imports_approved_sources: bool,
+) -> StartupDhtPublication {
+    if consume_only {
+        StartupDhtPublication::LockedOff
+    } else if auto_without_worker && !providing_enabled {
+        StartupDhtPublication::Disabled
+    } else if auto_without_worker || imports_approved_sources {
+        StartupDhtPublication::ApprovedOnly
+    } else {
+        StartupDhtPublication::Unrestricted
+    }
+}
+
 /// Backfill `approved_model_sources` for legacy `node.toml` files that stored
 /// `approved_provide_models` before per-model source paths were persisted.
 /// Matches exact names or `:latest`-normalized names against read-only disk
@@ -4362,6 +4403,101 @@ fn backfill_legacy_approved_sources(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_dht_publication_follows_mode_and_approved_sources() {
+        use StartupDhtPublication::*;
+        // Consume-only wins over everything.
+        for (auto, providing, imports) in [(true, true, true), (false, false, false)] {
+            assert_eq!(
+                startup_dht_publication(true, auto, providing, imports),
+                LockedOff
+            );
+        }
+        // Auto mode without `--worker`: off until sharing is on, then approved only.
+        for imports in [false, true] {
+            assert_eq!(
+                startup_dht_publication(false, true, false, imports),
+                Disabled
+            );
+            assert_eq!(
+                startup_dht_publication(false, true, true, imports),
+                ApprovedOnly
+            );
+        }
+        // Explicit worker that imports admin-approved sources: approved only,
+        // whether or not sharing is on.
+        for providing in [false, true] {
+            assert_eq!(
+                startup_dht_publication(false, false, providing, true),
+                ApprovedOnly
+            );
+            // Explicit worker over `--model-dir` alone keeps publishing all.
+            assert_eq!(
+                startup_dht_publication(false, false, providing, false),
+                Unrestricted
+            );
+        }
+    }
+
+    /// `--worker llama-cpp` with a source that is approved for local use only:
+    /// the model loads but is never published; a shared model still is.
+    #[tokio::test]
+    async fn explicit_worker_never_publishes_a_local_only_approved_source() {
+        #[derive(Default)]
+        struct CountingDht(std::sync::atomic::AtomicUsize);
+        #[async_trait::async_trait]
+        impl DhtTransport for CountingDht {
+            async fn put_record(&self, _key: Vec<u8>, _value: Vec<u8>) -> anyhow::Result<()> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            }
+            async fn get_record(&self, _key: Vec<u8>) -> anyhow::Result<Vec<Vec<u8>>> {
+                Ok(Vec::new())
+            }
+        }
+        let caps = |name: &str, byte: u8| {
+            lucidd::registry::ModelCapabilities::now(
+                name,
+                lucidd::registry::ModelCid([byte; 32]),
+                "Q4_K_M",
+                8192,
+                1,
+                "llama.cpp",
+            )
+        };
+        let node_cfg = lucidd::node_config::NodeConfig {
+            providing_enabled: true,
+            approved_provide_models: vec!["shared-model".into()],
+            approved_local_models: vec!["shared-model".into(), "private-model".into()],
+            ..Default::default()
+        };
+        let dht = Arc::new(CountingDht::default());
+        let registry = ModelRegistry::new(NodeIdentity::generate(), dht.clone());
+        let puts = || dht.0.load(std::sync::atomic::Ordering::SeqCst);
+
+        // `--worker llama-cpp` (not Auto), approved sources are imported.
+        let rule = startup_dht_publication(false, false, node_cfg.providing_enabled, true);
+        assert_eq!(rule, StartupDhtPublication::ApprovedOnly);
+        registry.set_dht_allowed_models(Some(&node_cfg.approved_provide_models));
+
+        registry
+            .advertise_loaded(caps("private-model", 1))
+            .await
+            .unwrap();
+        assert_eq!(puts(), 0, "a local-only model must not reach the DHT");
+        assert!(registry
+            .local_models_async()
+            .await
+            .iter()
+            .any(|loaded| loaded.model_id == "private-model"));
+
+        registry
+            .advertise_loaded(caps("shared-model", 2))
+            .await
+            .unwrap();
+        assert!(puts() > 0, "an approved shared model is still published");
+    }
 
     #[tokio::test]
     async fn public_maintenance_does_not_wait_for_compound_mutation_gate() {
