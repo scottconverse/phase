@@ -174,6 +174,7 @@ async fn ps_reports_the_current_worker_snapshot_over_http() {
         policy,
         node_config: NodeConfigStore::load_or_default(Some(temp.path().join("node.toml"))).unwrap(),
         cached_probe: Default::default(),
+        fit_hardware: Default::default(),
         runtime_lock: Default::default(),
         started_at: tokio::time::Instant::now(),
         shard_stage_bridge_port: None,

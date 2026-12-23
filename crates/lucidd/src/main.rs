@@ -3273,7 +3273,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let probe_notify = Arc::new(tokio::sync::Notify::new());
     {
         let probe_cache = cached_probe.clone();
-        let fit_slot = fit_hardware.clone();
         let probe_notify = probe_notify.clone();
         let probe_slot = fit_hardware.clone();
         let probe_store = node_config_store.clone();
