@@ -1380,6 +1380,29 @@ impl Router {
                     );
                 }
             }
+            // A node that runs every model by itself refuses a model file
+            // larger than its memory. The refusal ends the request here: a
+            // locally installed model never falls back to another peer or to
+            // the public pool. A slice plan, when there is one, decides alone.
+            if matches!(quorum_route, crate::cluster::quorum::RouteQuorum::Unmanaged) {
+                if let Some(reason) = self
+                    .registry
+                    .local_unfit_reason(&local_model.model_cid)
+                    .await
+                {
+                    return (
+                        RouteDecision {
+                            local_only,
+                            via: RouteVia::Refused { reason },
+                            model_id: model_id.to_string(),
+                            fallback_peers: Vec::new(),
+                            explanation: "the model file is larger than this computer's memory"
+                                .to_string(),
+                        },
+                        None,
+                    );
+                }
+            }
             if let crate::cluster::quorum::RouteQuorum::NotReady { reason } = quorum_route {
                 return (
                     RouteDecision {
@@ -4270,6 +4293,9 @@ async fn prepare_inbound_relay<S>(
         .iter()
         .find(|caps| caps.model_cid == requested_cid)
         .ok_or_else(|| format!("model CID '{model_cid}' not loaded on this peer"))?;
+    if let Some(reason) = context.registry.local_unfit_reason(&requested_cid).await {
+        return Err(reason);
+    }
     if matches!(&job.payload, JobSpec::Inference(spec) if spec.uses_tools())
         && !tools::backend_supports_tool_calling(&local_model.backend)
     {

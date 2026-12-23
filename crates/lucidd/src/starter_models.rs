@@ -1734,6 +1734,60 @@ mod tests {
         assert!(tmp.exists());
     }
 
+    /// Every starter this code recommends for a computer must pass the
+    /// registry's fit limit on that computer, so a recommended download is
+    /// never refused or withheld afterwards.
+    #[test]
+    fn every_recommended_starter_passes_the_fit_limit_on_its_hardware() {
+        const GIB: u64 = 1 << 30;
+        // (name, backend, system memory GiB, memory per card GiB, cards)
+        let profiles: [(&str, &str, u64, Option<u64>, u32); 12] = [
+            ("8 GB Mac", "metal", 8, None, 1),
+            ("16 GB Mac", "metal", 16, None, 1),
+            ("24 GB Mac", "metal", 24, None, 1),
+            ("32 GB Mac", "metal", 32, None, 1),
+            ("36 GB Mac", "metal", 36, None, 1),
+            ("64 GB Mac", "metal", 64, None, 1),
+            ("8 GB GPU", "cuda", 16, Some(8), 1),
+            ("12 GB GPU", "cuda", 32, Some(12), 1),
+            ("16 GB GPU", "vulkan", 32, Some(16), 1),
+            ("24 GB GPU", "cuda", 64, Some(24), 1),
+            ("16 GB CPU", "cpu", 16, None, 0),
+            ("32 GB CPU", "cpu", 32, None, 0),
+        ];
+        for (name, backend, memory_gib, vram_gib, gpu_count) in profiles {
+            let memory = memory_gib * GIB;
+            let vram = vram_gib.map(|gib| gib * GIB);
+            // The same figure `probe_hardware_blocking` reports as
+            // `recommended_max_model_bytes`.
+            let recommended_max = match backend {
+                "metal" => (memory as f64 * 0.65) as u64,
+                "cuda" | "vulkan" => vram
+                    .map(|v| (v as f64 * 0.80) as u64)
+                    .unwrap_or((memory as f64 * 0.50) as u64),
+                _ => (memory as f64 * 0.50) as u64,
+            };
+            let limit = crate::registry::local_fit_limit_bytes(memory, backend, vram, gpu_count);
+            assert!(limit >= recommended_max, "{name}");
+            for free_disk_bytes in [0, 500 * GIB] {
+                let pick = recommend(DeviceCapacity {
+                    local_model_bytes: recommended_max,
+                    pool_bytes: 0,
+                    free_disk_bytes,
+                });
+                for file in pick.files() {
+                    assert!(
+                        file.size_bytes <= limit,
+                        "{name}: recommended starter {} has a {} byte file over the {limit} byte limit",
+                        pick.id,
+                        file.size_bytes
+                    );
+                }
+                assert!(pick.total_bytes() <= limit, "{name}: {}", pick.id);
+            }
+        }
+    }
+
     #[test]
     fn fit_badges_and_recommendation_follow_device_capacity() {
         const GIB: u64 = 1 << 30;
