@@ -2004,8 +2004,14 @@ fn detect_gpu_blocking(os: &str, arch: &str) -> (String, Option<String>, Option<
             }
             let mut smi_cmd = std::process::Command::new(smi);
             hide_windows_console(&mut smi_cmd);
-            apply_nvidia_smi_env(&mut smi_cmd);
+            // The empty environment is kept as it is on purpose. On Windows it
+            // makes `nvidia-smi.exe` fail (exit 255, "Failed to initialize
+            // NVML"; it needs `ProgramFiles`), so NVIDIA hosts are reported
+            // through the display-adapter list below, as before. Making this
+            // call succeed would change the backend label, the reported card
+            // and the device count on hosts with more than one GPU.
             smi_cmd
+                .env_clear()
                 .args([
                     "--query-gpu=name,memory.total",
                     "--format=csv,noheader,nounits",
@@ -2066,32 +2072,6 @@ fn parse_nvidia_smi_gpu_list(stdout: &str) -> Option<(String, Option<u64>, u32)>
     let (name, vram) = gpus.next()?;
     let devices = 1 + gpus.count();
     Some((name, vram, u32::try_from(devices).unwrap_or(u32::MAX)))
-}
-
-/// Environment `nvidia-smi.exe` needs on Windows. An empty environment makes
-/// it exit without printing any GPU (exit 255, `Failed to initialize NVML`),
-/// so keep the minimal system environment (`SystemRoot`/`WINDIR`, `PATH` and
-/// `ProgramFiles`, which NVML reads) and add the NVSMI folder, which ships the
-/// NVML support DLLs.
-fn apply_nvidia_smi_env(cmd: &mut std::process::Command) -> &mut std::process::Command {
-    #[cfg(windows)]
-    {
-        apply_minimal_tool_env(cmd);
-        let root = windows_system_root();
-        let root_text = root.to_string_lossy().trim_end_matches('\\').to_string();
-        let path = format!(
-            "{root_text}\\System32;{root_text};C:\\Program Files\\NVIDIA Corporation\\NVSMI"
-        );
-        let program_files = std::env::var_os("ProgramFiles")
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute())
-            .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
-        cmd.env("ProgramFiles", program_files).env("PATH", path)
-    }
-    #[cfg(not(windows))]
-    {
-        cmd.env_clear()
-    }
 }
 
 /// Registry class key holding one subkey per installed display adapter.
@@ -2501,18 +2481,30 @@ fn is_virtual_display_adapter(name: &str) -> bool {
 fn summarize_windows_display_adapters(
     adapters: &[WindowsDisplayAdapter],
 ) -> Option<(String, Option<u64>, u32)> {
-    let gpus: Vec<&WindowsDisplayAdapter> = adapters
-        .iter()
-        .filter(|a| {
-            if a.disabled || !a.present || is_virtual_display_adapter(&a.name) {
-                return false;
-            }
-            let lower = a.name.to_ascii_lowercase();
-            ["amd", "radeon", "nvidia", "geforce", "intel"]
-                .iter()
-                .any(|vendor| lower.contains(vendor))
-        })
-        .collect();
+    let real_gpus = |require_present: bool| -> Vec<&WindowsDisplayAdapter> {
+        adapters
+            .iter()
+            .filter(|a| {
+                if a.disabled
+                    || (require_present && !a.present)
+                    || is_virtual_display_adapter(&a.name)
+                {
+                    return false;
+                }
+                let lower = a.name.to_ascii_lowercase();
+                ["amd", "radeon", "nvidia", "geforce", "intel"]
+                    .iter()
+                    .any(|vendor| lower.contains(vendor))
+            })
+            .collect()
+    };
+    // The present-instance evidence can only remove some adapters. If it
+    // would remove every real GPU, the evidence is wrong (a registry read
+    // error looks like "no instance"), so it is ignored.
+    let mut gpus = real_gpus(true);
+    if gpus.is_empty() {
+        gpus = real_gpus(false);
+    }
     let primary = gpus
         .iter()
         .max_by_key(|a| a.dedicated_memory_bytes.unwrap_or(0))?;
@@ -3820,23 +3812,6 @@ mod tests {
     }
 
     #[test]
-    fn nvidia_smi_env_keeps_minimal_windows_variables() {
-        let mut cmd = std::process::Command::new("nvidia-smi");
-        apply_nvidia_smi_env(&mut cmd);
-        let envs: HashMap<std::ffi::OsString, Option<std::ffi::OsString>> = cmd
-            .get_envs()
-            .map(|(key, value)| (key.to_os_string(), value.map(|v| v.to_os_string())))
-            .collect();
-        if cfg!(windows) {
-            assert!(envs.contains_key(std::ffi::OsStr::new("SystemRoot")));
-            assert!(envs.contains_key(std::ffi::OsStr::new("ProgramFiles")));
-            assert!(envs.contains_key(std::ffi::OsStr::new("PATH")));
-        } else {
-            assert!(envs.is_empty(), "non-Windows clears the environment");
-        }
-    }
-
-    #[test]
     fn windows_registry_fixture_counts_only_the_real_gpu() {
         let names = format!(
             "{REG_KEY}\\0000\r\n    DriverDesc    REG_SZ    NVIDIA GeForce RTX 5070 Ti\r\n\r\n\
@@ -4038,6 +4013,35 @@ mod tests {
             "the live card's figure is kept"
         );
         assert_eq!(devices, 1, "the stale subkey is not a second GPU");
+    }
+
+    #[test]
+    fn windows_registry_absent_evidence_never_removes_every_real_gpu() {
+        let adapter = |name: &str, present: bool, disabled: bool| WindowsDisplayAdapter {
+            name: name.to_string(),
+            dedicated_memory_bytes: Some(8 * 1024 * 1024 * 1024),
+            disabled,
+            present,
+        };
+        // The only real GPU is marked absent: the evidence is ignored.
+        let lone = [
+            adapter("AMD Radeon RX 7800 XT", false, false),
+            adapter("Microsoft Basic Display Adapter", true, false),
+        ];
+        let (name, _, devices) = summarize_windows_display_adapters(&lone).unwrap();
+        assert_eq!(name, "AMD Radeon RX 7800 XT");
+        assert_eq!(devices, 1);
+        // A present GPU exists: the absent one stays excluded.
+        let mixed = [
+            adapter("AMD Radeon(TM) Graphics", false, false),
+            adapter("NVIDIA GeForce RTX 5070 Ti", true, false),
+        ];
+        let (name, _, devices) = summarize_windows_display_adapters(&mixed).unwrap();
+        assert_eq!(name, "NVIDIA GeForce RTX 5070 Ti");
+        assert_eq!(devices, 1);
+        // A disabled GPU is never brought back.
+        let disabled = [adapter("AMD Radeon RX 7800 XT", false, true)];
+        assert!(summarize_windows_display_adapters(&disabled).is_none());
     }
 
     #[test]
