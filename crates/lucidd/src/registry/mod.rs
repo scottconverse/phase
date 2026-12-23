@@ -1567,31 +1567,28 @@ pub enum PublicTextPlacement {
 type PublicTextPlacementProvider = Arc<dyn Fn(&str) -> PublicTextPlacement + Send + Sync>;
 
 /// All the memory this computer has for one model, when the hardware probe
-/// knows it for certain: system memory, plus the graphics card's own memory.
-/// A model file larger than this cannot be held in memory here.
+/// knows it for certain. `0` means "not known" and turns the check off.
 ///
-/// `0` means "not known" and turns the check off. That is the answer for
-/// every case the probe cannot see in full: an unknown memory size, a host
-/// reported as CPU-only (an operator-supplied runtime can still use a GPU
-/// the probe does not recognise), a card of unknown size, and several
-/// NVIDIA cards (the probe reports only the first card's memory).
+/// Today that is only unified memory (`metal`): the GPU shares system
+/// memory, so system memory is the whole figure. Every other probe result
+/// returns `0`, because the probe cannot see all the GPU memory: the
+/// `nvidia-smi` paths report the first card's size and no card from another
+/// vendor, the adapter list can miss or mis-size a card, and a host reported
+/// as `cpu` can still have a GPU that an operator-supplied runtime uses.
+/// The GPU arguments are taken so a later, more complete probe can widen
+/// this without a new call site.
+///
+/// This is a policy for what a node offers, not a proof that a model cannot
+/// start: `llama-server` maps the file from disk, so with few GPU layers a
+/// larger file can still run slowly.
 pub fn local_fit_limit_bytes(
     total_memory_bytes: u64,
     gpu_backend: &str,
-    gpu_vram_bytes: Option<u64>,
-    gpu_count: u32,
+    _gpu_vram_bytes: Option<u64>,
+    _gpu_count: u32,
 ) -> u64 {
-    if total_memory_bytes == 0 {
-        return 0;
-    }
-    match (gpu_backend, gpu_vram_bytes) {
-        // Unified memory: the GPU shares system memory.
-        ("metal", _) => total_memory_bytes,
-        // The adapter list reports the largest card and the card count.
-        ("vulkan", Some(vram)) => {
-            total_memory_bytes.saturating_add(vram.saturating_mul(u64::from(gpu_count.max(1))))
-        }
-        ("cuda", Some(vram)) if gpu_count <= 1 => total_memory_bytes.saturating_add(vram),
+    match gpu_backend {
+        "metal" => total_memory_bytes,
         _ => 0,
     }
 }
@@ -2919,6 +2916,9 @@ impl ModelRegistry {
             .store(limit_bytes, std::sync::atomic::Ordering::Release);
         let after = self.local_unfit_cids().await;
         for cid in after.difference(&before) {
+            if let Some(reason) = self.local_unfit_reason(cid).await {
+                info!(%reason, "not offering this model to the network");
+            }
             if let Err(error) = self.set_network_advertisement(cid, false).await {
                 warn!(%error, "could not pause the advertisement of a model that does not fit");
             }
