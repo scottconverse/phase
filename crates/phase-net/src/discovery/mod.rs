@@ -233,7 +233,8 @@ pub type BlobStreamHandler = Arc<
 >;
 
 /// Peer-connection callback. Fired once for every newly established libp2p
-/// connection, with the authenticated remote `PeerId`. The callback runs on
+/// connection, after its first Identify has registered the peer's addresses
+/// with Kademlia, with the authenticated remote `PeerId`. The callback runs on
 /// the swarm driver task and must not block; callers that need to do real
 /// work should hand it to their own task.
 pub type PeerConnectHandler = Arc<dyn Fn(PeerId) + Send + Sync + 'static>;
@@ -4857,12 +4858,14 @@ struct Driver {
     /// execution from the swarm event loop — one slow job no longer stalls
     /// peer connectivity.
     relay_reply_tx: mpsc::Sender<(ResponseChannel<JobRelayResponse>, JobRelayResponse)>,
-    /// Fired once per peer connection set, after the first Identify is
-    /// received and registered with Kademlia.
+    /// Fired once per connection, after the first Identify on it is received
+    /// and registered with Kademlia.
     peer_connect_handler: Arc<std::sync::RwLock<Option<PeerConnectHandler>>>,
-    /// Peers already reported to `peer_connect_handler` for a currently open
-    /// connection set. Cleared when the last connection to the peer closes.
-    peer_connect_notified: HashSet<PeerId>,
+    /// Open connections already reported to `peer_connect_handler`. An entry
+    /// is removed when its connection closes. Keyed by connection, not by
+    /// peer: a peer that restarts can reconnect while its dead connection
+    /// still looks open here, and that new connection must be reported.
+    peer_connect_notified: HashSet<ConnectionId>,
 }
 
 /// Local routes with explicit provenance, stored with the destination PeerId.
@@ -5984,13 +5987,7 @@ impl Driver {
             } => {
                 self.connection_paths.remove(&connection_id);
                 self.ping_failures.remove(&connection_id);
-                if !self
-                    .connection_paths
-                    .values()
-                    .any(|conn| conn.peer_id == peer_id)
-                {
-                    self.peer_connect_notified.remove(&peer_id);
-                }
+                self.peer_connect_notified.remove(&connection_id);
                 let best_remaining = self
                     .connection_paths
                     .values()
@@ -6089,7 +6086,11 @@ impl Driver {
 
     fn handle_identify_event(&mut self, event: identify::Event) {
         match event {
-            identify::Event::Received { peer_id, info, .. } => {
+            identify::Event::Received {
+                peer_id,
+                connection_id,
+                info,
+            } => {
                 self.track_observed_address(info.observed_addr);
                 for address in info.listen_addrs {
                     if !self.permits_peer_address(&address) {
@@ -6098,12 +6099,11 @@ impl Driver {
                     self.add_kademlia_address(peer_id, &address);
                     self.swarm.add_peer_address(peer_id, address);
                 }
-                // Notify only once per peer connection set, after Identify
-                // has registered the peer's addresses with Kademlia, so a
-                // republish pass can reach it. libp2p-identify re-sends
-                // Identify every 5 minutes and on pushes; those repeats are
-                // not new connections.
-                if self.peer_connect_notified.insert(peer_id) {
+                // Notify once per connection, after Identify has registered
+                // the peer's addresses with Kademlia, so a republish pass can
+                // reach it. libp2p-identify re-sends Identify every 5 minutes
+                // and on pushes; those repeats are not new connections.
+                if self.peer_connect_notified.insert(connection_id) {
                     let peer_connect = self
                         .peer_connect_handler
                         .read()
