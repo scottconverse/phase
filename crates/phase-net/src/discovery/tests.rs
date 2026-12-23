@@ -850,7 +850,7 @@ async fn peer_connect_handler_fires_only_once_per_connection() {
 }
 
 #[tokio::test]
-async fn peer_connect_handler_fires_again_after_last_connection_closes() {
+async fn peer_connect_handler_fires_once_for_each_new_connection() {
     let discovery = Discovery::new(DiscoveryConfig::default()).expect("discovery");
     let key = Keypair::generate_ed25519().public();
     let peer = key.to_peer_id();
@@ -875,7 +875,9 @@ async fn peer_connect_handler_fires_again_after_last_connection_closes() {
         );
         driver.handle_identify_event(identify_received_event(peer, first, &key));
 
-        // A second connection to the same peer identifies: still no re-fire.
+        // A second connection to the same peer identifies: it is a new
+        // connection (a restarted peer can reconnect while its dead
+        // connection still looks open), so it notifies.
         driver.connection_paths.insert(
             second,
             ReachabilityConnection {
@@ -885,11 +887,11 @@ async fn peer_connect_handler_fires_again_after_last_connection_closes() {
         );
         driver.handle_identify_event(identify_received_event(peer, second, &key));
 
-        // Closing one of two connections must not clear the notified peer.
+        // Closing the other connection does not make this one new again.
         close_driver_connection(driver, peer, first);
         driver.handle_identify_event(identify_received_event(peer, second, &key));
 
-        // Closing the last connection clears it, so a reconnect notifies again.
+        // After the last connection closes, a reconnect notifies again.
         close_driver_connection(driver, peer, second);
         driver.connection_paths.insert(
             third,
@@ -904,8 +906,8 @@ async fn peer_connect_handler_fires_again_after_last_connection_closes() {
 
     assert_eq!(
         *seen.lock().unwrap(),
-        vec![peer, peer],
-        "the first connection and a reconnect notify once each; repeated Identifies and a non-last close do not"
+        vec![peer, peer, peer],
+        "each of the three connections notifies once; a repeated Identify on an open connection does not"
     );
 }
 
