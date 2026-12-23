@@ -4828,6 +4828,60 @@ mod tests {
                 ram: 64 * GIB,
                 integrated: false,
             },
+            Case {
+                label: "Intel Arc Pro 140T-style integrated, registry only",
+                name: "Intel(R) Arc(TM) Pro 140T GPU",
+                mib: 16384,
+                uma: None,
+                registry: Some(16 * GIB),
+                ram: 32 * GIB,
+                integrated: true,
+            },
+            Case {
+                label: "AMD Radeon Pro Graphics APU, registry only",
+                name: "AMD Radeon Pro Graphics",
+                mib: 2048,
+                uma: None,
+                registry: Some(512 * MIB),
+                ram: 32 * GIB,
+                integrated: true,
+            },
+            Case {
+                label: "AMD RX 6800 16 GB on 24 GB RAM, registry only",
+                name: "AMD Radeon RX 6800",
+                mib: 16384,
+                uma: None,
+                registry: Some(16 * GIB),
+                ram: 24 * GIB,
+                integrated: false,
+            },
+            Case {
+                label: "AMD RX 7800 XT 16 GB on 24 GB RAM, registry only",
+                name: "AMD Radeon RX 7800 XT",
+                mib: 16384,
+                uma: None,
+                registry: Some(16 * GIB),
+                ram: 24 * GIB,
+                integrated: false,
+            },
+            Case {
+                label: "AMD RX 6700 XT 12 GB on 16 GB RAM, registry only",
+                name: "AMD Radeon RX 6700 XT",
+                mib: 12288,
+                uma: None,
+                registry: Some(12 * GIB),
+                ram: 16 * GIB,
+                integrated: false,
+            },
+            Case {
+                label: "NVIDIA RTX 5090 32 GB on 32 GB RAM, registry only",
+                name: "NVIDIA GeForce RTX 5090",
+                mib: 32768,
+                uma: None,
+                registry: Some(32 * GIB),
+                ram: 32 * GIB,
+                integrated: false,
+            },
         ];
         for case in cases {
             let device = if let Some(uma) = case.uma {
@@ -4842,14 +4896,86 @@ mod tests {
             let (_, _, vram, _, integrated) =
                 summarize_llama_devices(&[device], &adapters, case.ram).unwrap();
             assert_eq!(integrated, case.integrated, "{}", case.label);
-            if case.integrated {
-                assert_eq!(vram, None, "{}", case.label);
+            let listed_bytes = case.mib * MIB;
+            let expected_vram = if case.integrated {
+                None
             } else {
-                let listed_bytes = case.mib * MIB;
-                let expected = case
-                    .registry
-                    .map_or(listed_bytes, |registry| listed_bytes.min(registry));
-                assert_eq!(vram, Some(expected), "{}", case.label);
+                Some(
+                    case.registry
+                        .map_or(listed_bytes, |registry| listed_bytes.min(registry)),
+                )
+            };
+            assert_eq!(vram, expected_vram, "{}", case.label);
+
+            // The resulting budget may never exceed the card's own dedicated
+            // memory when discrete, nor physical RAM when integrated.
+            let profile =
+                evaluate_contribution_profile_for("vulkan", integrated, case.ram, vram, 1024 * GIB);
+            if case.integrated {
+                assert!(
+                    profile.max_memory_budget_bytes <= case.ram,
+                    "{}: max budget {} above physical RAM {}",
+                    case.label,
+                    profile.max_memory_budget_bytes,
+                    case.ram
+                );
+                assert!(
+                    profile.recommended_memory_budget_bytes <= case.ram,
+                    "{}: recommended budget {} above physical RAM {}",
+                    case.label,
+                    profile.recommended_memory_budget_bytes,
+                    case.ram
+                );
+            } else {
+                let dedicated = expected_vram.unwrap();
+                assert!(
+                    dedicated <= case.registry.unwrap_or(listed_bytes),
+                    "{}: dedicated VRAM {} above the card's own memory",
+                    case.label,
+                    dedicated
+                );
+                assert!(
+                    profile.max_memory_budget_bytes <= dedicated,
+                    "{}: max budget {} above the card's dedicated memory {}",
+                    case.label,
+                    profile.max_memory_budget_bytes,
+                    dedicated
+                );
+                assert!(
+                    profile.recommended_memory_budget_bytes <= dedicated,
+                    "{}: recommended budget {} above the card's dedicated memory {}",
+                    case.label,
+                    profile.recommended_memory_budget_bytes,
+                    dedicated
+                );
+            }
+
+            // The registry fallback path (no llama-server probe) must reach
+            // the same classification and keep the same dedicated ceiling.
+            if let Some(registry) = case.registry {
+                let (name, registry_vram, devices, registry_integrated) =
+                    summarize_windows_display_adapters(&adapters, case.ram).unwrap();
+                assert_eq!(name, case.name, "{}", case.label);
+                assert_eq!(devices, 1, "{}", case.label);
+                assert_eq!(
+                    registry_integrated, case.integrated,
+                    "{} (registry path)",
+                    case.label
+                );
+                assert_eq!(
+                    registry_vram, expected_vram,
+                    "{} (registry path)",
+                    case.label
+                );
+                if !case.integrated {
+                    assert!(
+                        registry_vram.unwrap() <= registry,
+                        "{}: registry VRAM {} above registry dedicated {}",
+                        case.label,
+                        registry_vram.unwrap(),
+                        registry
+                    );
+                }
             }
         }
     }
