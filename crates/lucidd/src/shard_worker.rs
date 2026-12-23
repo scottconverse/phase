@@ -1938,7 +1938,8 @@ const MANAGED_RPC_ACCEPT_CONFIRM_TIMEOUT: Duration = Duration::from_secs(2);
 const MANAGED_RPC_SERVER_SETTLE: Duration = Duration::from_millis(300);
 const MANAGED_RPC_SERVER_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 const MANAGED_RPC_SERVER_PROBE_INTERVAL: Duration = Duration::from_millis(100);
-/// Bound on waiting for the guard to exit once its lifeline is closed.
+/// Bound on waiting for the child to exit once it is told to stop: the
+/// guard after its lifeline closes (Unix), the server after its kill (Windows).
 const MANAGED_RPC_REAP_TIMEOUT: Duration = Duration::from_secs(5);
 const MANAGED_RPC_MAX_LOG_LINE_BYTES: usize = 4 * 1024;
 
@@ -2336,7 +2337,8 @@ impl Drop for ManagedShardRpcProvider {
     fn drop(&mut self) {
         // The manager notices and cleans up on its own while the runtime
         // lives. If it is torn down instead, dropping the server closes its
-        // lifeline, and the guard kills it.
+        // lifeline, and the guard kills it (Unix); on Windows `kill_on_drop`
+        // and the kill-on-close job stop it.
         self.stop.send_replace(true);
     }
 }
@@ -2367,8 +2369,9 @@ struct ManagedRpcServer {
 
 impl Drop for ManagedRpcServer {
     fn drop(&mut self) {
-        // Dropping also closes the lifeline, so the guard kills the server
-        // even if `kill_on_drop` takes the guard down first.
+        // Unix: dropping also closes the lifeline, so the guard kills the
+        // server even if `kill_on_drop` takes the guard down first. Windows:
+        // `kill_on_drop` kills the server and dropping the job closes it.
         self.log_drain.abort();
     }
 }
@@ -2734,7 +2737,8 @@ async fn spawn_managed_rpc_server(config: &ManagedRpcServerConfig) -> Result<Man
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         cmd.stdin(Stdio::null());
     }
-    // Nothing from lucidd's environment reaches the guard or the server.
+    // Start empty: nothing from lucidd's environment reaches the guard or
+    // the server, except the few Windows values added below.
     cmd.env_clear();
     #[cfg(unix)]
     cmd.env("PATH", "/usr/bin:/bin");
@@ -2791,7 +2795,7 @@ async fn spawn_managed_rpc_server(config: &ManagedRpcServerConfig) -> Result<Man
     );
     let mut child = cmd.spawn().with_context(|| spawn_error)?;
     // Narrow crash window: the child starts runnable before it is assigned
-    // below, so a lucidd crash or SIGKILL in this one-call gap can leave the
+    // below, so a lucidd crash or forced stop in this one-call gap can leave the
     // server outside the job. Creation-time association
     // (`PROC_THREAD_ATTRIBUTE_JOB_LIST`) would close it, but neither std nor
     // tokio's `Command` exposes a `STARTUPINFOEX` attribute list on stable
@@ -2921,7 +2925,8 @@ async fn wait_managed_rpc_server_ready(
 /// before this returns: on Unix closing the lifeline makes the guard SIGKILL
 /// the server, reap it, and exit; on Windows the child is the server, so it is
 /// killed directly and its kill-on-close job is closed so any descendants it
-/// started are terminated too. Killing both directly is only the fallback.
+/// started are terminated too. On Unix, killing the server and the guard
+/// directly is only the fallback.
 async fn reap_managed_rpc_server(server: &mut ManagedRpcServer) {
     drop(server.lifeline.take());
     // Windows has no lifeline to close: stop the direct child now, then wait.
@@ -2933,6 +2938,12 @@ async fn reap_managed_rpc_server(server: &mut ManagedRpcServer) {
         .await
         .is_err()
     {
+        #[cfg(not(windows))]
+        tracing::warn!(
+            port = server.port,
+            "ggml-rpc-server guard did not exit after its lifeline closed; killing the server and its guard"
+        );
+        #[cfg(windows)]
         tracing::warn!(
             port = server.port,
             "ggml-rpc-server did not exit after it was stopped; killing it"
@@ -2961,6 +2972,9 @@ async fn reap_managed_rpc_server(server: &mut ManagedRpcServer) {
         #[cfg(windows)]
         drop(server.job.take());
         if let Err(error) = server.child.kill().await {
+            #[cfg(not(windows))]
+            tracing::warn!(%error, port = server.port, "failed to kill the ggml-rpc-server guard");
+            #[cfg(windows)]
             tracing::warn!(%error, port = server.port, "failed to kill ggml-rpc-server");
         }
     }
@@ -4094,15 +4108,14 @@ export PHASE_FAKE_GGML_RPC_BIND_DELAY_MS={bind_delay}
         fn fake_rpc_server_search_dirs(test_exe: &Path) -> Vec<PathBuf> {
             // Walk up to the profile directory (whatever name cargo gave it:
             // `debug`, `release`, or a custom `--profile`), identified by the
-            // `deps/` directory that holds the integration-test binaries. The
-            // same profile also holds build-script output under
-            // `build/<pkg>/<hash>/out/`.
+            // `deps/` directory that holds the integration-test binaries, or
+            // by a `build/lucidd/` directory.
             let mut search_dirs: Vec<PathBuf> = Vec::new();
             for ancestor in test_exe.ancestors().skip(1) {
                 search_dirs.push(ancestor.to_path_buf());
                 let deps = ancestor.join("deps");
-                // Newer cargo layouts keep test binaries only under
-                // `build/<pkg>/<hash>/out/`, with no `deps/` directory.
+                // Also search `build/lucidd/<hash>/out/`, in case a cargo
+                // layout puts the binary there and has no `deps/` directory.
                 if deps.is_dir() || ancestor.join("build").join("lucidd").is_dir() {
                     search_dirs.push(deps);
                     if let Ok(entries) = std::fs::read_dir(ancestor.join("build").join("lucidd")) {
@@ -4140,8 +4153,9 @@ export PHASE_FAKE_GGML_RPC_BIND_DELAY_MS={bind_delay}
         }
 
         /// A server spawned on Windows, waited ready, and then killed by
-        /// closing its Job Object handle (what happens when lucidd exits or
-        /// crashes, SIGKILL included).
+        /// closing its Job Object handle. Windows closes that handle when
+        /// lucidd exits or is terminated; this test closes it in-process and
+        /// does not kill a parent process.
         #[cfg(windows)]
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn windows_managed_server_runs_directly_and_dies_with_its_job() {
