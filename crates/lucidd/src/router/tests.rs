@@ -5214,7 +5214,7 @@ async fn relay_refuses_a_model_over_the_fit_limit_without_dispatch_or_detail() {
     let manifest = inference_manifest(&NodeIdentity::generate(), &cid.to_hex(), None);
     let response = handler(PeerId::random(), serde_json::to_vec(&manifest).unwrap()).await;
     assert!(
-        !matches!(&response, JobRelayResponse::Err { reason } if reason.contains("too large")),
+        !matches!(&response, JobRelayResponse::Err { reason } if reason == LOCAL_UNFIT_RELAY_REFUSAL),
         "{response:?}"
     );
     assert_eq!(

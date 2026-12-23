@@ -2755,8 +2755,9 @@ impl ModelRegistry {
             }
         }
 
-        // A model that does not fit this computer is never published, so it
-        // must not count as "published" below.
+        // A model over the fit limit gets no model advertisement here, so
+        // it must not count as "published" below. (Its alias record is
+        // unchanged.)
         let unfit = self.local_unfit_cids().await;
         let loaded_snapshot: Vec<ModelCapabilities> = self
             .loaded
@@ -2813,8 +2814,10 @@ impl ModelRegistry {
         }
         let cid = caps.model_cid;
 
-        // A model file larger than the fit limit stays loaded (the catalog
-        // and the local API still show it) but is not offered to the network.
+        // A model file larger than the fit limit stays loaded (the local API
+        // still lists it and local requests still run it) but is not offered
+        // to the network: no advertisement, and the network catalogs leave it
+        // out.
         let unfit_reason = self.local_unfit_reason(&cid).await;
         if !self.is_model_dht_publishable(&caps.model_id) || unfit_reason.is_some() {
             let mut loaded = self.loaded.write().await;
@@ -2938,9 +2941,11 @@ impl ModelRegistry {
         }
     }
 
-    /// Why `model_cid` is not offered to the network, or `None` when it is
-    /// or when the limit or the model's size is not known. The answer is
-    /// computed from the installed size each time, so it cannot go stale.
+    /// Why the fit limit keeps `model_cid` off the network, or `None` when
+    /// the limit does not apply to it: the model fits, or the limit or the
+    /// model's size is not known. (`None` does not mean the model is offered;
+    /// sharing can be off for other reasons.) The answer is computed from the
+    /// installed size each time, so it cannot go stale.
     pub async fn local_unfit_reason(&self, model_cid: &ModelCid) -> Option<String> {
         let limit = self
             .local_fit_limit_bytes
@@ -2977,12 +2982,13 @@ impl ModelRegistry {
 
     /// Pause or resume the network advertisement of a loaded model while
     /// keeping it in the local loaded set, so this node still routes local
-    /// requests to it. Used by slice-quorum clusters: a model is offered to
-    /// the network only while all of its slices are online.
+    /// requests to it. Used by slice-quorum clusters (a model is offered to
+    /// the network only while all of its slices are online) and by
+    /// [`Self::set_local_fit_limit`].
     ///
     /// Pausing stops the refresh task and excludes the model from the next
     /// catalog publication. Existing records lapse within [`ADVERTISEMENT_TTL`].
-    /// Resuming republishes at once.
+    /// Resuming republishes at once, unless the model is over the fit limit.
     /// Unknown CIDs are ignored.
     pub async fn set_network_advertisement(
         &self,

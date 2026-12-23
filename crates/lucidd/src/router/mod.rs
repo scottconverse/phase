@@ -4300,8 +4300,8 @@ async fn prepare_inbound_relay<S>(
         return Err("model not approved for public donation".into());
     }
     inbound_policy_allows(context, tier, &local_model.model_id)?;
-    // Checked last, and with no detail: a caller that is not allowed to use
-    // this model learns nothing about it or about this computer.
+    // Checked after authorization and policy, and with no detail: the fixed
+    // text gives a caller no file size and no memory figure.
     if context
         .registry
         .local_unfit_reason(&requested_cid)
