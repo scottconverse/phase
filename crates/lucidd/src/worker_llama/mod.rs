@@ -235,6 +235,9 @@ pub struct LlamaCppConfig {
     /// Device name passed as `--device` on every spawn. On Windows with
     /// several Vulkan adapters LUCID pins the one device it counts and
     /// advertises (`VulkanN` from the pinned `llama-server --list-devices`).
+    /// With `--rpc` endpoints the spawn asks the binary for the listed `RPC*`
+    /// devices and puts them ahead of this one, or skips `--device`
+    /// altogether when the listing cannot be matched one-to-one.
     /// `None` lets llama.cpp pick its default devices.
     pub device: Option<String>,
 

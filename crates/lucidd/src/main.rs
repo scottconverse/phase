@@ -929,9 +929,12 @@ fn validate_local_wasm_cli(
 /// device name, not a raw `GGML_VK_VISIBLE_DEVICES` index which ggml maps
 /// before filtering and deduplication, so it can pin the wrong GPU. The
 /// binary path is resolved (canonicalized) first so `llama-server` and
-/// `ggml-rpc-server` share the same resolved path and probe result; sharded
-/// spawns extend the list with the `RPC0..` helper devices. Both pinned
-/// `llama-server` and `ggml-rpc-server` (b13526) accept `--device`.
+/// `ggml-rpc-server` share the same resolved path and probe result. Sharded
+/// spawns do not derive RPC device names from the endpoint count: the worker
+/// asks the verified binary with `--rpc <endpoints> -v --list-devices` and
+/// puts the listed `RPC*` devices ahead of the local device, or omits
+/// `--device` for that spawn when the listing does not match one-to-one. Both
+/// pinned `llama-server` and `ggml-rpc-server` (b13526) accept `--device`.
 ///
 /// The Windows path runs a subprocess; callers on async threads must call it
 /// from `tokio::task::spawn_blocking`.
