@@ -3535,7 +3535,7 @@ mod tests {
             "\r\n{REG_KEY}\\0000\r\n    HardwareInformation.qwMemorySize    REG_QWORD    0x1800000000\r\n\r\n\
              End of search: 1 match(es) found.\r\n"
         );
-        let adapters = parse_windows_display_adapters(&names, &memory, "", "", "");
+        let adapters = parse_windows_display_adapters(&names, &memory);
         assert_eq!(adapters.len(), 2);
         let (name, vram, devices) = summarize_windows_display_adapters(&adapters).unwrap();
         assert_eq!(name, "AMD Radeon(TM) 8060S Graphics");
@@ -3564,7 +3564,7 @@ mod tests {
             "{REG_KEY}\\0000\r\n    HardwareInformation.qwMemorySize    REG_QWORD    0x8000000\r\n\r\n\
              {REG_KEY}\\0001\r\n    HardwareInformation.qwMemorySize    REG_QWORD    0x600000000\r\n"
         );
-        let adapters = parse_windows_display_adapters(&names, &memory, "", "", "");
+        let adapters = parse_windows_display_adapters(&names, &memory);
         let (name, vram, devices) = summarize_windows_display_adapters(&adapters).unwrap();
         assert_eq!(name, "AMD Radeon RX 7900 XTX");
         assert_eq!(vram, Some(24 * 1024 * 1024 * 1024));
@@ -3577,12 +3577,11 @@ mod tests {
             "{REG_KEY}\\0000\r\n    DriverDesc    REG_SZ    Microsoft Basic Display Adapter\r\n\r\n\
              {REG_KEY}\\0001\r\n    DriverDesc    REG_SZ    Microsoft Remote Display Adapter\r\n"
         );
-        let adapters = parse_windows_display_adapters(&names, "", "", "", "");
+        let adapters = parse_windows_display_adapters(&names, "");
         assert_eq!(adapters.len(), 2);
         assert!(summarize_windows_display_adapters(&adapters).is_none());
         assert!(
-            summarize_windows_display_adapters(&parse_windows_display_adapters("", "", "", "", ""))
-                .is_none()
+            summarize_windows_display_adapters(&parse_windows_display_adapters("", "")).is_none()
         );
     }
 
@@ -3590,7 +3589,7 @@ mod tests {
     fn windows_gpu_without_memory_value_is_still_detected() {
         let names =
             format!("{REG_KEY}\\0000\r\n    DriverDesc    REG_SZ    AMD Radeon 780M Graphics\r\n");
-        let adapters = parse_windows_display_adapters(&names, "", "", "", "");
+        let adapters = parse_windows_display_adapters(&names, "");
         let (name, vram, devices) = summarize_windows_display_adapters(&adapters).unwrap();
         assert_eq!(name, "AMD Radeon 780M Graphics");
         assert_eq!(vram, None);
