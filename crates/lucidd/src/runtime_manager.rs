@@ -1172,6 +1172,52 @@ fn apply_minimal_tool_env(cmd: &mut std::process::Command) -> &mut std::process:
     cmd
 }
 
+/// Wall-clock budget for one hardware-probe child (`nvidia-smi`, `reg.exe`).
+const HARDWARE_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Run a prepared child with stdout captured and a hard wall-clock timeout.
+/// On timeout the child is killed and reaped and its pipe reader joined.
+/// Returns `None` when the child cannot start or does not finish in time; a
+/// non-zero exit status is returned so each caller can decide what it means.
+fn run_bounded_command(
+    cmd: &mut std::process::Command,
+    timeout: Duration,
+) -> Option<std::process::Output> {
+    fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> std::thread::JoinHandle<Vec<u8>> {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let _ = pipe.read_to_end(&mut buf);
+            }
+            buf
+        })
+    }
+    cmd.stdout(Stdio::piped()).stderr(Stdio::null());
+    let mut child = cmd.spawn().ok()?;
+    let stdout_reader = drain(child.stdout.take());
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_reader.join();
+                return None;
+            }
+        }
+    };
+    let stdout = stdout_reader.join().ok()?;
+    Some(std::process::Output {
+        status,
+        stdout,
+        stderr: Vec::new(),
+    })
+}
+
 /// Validate every entry in a `.tar.gz` (or, on Windows, `.zip`) before
 /// unpacking (rejecting `..`, leading `/`, or non-regular/non-dir/non-internal
 /// entries), unpack into a private staging directory, atomically move into
@@ -1914,15 +1960,14 @@ fn detect_gpu_blocking(os: &str, arch: &str) -> (String, Option<String>, Option<
             }
             let mut smi_cmd = std::process::Command::new(smi);
             hide_windows_console(&mut smi_cmd);
-            if let Ok(out) = smi_cmd
+            smi_cmd
                 .env_clear()
                 .args([
                     "--query-gpu=name,memory.total",
                     "--format=csv,noheader,nounits",
                 ])
-                .stdin(Stdio::null())
-                .output()
-            {
+                .stdin(Stdio::null());
+            if let Some(out) = run_bounded_command(&mut smi_cmd, HARDWARE_PROBE_TIMEOUT) {
                 if out.status.success() {
                     let line = String::from_utf8_lossy(&out.stdout);
                     if let Some((name, vram, devices)) = parse_nvidia_smi_gpu_list(&line) {
@@ -1956,14 +2001,13 @@ fn detect_gpu_blocking(os: &str, arch: &str) -> (String, Option<String>, Option<
             let mut smi_cmd = std::process::Command::new(smi);
             hide_windows_console(&mut smi_cmd);
             apply_nvidia_smi_env(&mut smi_cmd);
-            if let Ok(out) = smi_cmd
+            smi_cmd
                 .args([
                     "--query-gpu=name,memory.total",
                     "--format=csv,noheader,nounits",
                 ])
-                .stdin(Stdio::null())
-                .output()
-            {
+                .stdin(Stdio::null());
+            if let Some(out) = run_bounded_command(&mut smi_cmd, HARDWARE_PROBE_TIMEOUT) {
                 if out.status.success() {
                     let line = String::from_utf8_lossy(&out.stdout);
                     if let Some((name, vram, devices)) = parse_nvidia_smi_gpu_list(&line) {
@@ -1990,8 +2034,8 @@ fn detect_gpu_blocking(os: &str, arch: &str) -> (String, Option<String>, Option<
 }
 
 /// Parse `nvidia-smi --query-gpu=name,memory.total --format=csv,noheader,nounits`
-/// into `(first GPU name, its VRAM in bytes, GPU count)`. Empty output means
-/// nvidia-smi found no GPU.
+/// into `(first GPU name, its VRAM in bytes, GPU count)`. Empty output or a
+/// non-CSV line (such as an error banner) means nvidia-smi found no GPU.
 fn parse_nvidia_smi_gpu_list(stdout: &str) -> Option<(String, Option<u64>, u32)> {
     let mut lines = stdout
         .lines()
@@ -2000,18 +2044,20 @@ fn parse_nvidia_smi_gpu_list(stdout: &str) -> Option<(String, Option<u64>, u32)>
     let first = lines.next()?;
     let mut parts = first.split(',').map(str::trim);
     let name = parts.next().filter(|s| !s.is_empty())?.to_owned();
-    let vram = parts
-        .next()
-        .and_then(|s| s.parse::<u64>().ok())
+    let memory = parts.next()?;
+    let vram = memory
+        .parse::<u64>()
+        .ok()
         .map(|mib| mib.saturating_mul(1024 * 1024));
     let devices = 1 + lines.count();
     Some((name, vram, u32::try_from(devices).unwrap_or(u32::MAX)))
 }
 
 /// Environment `nvidia-smi.exe` needs on Windows. An empty environment makes
-/// it exit successfully without printing any GPU, so keep the minimal system
-/// environment (`SystemRoot`/`WINDIR` plus a fixed `PATH`) and add the NVSMI
-/// folder, which ships the NVML support DLLs.
+/// it exit without printing any GPU (exit 255, `Failed to initialize NVML`),
+/// so keep the minimal system environment (`SystemRoot`/`WINDIR`, `PATH` and
+/// `ProgramFiles`, which NVML reads) and add the NVSMI folder, which ships the
+/// NVML support DLLs.
 fn apply_nvidia_smi_env(cmd: &mut std::process::Command) -> &mut std::process::Command {
     #[cfg(windows)]
     {
@@ -2021,7 +2067,11 @@ fn apply_nvidia_smi_env(cmd: &mut std::process::Command) -> &mut std::process::C
         let path = format!(
             "{root_text}\\System32;{root_text};C:\\Program Files\\NVIDIA Corporation\\NVSMI"
         );
-        cmd.env("PATH", path)
+        let program_files = std::env::var_os("ProgramFiles")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
+        cmd.env("ProgramFiles", program_files).env("PATH", path)
     }
     #[cfg(not(windows))]
     {
@@ -2032,6 +2082,16 @@ fn apply_nvidia_smi_env(cmd: &mut std::process::Command) -> &mut std::process::C
 /// Registry class key holding one subkey per installed display adapter.
 const WINDOWS_DISPLAY_CLASS_KEY: &str =
     r"HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}";
+
+/// Device instance keys. `ConfigFlags` lives on each instance key here, not
+/// on the class subkey; the instance's `Driver` value names the class subkey
+/// (`{4d36e968-e325-11ce-bfc1-08002be10318}\000N`) it backs.
+const WINDOWS_DISPLAY_ENUM_KEY: &str = r"HKLM\SYSTEM\CurrentControlSet\Enum\PCI";
+
+/// Driver service keys. A service's `Enum` key lists only the device
+/// instances currently present for that driver; a class subkey left behind
+/// by a card moved to another slot has no entry there.
+const WINDOWS_SERVICES_KEY: &str = r"HKLM\SYSTEM\CurrentControlSet\Services";
 
 /// Windows directory, from `SystemRoot` when it is an absolute path.
 fn windows_system_root() -> PathBuf {
@@ -2054,35 +2114,61 @@ fn has_windows_vulkan_runtime() -> bool {
 struct WindowsDisplayAdapter {
     name: String,
     dedicated_memory_bytes: Option<u64>,
-    /// `ConfigFlags` has CONFIGFLAG_DISABLED set: the device is not present.
+    /// `ConfigFlags` on the `Enum\PCI` instance has CONFIGFLAG_DISABLED set.
     disabled: bool,
+    /// A present `Enum\PCI` device instance whose driver-service `Enum` key
+    /// lists it backs this class subkey (stale subkeys left by a moved card
+    /// do not).
+    present: bool,
 }
 
 /// Read every display adapter's `DriverDesc` and 64-bit
-/// `HardwareInformation.qwMemorySize` with the system `reg.exe`.
+/// `HardwareInformation.qwMemorySize` from the class key, plus `ConfigFlags`,
+/// `Driver` and `Service` from the device instance keys under `Enum\PCI` and
+/// the present-instance lists under `Services\<driver>\Enum`, with the system
+/// `reg.exe`.
 fn query_windows_display_adapters() -> Option<Vec<WindowsDisplayAdapter>> {
     let reg = windows_system_root().join("System32").join("reg.exe");
     if !reg.is_file() {
         return None;
     }
-    let run = |value: &str| -> Option<String> {
+    let run = |args: &[&str]| -> Option<String> {
         let mut cmd = std::process::Command::new(&reg);
         hide_windows_console(&mut cmd);
         apply_minimal_tool_env(&mut cmd);
-        let out = cmd
-            .args(["query", WINDOWS_DISPLAY_CLASS_KEY, "/s", "/v", value])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-            .ok()?;
+        cmd.args(args).stdin(Stdio::null());
+        let out = run_bounded_command(&mut cmd, HARDWARE_PROBE_TIMEOUT)?;
         // `reg query` exits non-zero when no subkey has the value; that is
-        // "unknown", not an error, for the memory query.
+        // "unknown", not an error, for the optional queries.
         Some(String::from_utf8_lossy(&out.stdout).into_owned())
     };
-    let names = run("DriverDesc")?;
-    let memory = run("HardwareInformation.qwMemorySize").unwrap_or_default();
-    let flags = run("ConfigFlags").unwrap_or_default();
-    Some(parse_windows_display_adapters(&names, &memory, &flags))
+    let query_value = |key: &str, value: &str| run(&["query", key, "/s", "/v", value]);
+    let names = query_value(WINDOWS_DISPLAY_CLASS_KEY, "DriverDesc")?;
+    let memory = query_value(
+        WINDOWS_DISPLAY_CLASS_KEY,
+        "HardwareInformation.qwMemorySize",
+    )
+    .unwrap_or_default();
+    let enum_flags = query_value(WINDOWS_DISPLAY_ENUM_KEY, "ConfigFlags").unwrap_or_default();
+    let enum_driver = query_value(WINDOWS_DISPLAY_ENUM_KEY, "Driver").unwrap_or_default();
+    let enum_service = query_value(WINDOWS_DISPLAY_ENUM_KEY, "Service").unwrap_or_default();
+    let mut service_instances = String::new();
+    for service in display_driver_services(&names, &enum_driver, &enum_service) {
+        // The `Enum` key holds each present instance as a direct value
+        // (`0    REG_SZ    PCI\...\<instance>`), so no `/s` is needed.
+        let key = format!("{WINDOWS_SERVICES_KEY}\\{service}\\Enum");
+        if let Some(out) = run(&["query", &key]) {
+            service_instances.push_str(&out);
+            service_instances.push('\n');
+        }
+    }
+    Some(parse_windows_display_adapters(
+        &names,
+        &memory,
+        &enum_flags,
+        &enum_driver,
+        &service_instances,
+    ))
 }
 
 /// Parse `reg query ... /s /v <value>` output into `(subkey, type, data)`.
@@ -2136,30 +2222,135 @@ fn parse_reg_dword(value_type: &str, data: &str) -> Option<u32> {
     u32::from_str_radix(data.trim().trim_start_matches("0x"), 16).ok()
 }
 
-/// Join the `DriverDesc`, memory-size and `ConfigFlags` query outputs by
-/// registry subkey. `CONFIGFLAG_DISABLED` (bit 0) marks a device that is not
-/// present, such as a stale entry left by a driver update.
+/// Lowercased class key for an `Enum\PCI` instance's `Driver` value
+/// (`{4d36e968-e325-11ce-bfc1-08002be10318}\000N`).
+fn class_key_from_driver(enum_driver_value: &str) -> String {
+    format!(
+        r"hkey_local_machine\system\currentcontrolset\control\class\{}",
+        enum_driver_value.trim().to_ascii_lowercase()
+    )
+}
+
+/// `pci\ven_...\<instance>` part of a lowercased `Enum\PCI` key, the form a
+/// driver service's `Enum` key lists for present devices.
+fn enum_instance_id(enum_key_lower: &str) -> Option<&str> {
+    let (_, after) = enum_key_lower.split_once(r"\enum\")?;
+    Some(after)
+}
+
+/// Lowercased class subkeys whose `Enum\PCI` device instance has
+/// `CONFIGFLAG_DISABLED` (bit 0) set in its `ConfigFlags`. `ConfigFlags` lives
+/// on the `Enum` instance key, whose `Driver` value names the class subkey.
+fn disabled_display_class_keys(enum_config_flags: &str, enum_driver: &str) -> HashSet<String> {
+    let drivers: HashMap<String, String> = parse_reg_query_values(enum_driver)
+        .into_iter()
+        .filter(|(_, ty, _)| ty == "REG_SZ")
+        .map(|(key, _, data)| (key.to_ascii_lowercase(), class_key_from_driver(&data)))
+        .collect();
+    parse_reg_query_values(enum_config_flags)
+        .into_iter()
+        .filter(|(_, ty, data)| parse_reg_dword(ty, data).is_some_and(|flags| flags & 0x1 != 0))
+        .filter_map(|(key, _, _)| drivers.get(&key.to_ascii_lowercase()).cloned())
+        .collect()
+}
+
+/// Lowercased class subkeys backed by a live device instance, or `None` when
+/// there is no `Enum\PCI` evidence at all (older fixtures). The instance must
+/// have a `Driver` value pointing at the class subkey, and when the combined
+/// `Services\<driver>\Enum` output is available its instance id must be
+/// listed there (that key lists only devices currently present). A stale
+/// subkey left by a card moved to another slot is therefore not live.
+fn live_display_class_keys(enum_driver: &str, service_instances: &str) -> Option<HashSet<String>> {
+    let drivers: Vec<(String, String)> = parse_reg_query_values(enum_driver)
+        .into_iter()
+        .filter(|(_, ty, _)| ty == "REG_SZ")
+        .map(|(key, _, data)| (key.to_ascii_lowercase(), class_key_from_driver(&data)))
+        .collect();
+    if drivers.is_empty() {
+        return None;
+    }
+    let present_instances: HashSet<String> = parse_reg_query_values(service_instances)
+        .into_iter()
+        .filter(|(_, ty, data)| ty == "REG_SZ" && data.trim().contains('\\'))
+        .map(|(_, _, data)| data.trim().to_ascii_lowercase())
+        .collect();
+    let mut live = HashSet::new();
+    for (enum_key, class_key) in drivers {
+        if present_instances.is_empty() {
+            // No service instance list was available; fall back to the link.
+            live.insert(class_key);
+        } else if enum_instance_id(&enum_key).is_some_and(|id| present_instances.contains(id)) {
+            live.insert(class_key);
+        }
+    }
+    Some(live)
+}
+
+/// Driver service names (`Service` value on `Enum\PCI` instances) attached
+/// to display-class subkeys, for querying `Services\<name>\Enum`.
+fn display_driver_services(names: &str, enum_driver: &str, enum_service: &str) -> Vec<String> {
+    let display_keys: HashSet<String> = parse_reg_query_values(names)
+        .into_iter()
+        .filter(|(_, ty, _)| ty == "REG_SZ")
+        .map(|(key, _, _)| key.to_ascii_lowercase())
+        .collect();
+    let class_by_instance: HashMap<String, String> = parse_reg_query_values(enum_driver)
+        .into_iter()
+        .filter(|(_, ty, _)| ty == "REG_SZ")
+        .map(|(key, _, data)| (key.to_ascii_lowercase(), class_key_from_driver(&data)))
+        .collect();
+    let mut services: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for (key, ty, data) in parse_reg_query_values(enum_service) {
+        if ty != "REG_SZ" {
+            continue;
+        }
+        let key_lower = key.to_ascii_lowercase();
+        if !class_by_instance
+            .get(&key_lower)
+            .is_some_and(|class_key| display_keys.contains(class_key))
+        {
+            continue;
+        }
+        let service = data.trim().to_ascii_lowercase();
+        if !service.is_empty()
+            && service
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        {
+            services.insert(service);
+        }
+    }
+    services.into_iter().collect()
+}
+
+/// Join the `DriverDesc` and memory-size class subkeys with the `Enum\PCI`
+/// instance `ConfigFlags`, `Driver` and driver-service present-instance
+/// lists. `CONFIGFLAG_DISABLED` (bit 0) marks a disabled device; a class
+/// subkey with no live `Enum` instance is a stale entry.
 fn parse_windows_display_adapters(
     names: &str,
     memory: &str,
-    config_flags: &str,
+    enum_config_flags: &str,
+    enum_driver: &str,
+    service_instances: &str,
 ) -> Vec<WindowsDisplayAdapter> {
     let memory_by_key: BTreeMap<String, u64> = parse_reg_query_values(memory)
         .into_iter()
         .filter_map(|(key, ty, data)| parse_reg_u64(&ty, &data).map(|bytes| (key, bytes)))
         .collect();
-    let disabled: std::collections::HashSet<String> = parse_reg_query_values(config_flags)
-        .into_iter()
-        .filter(|(_, ty, data)| parse_reg_dword(ty, data).is_some_and(|flags| flags & 0x1 != 0))
-        .map(|(key, _, _)| key)
-        .collect();
+    let disabled = disabled_display_class_keys(enum_config_flags, enum_driver);
+    let live = live_display_class_keys(enum_driver, service_instances);
     parse_reg_query_values(names)
         .into_iter()
         .filter(|(_, ty, _)| ty == "REG_SZ")
-        .map(|(key, _, name)| WindowsDisplayAdapter {
-            dedicated_memory_bytes: memory_by_key.get(&key).copied().filter(|b| *b > 0),
-            disabled: disabled.contains(&key),
-            name,
+        .map(|(key, _, name)| {
+            let lower = key.to_ascii_lowercase();
+            WindowsDisplayAdapter {
+                dedicated_memory_bytes: memory_by_key.get(&key).copied().filter(|b| *b > 0),
+                disabled: disabled.contains(&lower),
+                present: live.as_ref().is_none_or(|keys| keys.contains(&lower)),
+                name,
+            }
         })
         .collect()
 }
@@ -2187,25 +2378,24 @@ fn is_virtual_display_adapter(name: &str) -> bool {
 }
 
 /// Keep real, present GPUs from AMD, Intel and NVIDIA (dropping disabled,
-/// Microsoft basic, remote and other virtual display adapters) and report the
-/// adapter with the most dedicated memory, that memory, and the GPU count.
-/// Stale registry entries left by driver updates repeat a device's exact
-/// `DriverDesc`, so identical names count once.
+/// stale, Microsoft basic, remote and other virtual display adapters) and
+/// report the adapter with the most dedicated memory, that memory, and the GPU
+/// count. Stale entries are excluded by their `Enum` instance and
+/// driver-service present list, not by name, so two identical real cards stay
+/// two and a stale subkey never hides a live card's memory figure.
 fn summarize_windows_display_adapters(
     adapters: &[WindowsDisplayAdapter],
 ) -> Option<(String, Option<u64>, u32)> {
-    let mut seen = std::collections::HashSet::new();
     let gpus: Vec<&WindowsDisplayAdapter> = adapters
         .iter()
         .filter(|a| {
-            if a.disabled || is_virtual_display_adapter(&a.name) {
+            if a.disabled || !a.present || is_virtual_display_adapter(&a.name) {
                 return false;
             }
             let lower = a.name.to_ascii_lowercase();
             ["amd", "radeon", "nvidia", "geforce", "intel"]
                 .iter()
                 .any(|vendor| lower.contains(vendor))
-                && seen.insert(lower)
         })
         .collect();
     let primary = gpus
@@ -3410,7 +3600,7 @@ mod tests {
             "\r\n{REG_KEY}\\0000\r\n    HardwareInformation.qwMemorySize    REG_QWORD    0x1800000000\r\n\r\n\
              End of search: 1 match(es) found.\r\n"
         );
-        let adapters = parse_windows_display_adapters(&names, &memory, "");
+        let adapters = parse_windows_display_adapters(&names, &memory, "", "", "");
         assert_eq!(adapters.len(), 2);
         let (name, vram, devices) = summarize_windows_display_adapters(&adapters).unwrap();
         assert_eq!(name, "AMD Radeon(TM) 8060S Graphics");
@@ -3439,7 +3629,7 @@ mod tests {
             "{REG_KEY}\\0000\r\n    HardwareInformation.qwMemorySize    REG_QWORD    0x8000000\r\n\r\n\
              {REG_KEY}\\0001\r\n    HardwareInformation.qwMemorySize    REG_QWORD    0x600000000\r\n"
         );
-        let adapters = parse_windows_display_adapters(&names, &memory, "");
+        let adapters = parse_windows_display_adapters(&names, &memory, "", "", "");
         let (name, vram, devices) = summarize_windows_display_adapters(&adapters).unwrap();
         assert_eq!(name, "AMD Radeon RX 7900 XTX");
         assert_eq!(vram, Some(24 * 1024 * 1024 * 1024));
@@ -3452,11 +3642,11 @@ mod tests {
             "{REG_KEY}\\0000\r\n    DriverDesc    REG_SZ    Microsoft Basic Display Adapter\r\n\r\n\
              {REG_KEY}\\0001\r\n    DriverDesc    REG_SZ    Microsoft Remote Display Adapter\r\n"
         );
-        let adapters = parse_windows_display_adapters(&names, "", "");
+        let adapters = parse_windows_display_adapters(&names, "", "", "", "");
         assert_eq!(adapters.len(), 2);
         assert!(summarize_windows_display_adapters(&adapters).is_none());
         assert!(
-            summarize_windows_display_adapters(&parse_windows_display_adapters("", "", ""))
+            summarize_windows_display_adapters(&parse_windows_display_adapters("", "", "", "", ""))
                 .is_none()
         );
     }
@@ -3465,7 +3655,7 @@ mod tests {
     fn windows_gpu_without_memory_value_is_still_detected() {
         let names =
             format!("{REG_KEY}\\0000\r\n    DriverDesc    REG_SZ    AMD Radeon 780M Graphics\r\n");
-        let adapters = parse_windows_display_adapters(&names, "", "");
+        let adapters = parse_windows_display_adapters(&names, "", "", "", "");
         let (name, vram, devices) = summarize_windows_display_adapters(&adapters).unwrap();
         assert_eq!(name, "AMD Radeon 780M Graphics");
         assert_eq!(vram, None);
@@ -3504,6 +3694,23 @@ mod tests {
     }
 
     #[test]
+    fn nvidia_smi_env_keeps_minimal_windows_variables() {
+        let mut cmd = std::process::Command::new("nvidia-smi");
+        apply_nvidia_smi_env(&mut cmd);
+        let envs: HashMap<std::ffi::OsString, Option<std::ffi::OsString>> = cmd
+            .get_envs()
+            .map(|(key, value)| (key.to_os_string(), value.map(|v| v.to_os_string())))
+            .collect();
+        if cfg!(windows) {
+            assert!(envs.contains_key(std::ffi::OsStr::new("SystemRoot")));
+            assert!(envs.contains_key(std::ffi::OsStr::new("ProgramFiles")));
+            assert!(envs.contains_key(std::ffi::OsStr::new("PATH")));
+        } else {
+            assert!(envs.is_empty(), "non-Windows clears the environment");
+        }
+    }
+
+    #[test]
     fn windows_registry_fixture_counts_only_the_real_gpu() {
         let names = format!(
             "{REG_KEY}\\0000\r\n    DriverDesc    REG_SZ    NVIDIA GeForce RTX 5070 Ti\r\n\r\n\
@@ -3514,7 +3721,7 @@ mod tests {
         let memory = format!(
             "{REG_KEY}\\0000\r\n    HardwareInformation.qwMemorySize    REG_QWORD    0x3f7000000\r\n"
         );
-        let adapters = parse_windows_display_adapters(&names, &memory, "");
+        let adapters = parse_windows_display_adapters(&names, &memory, "", "", "");
         assert_eq!(adapters.len(), 4);
         let (name, vram, devices) = summarize_windows_display_adapters(&adapters).unwrap();
         assert_eq!(name, "NVIDIA GeForce RTX 5070 Ti");
@@ -3538,7 +3745,7 @@ mod tests {
         let memory = format!(
             "{REG_KEY}\\0000\r\n    HardwareInformation.qwMemorySize    REG_QWORD    0x3f7000000\r\n"
         );
-        let adapters = parse_windows_display_adapters(&names, &memory, "");
+        let adapters = parse_windows_display_adapters(&names, &memory, "", "", "");
         assert_eq!(adapters.len(), 6);
         let (name, vram, devices) = summarize_windows_display_adapters(&adapters).unwrap();
         assert_eq!(name, "NVIDIA GeForce RTX 5070 Ti");
@@ -3565,7 +3772,35 @@ mod tests {
              {REG_KEY}\\0001\r\n    HardwareInformation.qwMemorySize    REG_QWORD    0x3faf00000\r\n\r\n\
              {REG_KEY}\\0002\r\n    HardwareInformation.qwMemorySize    REG_QWORD    0x20000000\r\n"
         );
-        let adapters = parse_windows_display_adapters(&names, &memory, "");
+        let enum_flags = format!(
+            "{ENUM_PCI}\\VEN_1002&DEV_164E&SUBSYS_D0001458&REV_CB\\4&16012499&0&0041\r\n    ConfigFlags    REG_DWORD    0x0\r\n\r\n\
+             {ENUM_PCI}\\VEN_10DE&DEV_2C05&SUBSYS_144D196E&REV_A1\\76F081CD0E2DB04800\r\n    ConfigFlags    REG_DWORD    0x20\r\n\r\n\
+             {ENUM_PCI}\\VEN_10DE&DEV_2C05&SUBSYS_53101462&REV_A1\\E475067F962DB04800\r\n    ConfigFlags    REG_DWORD    0x0\r\n"
+        );
+        let enum_driver = format!(
+            "{ENUM_PCI}\\VEN_1002&DEV_164E&SUBSYS_D0001458&REV_CB\\4&16012499&0&0041\r\n    Driver    REG_SZ    {DRIVER_CLASS}\\0002\r\n\r\n\
+             {ENUM_PCI}\\VEN_10DE&DEV_2C05&SUBSYS_144D196E&REV_A1\\76F081CD0E2DB04800\r\n    Driver    REG_SZ    {DRIVER_CLASS}\\0000\r\n\r\n\
+             {ENUM_PCI}\\VEN_10DE&DEV_2C05&SUBSYS_53101462&REV_A1\\E475067F962DB04800\r\n    Driver    REG_SZ    {DRIVER_CLASS}\\0001\r\n"
+        );
+        // `Services\nvlddmkm\Enum` lists only the present card. The AMD
+        // service has no Enum key because that iGPU is not present.
+        let service_instances =
+            "HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\nvlddmkm\\Enum\r\n\
+                 0    REG_SZ    PCI\\VEN_10DE&DEV_2C05&SUBSYS_53101462&REV_A1\\E475067F962DB04800\r\n\
+                 Count    REG_DWORD    0x1\r\n";
+        let adapters = parse_windows_display_adapters(
+            &names,
+            &memory,
+            &enum_flags,
+            &enum_driver,
+            service_instances,
+        );
+        assert!(
+            !adapters[0].present,
+            "stale class subkey has no live instance"
+        );
+        assert!(adapters[1].present, "the RTX 5070 Ti instance is present");
+        assert!(!adapters[2].present, "the Ryzen iGPU is not present");
         let (name, vram, devices) = summarize_windows_display_adapters(&adapters).unwrap();
         assert_eq!(name, "NVIDIA GeForce RTX 5070 Ti");
         assert_eq!(vram, Some(0x3faf00000));
@@ -3598,20 +3833,30 @@ mod tests {
              {ENUM_PCI}\\VEN_10DE&DEV_2C05&SUBSYS_B&REV_A1\\INST_B\r\n    Driver    REG_SZ    {DRIVER_CLASS}\\0000\r\n\r\n\
              {ENUM_PCI}\\VEN_1002&DEV_744C&SUBSYS_C&REV_C8\\INST_C\r\n    Driver    REG_SZ    {DRIVER_CLASS}\\0002\r\n"
         );
-        let service_instances = format!(
+        let service_instances =
             "HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\nvlddmkm\\Enum\r\n\
                  0    REG_SZ    PCI\\VEN_10DE&DEV_2C05&SUBSYS_B&REV_A1\\INST_B\r\n\
                  Count    REG_DWORD    0x1\r\n\
              HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\amduw23g\\Enum\r\n\
                  0    REG_SZ    PCI\\VEN_1002&DEV_744C&SUBSYS_C&REV_C8\\INST_C\r\n\
-                 Count    REG_DWORD    0x1\r\n"
+                 Count    REG_DWORD    0x1\r\n";
+        let adapters = parse_windows_display_adapters(
+            &names,
+            &memory,
+            &enum_flags,
+            &enum_driver,
+            service_instances,
         );
-        let adapters = parse_windows_display_adapters(&names, &memory, &enum_flags);
+        assert!(!adapters[0].disabled);
+        assert!(adapters[1].disabled);
+        assert!(!adapters[2].disabled);
         let (name, vram, devices) = summarize_windows_display_adapters(&adapters).unwrap();
-        assert_eq!(devices, 2, "the disabled instance is dropped; both real cards count");
+        assert_eq!(
+            devices, 2,
+            "the disabled instance is dropped; both real cards count"
+        );
         assert_eq!(name, "AMD Radeon RX 7900 XTX");
         assert_eq!(vram, Some(24 * 1024 * 1024 * 1024));
-        let _ = (&enum_driver, &service_instances);
     }
 
     #[test]
@@ -3632,12 +3877,21 @@ mod tests {
             "HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\nvlddmkm\\Enum\r\n\
                  0    REG_SZ    PCI\\VEN_10DE&DEV_2684&SUBSYS_A&REV_A1\\INST_0\r\n\
                  Count    REG_DWORD    0x1\r\n";
-        let adapters = parse_windows_display_adapters(&names, &memory, "");
+        let adapters =
+            parse_windows_display_adapters(&names, &memory, "", &enum_driver, service_instances);
+        assert!(
+            !adapters[0].present,
+            "no Enum instance backs the stale subkey"
+        );
+        assert!(adapters[1].present, "the live card's instance is listed");
         let (name, vram, devices) = summarize_windows_display_adapters(&adapters).unwrap();
         assert_eq!(name, "NVIDIA GeForce RTX 4090");
-        assert_eq!(vram, Some(24 * 1024 * 1024 * 1024), "the live card's figure is kept");
+        assert_eq!(
+            vram,
+            Some(24 * 1024 * 1024 * 1024),
+            "the live card's figure is kept"
+        );
         assert_eq!(devices, 1, "the stale subkey is not a second GPU");
-        let _ = (&enum_driver, &service_instances);
     }
 
     #[test]
@@ -3659,12 +3913,35 @@ mod tests {
                  0    REG_SZ    PCI\\VEN_10DE&DEV_2684&SUBSYS_A&REV_A1\\INST_0\r\n\
                  1    REG_SZ    PCI\\VEN_10DE&DEV_2684&SUBSYS_A&REV_A1\\INST_1\r\n\
                  Count    REG_DWORD    0x2\r\n";
-        let adapters = parse_windows_display_adapters(&names, &memory, "");
+        let adapters =
+            parse_windows_display_adapters(&names, &memory, "", &enum_driver, service_instances);
+        assert!(adapters[0].present && adapters[1].present);
         let (name, vram, devices) = summarize_windows_display_adapters(&adapters).unwrap();
         assert_eq!(name, "NVIDIA GeForce RTX 4090");
         assert_eq!(vram, Some(24 * 1024 * 1024 * 1024));
         assert_eq!(devices, 2, "two identical real cards stay two");
-        let _ = (&enum_driver, &service_instances);
+    }
+
+    #[test]
+    fn bounded_command_kills_and_reaps_a_hanging_child() {
+        #[cfg(windows)]
+        let mut cmd = {
+            let mut c = std::process::Command::new("ping.exe");
+            c.args(["-n", "30", "127.0.0.1"]);
+            c
+        };
+        #[cfg(unix)]
+        let mut cmd = {
+            let mut c = std::process::Command::new("sleep");
+            c.arg("30");
+            c
+        };
+        let started = std::time::Instant::now();
+        assert!(run_bounded_command(&mut cmd, Duration::from_millis(300)).is_none());
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "timeout must kill and reap the child promptly"
+        );
     }
 
     #[test]
