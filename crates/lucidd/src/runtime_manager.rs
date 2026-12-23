@@ -3694,6 +3694,54 @@ HKEY_LOCAL_MACHINE\HARDWARE\DEVICEMAP\VIDEO
     }
 
     #[test]
+    fn windows_active_video_list_counts_a_hybrid_laptop_as_two_and_prefers_the_dgpu() {
+        // As captured on a laptop with Intel UHD Graphics driving the panel
+        // and an RTX 4050 Laptop GPU: both adapters are started and listed.
+        let igpu = "DDA2B85C-5950-11F1-9F12-E8DAD5885026";
+        let dgpu = "24C37840-E311-11F1-9F48-30F6EFD9E0CB";
+        let subkeys = ["0000", "0001", "0002", "0003"];
+        let mut devicemap = String::from("HKEY_LOCAL_MACHINE\\HARDWARE\\DEVICEMAP\\VIDEO\r\n");
+        for (index, sub) in subkeys.iter().enumerate() {
+            devicemap.push_str(&format!(
+                "    \\Device\\Video{index}    REG_SZ    \\Registry\\Machine\\System\\CurrentControlSet\\Control\\Video\\{{{igpu}}}\\{sub}\r\n"
+            ));
+        }
+        devicemap.push_str("    MaxObjectNumber    REG_DWORD    0x8\r\n    \\Device\\Video4    REG_SZ    \\REGISTRY\\MACHINE\\SYSTEM\\ControlSet001\\Services\\BasicDisplay\r\n");
+        for (index, sub) in subkeys.iter().enumerate() {
+            devicemap.push_str(&format!(
+                "    \\Device\\Video{}    REG_SZ    \\Registry\\Machine\\System\\CurrentControlSet\\Control\\Video\\{{{dgpu}}}\\{sub}\r\n",
+                index + 5
+            ));
+        }
+        let names = video_rows(
+            dgpu,
+            &subkeys,
+            "DriverDesc",
+            "REG_SZ",
+            "NVIDIA GeForce RTX 4050 Laptop GPU",
+        ) + &video_rows(
+            igpu,
+            &subkeys,
+            "DriverDesc",
+            "REG_SZ",
+            "Intel(R) UHD Graphics",
+        );
+        // The Intel adapter reports no memory size.
+        let memory = video_rows(
+            dgpu,
+            &subkeys,
+            "HardwareInformation.qwMemorySize",
+            "REG_QWORD",
+            "0x17fd00000",
+        );
+        let adapters = parse_active_video_adapters(&devicemap, &names, &memory);
+        let (name, vram, devices) = summarize_windows_display_adapters(&adapters).unwrap();
+        assert_eq!(name, "NVIDIA GeForce RTX 4050 Laptop GPU");
+        assert_eq!(vram, Some(0x1_7fd0_0000));
+        assert_eq!(devices, 2);
+    }
+
+    #[test]
     fn windows_active_video_list_leaves_out_adapters_that_are_not_started() {
         let live = "11111111-0000-0000-0000-000000000001";
         let stale = "22222222-0000-0000-0000-000000000002";
