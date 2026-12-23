@@ -2917,7 +2917,7 @@ impl ModelRegistry {
         let after = self.local_unfit_cids().await;
         for cid in after.difference(&before) {
             if let Some(reason) = self.local_unfit_reason(cid).await {
-                info!(%reason, "not offering this model to the network");
+                tracing::info!(%reason, "not offering this model to the network");
             }
             if let Err(error) = self.set_network_advertisement(cid, false).await {
                 warn!(%error, "could not pause the advertisement of a model that does not fit");
