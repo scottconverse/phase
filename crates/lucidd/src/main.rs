@@ -3162,8 +3162,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tokio::spawn(async move {
             let cfg = probe_store.snapshot();
             let result = lucidd::runtime_manager::probe_system(&cfg).await;
+            let hardware = result.hardware.clone();
+            *probe_cache.write().await = Some(result);
             if let Some(registry) = fit_registry {
-                let hardware = &result.hardware;
+                let hardware = &hardware;
                 registry
                     .set_local_fit_limit(lucidd::registry::local_fit_limit_bytes(
                         hardware.total_memory_bytes,
@@ -3173,7 +3175,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     ))
                     .await;
             }
-            *probe_cache.write().await = Some(result);
         });
     }
 

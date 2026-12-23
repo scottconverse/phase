@@ -1734,11 +1734,10 @@ mod tests {
         assert!(tmp.exists());
     }
 
-    /// Every starter this code recommends for a computer must pass the
-    /// registry's fit limit on that computer, so a recommended download is
-    /// never refused or withheld afterwards.
-    #[test]
-    fn every_recommended_starter_passes_the_fit_limit_on_its_hardware() {
+    /// Every starter this code recommends for a computer is still offered by
+    /// the registry on that computer: the fit limit never withholds it.
+    #[tokio::test]
+    async fn every_recommended_starter_is_offered_on_its_hardware() {
         const GIB: u64 = 1 << 30;
         // (name, backend, system memory GiB, memory per card GiB, cards)
         let profiles: [(&str, &str, u64, Option<u64>, u32); 12] = [
@@ -1755,7 +1754,9 @@ mod tests {
             ("16 GB CPU", "cpu", 16, None, 0),
             ("32 GB CPU", "cpu", 32, None, 0),
         ];
-        for (name, backend, memory_gib, vram_gib, gpu_count) in profiles {
+        for (index, (name, backend, memory_gib, vram_gib, gpu_count)) in
+            profiles.into_iter().enumerate()
+        {
             let memory = memory_gib * GIB;
             let vram = vram_gib.map(|gib| gib * GIB);
             // The same figure `probe_hardware_blocking` reports as
@@ -1768,22 +1769,29 @@ mod tests {
                 _ => (memory as f64 * 0.50) as u64,
             };
             let limit = crate::registry::local_fit_limit_bytes(memory, backend, vram, gpu_count);
-            assert!(limit >= recommended_max, "{name}");
-            for free_disk_bytes in [0, 500 * GIB] {
+            for (disk_index, free_disk_bytes) in [0, 500 * GIB].into_iter().enumerate() {
                 let pick = recommend(DeviceCapacity {
                     local_model_bytes: recommended_max,
                     pool_bytes: 0,
                     free_disk_bytes,
                 });
-                for file in pick.files() {
-                    assert!(
-                        file.size_bytes <= limit,
-                        "{name}: recommended starter {} has a {} byte file over the {limit} byte limit",
-                        pick.id,
-                        file.size_bytes
-                    );
-                }
-                assert!(pick.total_bytes() <= limit, "{name}: {}", pick.id);
+                let registry = crate::registry::ModelRegistry::new(
+                    phase_identity::NodeIdentity::generate(),
+                    std::sync::Arc::new(NullDht),
+                );
+                registry.set_local_fit_limit(limit).await;
+                let cid = crate::registry::ModelCid([(index * 2 + disk_index) as u8 + 1; 32]);
+                registry
+                    .register_installed_content_for_tests(pick.id, cid, pick.total_bytes())
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    registry.local_unfit_reason(&cid).await,
+                    None,
+                    "{name}: recommended starter {} ({} bytes) is withheld under the {limit} byte limit",
+                    pick.id,
+                    pick.total_bytes()
+                );
             }
         }
     }

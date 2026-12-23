@@ -2446,8 +2446,8 @@ async fn fit_registry(size_bytes: u64) -> (ModelRegistry, Arc<MockTransport>, Mo
 }
 
 #[test]
-fn the_fit_limit_is_all_the_memory_the_computer_has() {
-    // Shared memory (Apple) and CPU-only hosts: system memory.
+fn the_fit_limit_is_set_only_when_the_probe_knows_all_the_memory() {
+    // Unified memory (Apple): system memory, whatever the probe says of VRAM.
     assert_eq!(
         local_fit_limit_bytes(16 * FIT_GIB, "metal", None, 1),
         16 * FIT_GIB
@@ -2456,25 +2456,39 @@ fn the_fit_limit_is_all_the_memory_the_computer_has() {
         local_fit_limit_bytes(16 * FIT_GIB, "metal", Some(16 * FIT_GIB), 1),
         16 * FIT_GIB
     );
-    assert_eq!(
-        local_fit_limit_bytes(32 * FIT_GIB, "cpu", None, 0),
-        32 * FIT_GIB
-    );
-    // Cards with their own memory: every card plus system memory.
-    assert_eq!(
-        local_fit_limit_bytes(64 * FIT_GIB, "cuda", Some(24 * FIT_GIB), 3),
-        136 * FIT_GIB
-    );
+    // Adapter list (largest card, card count): every card plus system memory.
     assert_eq!(
         local_fit_limit_bytes(32 * FIT_GIB, "vulkan", Some(12 * FIT_GIB), 0),
         44 * FIT_GIB
     );
     assert_eq!(
-        local_fit_limit_bytes(32 * FIT_GIB, "vulkan", None, 1),
-        32 * FIT_GIB
+        local_fit_limit_bytes(64 * FIT_GIB, "vulkan", Some(24 * FIT_GIB), 3),
+        136 * FIT_GIB
     );
-    // Unknown memory size: no limit.
-    assert_eq!(local_fit_limit_bytes(0, "cuda", Some(24 * FIT_GIB), 1), 0);
+    // One NVIDIA card: its memory plus system memory.
+    assert_eq!(
+        local_fit_limit_bytes(64 * FIT_GIB, "cuda", Some(24 * FIT_GIB), 1),
+        88 * FIT_GIB
+    );
+    // Not known for certain: no limit.
+    for (memory, backend, vram, count) in [
+        (0, "cuda", Some(24 * FIT_GIB), 1),
+        (0, "metal", None, 1),
+        // Several NVIDIA cards: only the first card's memory is reported.
+        (64 * FIT_GIB, "cuda", Some(8 * FIT_GIB), 2),
+        (64 * FIT_GIB, "cuda", None, 1),
+        (32 * FIT_GIB, "vulkan", None, 1),
+        // "cpu" can hide a GPU the probe does not recognise.
+        (16 * FIT_GIB, "cpu", None, 0),
+        (16 * FIT_GIB, "cpu", Some(24 * FIT_GIB), 0),
+        (16 * FIT_GIB, "rocm", Some(24 * FIT_GIB), 1),
+    ] {
+        assert_eq!(
+            local_fit_limit_bytes(memory, backend, vram, count),
+            0,
+            "{backend} {vram:?} x{count}"
+        );
+    }
 }
 
 #[tokio::test]
