@@ -5196,6 +5196,9 @@ mod tests {
             .with_ansi(false)
             .finish();
         let guard = tracing::subscriber::set_default(subscriber);
+        // Other tests hit this callsite first with no subscriber, which
+        // caches it as disabled; rebuild so this thread's subscriber sees it.
+        tracing::callsite::rebuild_interest_cache();
         assert!(verified_llama_devices(&binary, None).is_none());
         drop(guard);
         let logs = String::from_utf8_lossy(&buffer.0.lock().unwrap()).into_owned();
