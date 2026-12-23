@@ -12,7 +12,8 @@
 
 // SEC-11 (L7): forbid `unsafe` in lucidd's own code. Per-crate — wasmtime /
 // libp2p pulled transitively still use `unsafe` internally; this only guards
-// lucidd's source against an `unsafe` regression.
+// lucidd's source against an `unsafe` regression. One module is exempt: the
+// Windows Job Object calls in `shard_worker::win_job`.
 #![deny(unsafe_code)]
 
 pub(crate) mod backend_io;
@@ -59,7 +60,7 @@ pub use worker_mlx::{
 // layout. See `registry` module docs for the trust model and TTL story.
 pub use registry::{
     alias_dht_key, normalize_model_alias, AliasRecord, DhtTransport, ModelCapabilities, ModelCid,
-    ModelRegistry, ResolvedAlias, SignedAliasRecord, SignedModelAdvertisement,
+    ModelRegistry, PeerRepublisher, ResolvedAlias, SignedAliasRecord, SignedModelAdvertisement,
     ADVERTISEMENT_SCHEMA_VERSION, ADVERTISEMENT_TTL, ALIAS_KEY_PREFIX, ALIAS_SCHEMA_VERSION,
     MAX_ALIAS_TTL, MAX_MODEL_SIZE_BYTES, MODEL_KEY_PREFIX, TTL_REFRESH_INTERVAL,
 };
