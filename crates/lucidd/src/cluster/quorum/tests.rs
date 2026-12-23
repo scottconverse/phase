@@ -1260,7 +1260,7 @@ async fn import_gguf_model(
             8192,
             1,
             "llama.cpp",
-            local_exec,
+            move |_size_bytes| local_exec.clone(),
         )
         .await
         .unwrap()
@@ -1459,7 +1459,7 @@ async fn withheld_embedding_only_model_is_not_slice_planned() {
             8192,
             1,
             "llama.cpp",
-            crate::registry::LocalExec::NotEligible {
+            |_size_bytes| crate::registry::LocalExec::NotEligible {
                 reason: "it needs about 20 GiB but this computer is short by 10 GiB".to_string(),
             },
         )

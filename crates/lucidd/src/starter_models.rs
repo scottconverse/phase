@@ -1327,7 +1327,7 @@ impl StarterModels {
                 context_length,
                 1,
                 "llama.cpp",
-                exec,
+                move |_size_bytes| exec.clone(),
             )
             .await;
         let outcome = match imported {
@@ -2206,7 +2206,7 @@ mod tests {
                 STARTER_CONTEXT_LENGTH,
                 1,
                 "llama.cpp",
-                crate::registry::LocalExec::Eligible,
+                |_size_bytes| crate::registry::LocalExec::Eligible,
             )
             .await
             .unwrap();
@@ -2250,7 +2250,7 @@ mod tests {
                 STARTER_CONTEXT_LENGTH,
                 1,
                 "llama.cpp",
-                crate::registry::LocalExec::Eligible,
+                |_size_bytes| crate::registry::LocalExec::Eligible,
             )
             .await
             .unwrap();

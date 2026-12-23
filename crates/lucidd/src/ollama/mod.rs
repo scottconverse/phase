@@ -1111,10 +1111,8 @@ fn no_ready_chat_model(local_only: bool) -> &'static str {
     }
 }
 
-pub fn is_retryable_model_refusal(reason: &str) -> bool {
-    is_quorum_refusal(reason)
-        || reason.contains("the local-model fit check is still running")
-        || matches!(reason, NO_READY_CHAT_MODEL | NO_READY_LOCAL_CHAT_MODEL)
+fn is_retryable_model_refusal(reason: &str) -> bool {
+    is_quorum_refusal(reason) || matches!(reason, NO_READY_CHAT_MODEL | NO_READY_LOCAL_CHAT_MODEL)
 }
 
 fn with_resolved_model(mut response: Response, resolved: Option<&str>) -> Response {
@@ -4577,11 +4575,12 @@ async fn handle_control_provide(
                         context_length,
                         1,
                         "llama.cpp",
-                        exec.clone(),
+                        move |_size_bytes| exec.clone(),
                     )
                     .await
                 {
                     Ok(caps) => {
+                        let exec = state.registry.local_exec(&caps.model_cid).await;
                         if let Some(reason) = exec.reason() {
                             tracing::info!(
                                 model = %sanitize_for_log(&model_name),
@@ -8449,11 +8448,12 @@ async fn handle_pull(State(state): State<AppState>, Json(req): Json<PullRequest>
                         8192,
                         1,
                         "llama.cpp",
-                        exec.clone(),
+                        move |_size_bytes| exec.clone(),
                     )
                     .await
                 {
                     Ok(caps) => {
+                        let exec = state.registry.local_exec(&caps.model_cid).await;
                         if let Some(reason) = exec.reason() {
                             tracing::info!(
                                 model = %sanitize_for_log(&name),

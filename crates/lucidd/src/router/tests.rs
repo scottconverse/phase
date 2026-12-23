@@ -5289,7 +5289,7 @@ async fn registry_with_local_gguf_on_transport(
             8192,
             1,
             "llama.cpp",
-            exec,
+            move |_size_bytes| exec.clone(),
         )
         .await
         .unwrap();
@@ -5467,25 +5467,6 @@ async fn withheld_model_refuses_local_only_with_offload_refusal() {
     assert!(returned_cid.is_none());
 }
 
-#[tokio::test]
-async fn pending_model_local_only_is_refused_with_the_pending_fit_reason() {
-    let (_temp, registry, cid) = registry_with_withheld_gguf("gemma4-26b").await;
-    registry
-        .set_local_exec(cid, crate::registry::LocalExec::Pending)
-        .await;
-    let router = withheld_router(registry);
-
-    let decision = router.route("gemma4-26b", true).await;
-    let RouteVia::Refused { reason } = &decision.via else {
-        panic!("expected a Pending refusal, got {:?}", decision.via);
-    };
-    assert_eq!(
-        reason, "the local-model fit check is still running",
-        "a Pending model must not be refused as an offloaded model: {reason}"
-    );
-    assert_ne!(reason, &local_only_offload_refusal("gemma4-26b"));
-}
-
 /// Publish a signed advertisement in `transport` for a trusted peer serving
 /// the withheld model's exact CID, and pin that peer on `router`. Returns the
 /// serving peer's id.
@@ -5638,7 +5619,7 @@ async fn prepare_inbound_relay_accepts_a_withheld_model_only_with_a_ready_plan()
             8192,
             1,
             "llama.cpp",
-            crate::registry::LocalExec::NotEligible {
+            |_size_bytes| crate::registry::LocalExec::NotEligible {
                 reason: WITHHELD_REASON.to_string(),
             },
         )
@@ -6208,7 +6189,7 @@ async fn advertise_with_dht_publication_disabled_does_not_lock_out_a_re_offered_
             8192,
             1,
             "llama.cpp",
-            crate::registry::LocalExec::NotEligible {
+            |_size_bytes| crate::registry::LocalExec::NotEligible {
                 reason: WITHHELD_REASON.to_string(),
             },
         )
@@ -6225,7 +6206,7 @@ async fn advertise_with_dht_publication_disabled_does_not_lock_out_a_re_offered_
             8192,
             1,
             "llama.cpp",
-            crate::registry::LocalExec::Eligible,
+            |_size_bytes| crate::registry::LocalExec::Eligible,
         )
         .await
         .unwrap();

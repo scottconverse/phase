@@ -82,8 +82,10 @@ pub struct ContentPlaneConfig {
 }
 
 /// Fit provider for local GGUF activation: `Eligible` when the model fits
-/// this computer, `NotEligible { reason }` with the plain-language shortfall,
-/// or `Pending` while the hardware probe is still running.
+/// this computer, or `NotEligible { reason }` with the plain-language
+/// shortfall. When the hardware is not known yet the provider returns
+/// `Eligible`: try the load, like upstream; the probe's re-evaluation corrects
+/// the fact when it lands.
 #[derive(Clone)]
 pub struct LocalGgufOfferGate(Arc<dyn Fn(u64) -> LocalExec + Send + Sync>);
 
@@ -1037,25 +1039,20 @@ impl ContentPlane {
         self.registry
             .set_local_exec(installed.model_cid, exec.clone())
             .await;
-        // Pending race: a probe landing between the first check and the write
-        // above can run its single re-evaluation pass before the Pending fact
-        // exists. Re-check now that the fact is recorded; if the probe has
-        // landed, record and use the resolved answer.
-        let exec = if exec.is_pending() {
-            match &self.config.local_gguf_offer {
-                Some(gate) => {
-                    let recheck = gate.check(installed.size_bytes);
-                    if !recheck.is_pending() {
-                        self.registry
-                            .set_local_exec(installed.model_cid, recheck.clone())
-                            .await;
-                    }
-                    recheck
+        // Re-read the fit once right after recording it: a probe that landed
+        // between the check above and the write must not leave a fact that was
+        // decided without hardware behind.
+        let exec = match &self.config.local_gguf_offer {
+            Some(gate) => {
+                let recheck = gate.check(installed.size_bytes);
+                if recheck != exec {
+                    self.registry
+                        .set_local_exec(installed.model_cid, recheck.clone())
+                        .await;
                 }
-                None => exec,
+                recheck
             }
-        } else {
-            exec
+            None => exec,
         };
         if !exec.is_eligible() {
             tracing::info!(

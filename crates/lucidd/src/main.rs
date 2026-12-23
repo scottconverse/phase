@@ -1819,7 +1819,6 @@ async fn finish_approved_hydration_import(
 #[allow(clippy::too_many_arguments)]
 async fn record_shared_probe(
     cached: &Arc<tokio::sync::RwLock<Option<lucidd::runtime_manager::SystemProbe>>>,
-    ready: &Arc<tokio::sync::Notify>,
     fit_hardware: &Arc<std::sync::RwLock<Option<lucidd::runtime_manager::HardwareCapability>>>,
     registry: &Arc<ModelRegistry>,
     manual_split_applied: bool,
@@ -1829,7 +1828,6 @@ async fn record_shared_probe(
         *slot = Some(probe.hardware.clone());
     }
     *cached.write().await = Some(probe.clone());
-    ready.notify_waiters();
     reevaluate_fit_facts(registry, manual_split_applied, &probe.hardware).await;
 }
 
@@ -1846,9 +1844,9 @@ async fn reevaluate_fit_facts(
 }
 
 /// Local execution eligibility from the shared fit slot the startup probe
-/// fills. Hydration and pulls run in parallel with the single shared probe,
-/// so before it reports the fact is `Pending`; the probe's re-evaluation
-/// resolves it.
+/// fills. Hydration and pulls run in parallel with the single shared probe.
+/// When the hardware is not known yet, return `Eligible`: same as upstream,
+/// try the load; the probe's re-evaluation corrects it when it lands.
 fn local_exec_from_fit_slot(
     fit_hardware: &Arc<std::sync::RwLock<Option<lucidd::runtime_manager::HardwareCapability>>>,
     manual_split_applied: bool,
@@ -1858,56 +1856,8 @@ fn local_exec_from_fit_slot(
         Some(hardware) => {
             lucidd::ollama::local_model_exec(&hardware, manual_split_applied, size_bytes)
         }
-        None => lucidd::registry::LocalExec::Pending,
+        None => lucidd::registry::LocalExec::Eligible,
     }
-}
-
-/// If the single shared hardware probe has not reported within `deadline`
-/// after start-up, stop locking models out: resolve every `Pending` fit fact
-/// to `Eligible` (upstream's behaviour: try the load) with one warning line.
-/// A probe that lands later still re-evaluates every fact.
-async fn resolve_pending_after_probe_deadline(
-    cached: &Arc<tokio::sync::RwLock<Option<lucidd::runtime_manager::SystemProbe>>>,
-    ready: &Arc<tokio::sync::Notify>,
-    registry: &Arc<ModelRegistry>,
-    deadline: std::time::Duration,
-) {
-    let start = tokio::time::Instant::now();
-    loop {
-        let notified = ready.notified();
-        if cached.read().await.is_some() {
-            return;
-        }
-        let Some(remaining) = deadline.checked_sub(start.elapsed()) else {
-            break;
-        };
-        if tokio::time::timeout(remaining, notified).await.is_err() {
-            break;
-        }
-    }
-    if cached.read().await.is_some() {
-        return;
-    }
-    let mut resolved = 0usize;
-    for model in registry.local_installed_async().await {
-        if matches!(
-            registry.local_exec(&model.model_cid).await,
-            lucidd::registry::LocalExec::Pending
-        ) {
-            registry
-                .set_local_exec(model.model_cid, lucidd::registry::LocalExec::Eligible)
-                .await;
-            registry
-                .reconcile_local_exec_advertisement(&model.model_cid)
-                .await;
-            resolved += 1;
-        }
-    }
-    tracing::warn!(
-        resolved,
-        ?deadline,
-        "hardware probe did not finish in time; trying local models without the fit check"
-    );
 }
 
 #[tokio::main]
@@ -3322,16 +3272,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let client_identity = node_identity.clone();
     // The single shared hardware probe. It feeds the local-model fit gate
     // through `fit_hardware`, the cached probe used by the API, and the
-    // coordinator's own slice capacity. Before it lands the fit gate reports
-    // `LocalExec::Pending`; when it completes every pending fit check is
-    // re-evaluated against the live node config.
+    // coordinator's own slice capacity. Models imported before it lands are
+    // `Eligible` (try the load, like upstream); when it completes every
+    // recorded fit fact is re-evaluated against the live node config.
     let cached_probe = Arc::new(tokio::sync::RwLock::new(None));
     let fit_hardware: Arc<std::sync::RwLock<Option<lucidd::runtime_manager::HardwareCapability>>> =
         Arc::new(std::sync::RwLock::new(None));
-    let probe_notify = Arc::new(tokio::sync::Notify::new());
     {
         let probe_cache = cached_probe.clone();
-        let probe_notify = probe_notify.clone();
         let probe_slot = fit_hardware.clone();
         let probe_store = node_config_store.clone();
         let probe_registry = registry.clone();
@@ -3341,26 +3289,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let result = lucidd::runtime_manager::probe_system(&cfg).await;
             record_shared_probe(
                 &probe_cache,
-                &probe_notify,
                 &probe_slot,
                 &probe_registry,
                 manual_split,
                 result,
-            )
-            .await;
-        });
-    }
-    // A probe that never finishes must not lock models out forever.
-    {
-        let probe_cache = cached_probe.clone();
-        let probe_notify = probe_notify.clone();
-        let probe_registry = registry.clone();
-        tokio::spawn(async move {
-            resolve_pending_after_probe_deadline(
-                &probe_cache,
-                &probe_notify,
-                &probe_registry,
-                std::time::Duration::from_secs(60),
             )
             .await;
         });
@@ -3723,8 +3655,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             {
                 // Hydration runs in parallel with the single shared hardware
                 // probe (as upstream does). A model imported before the probe
-                // lands gets a `Pending` fit fact, which the probe's
-                // re-evaluation resolves.
+                // lands is `Eligible` (try the load); the probe's re-evaluation
+                // corrects it when it lands.
                 let mut advertised = 0usize;
                 let mut not_offered = 0usize;
                 for dir in &scan_dirs {
@@ -3747,12 +3679,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         {
                             continue;
                         }
-                        let size_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-                        let exec = local_exec_from_fit_slot(
-                            &fit_hardware_for_hydration,
-                            worker_manual_split,
-                            size_bytes,
-                        );
                         match registry_for_hydration
                             .import_verified_gguf(
                                 artifact_store.clone(),
@@ -3763,11 +3689,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 llama_ctx_size_for_hydration,
                                 1,
                                 "llama.cpp",
-                                exec.clone(),
+                                |size_bytes| {
+                                    local_exec_from_fit_slot(
+                                        &fit_hardware_for_hydration,
+                                        worker_manual_split,
+                                        size_bytes,
+                                    )
+                                },
                             )
                             .await
                         {
                             Ok(caps) => {
+                                let exec = registry_for_hydration.local_exec(&caps.model_cid).await;
                                 if exec.is_eligible() {
                                     advertised += 1;
                                     tracing::info!(
@@ -3842,14 +3775,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let Some(parent) = approved.path.parent().map(PathBuf::from) else {
                         continue;
                     };
-                    let size_bytes = std::fs::metadata(&approved.path)
-                        .map(|m| m.len())
-                        .unwrap_or(0);
-                    let exec = local_exec_from_fit_slot(
-                        &fit_hardware_for_hydration,
-                        worker_manual_split,
-                        size_bytes,
-                    );
                     match registry_for_hydration
                         .import_verified_gguf_file(
                             artifact_store.clone(),
@@ -3861,11 +3786,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             llama_ctx_size_for_hydration,
                             1,
                             "llama.cpp",
-                            exec.clone(),
+                            |size_bytes| {
+                                local_exec_from_fit_slot(
+                                    &fit_hardware_for_hydration,
+                                    worker_manual_split,
+                                    size_bytes,
+                                )
+                            },
                         )
                         .await
                     {
                         Ok(caps) => {
+                            let exec = registry_for_hydration.local_exec(&caps.model_cid).await;
                             match finish_approved_hydration_import(
                                 &registry_for_hydration,
                                 approved,
@@ -3907,17 +3839,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             );
                         }
                     }
-                }
-                // A probe that landed while hydration was recording Pending
-                // facts resolves them now (the probe's own re-evaluation may
-                // have run before the last Pending write).
-                if let Some(hardware) = fit_hardware_for_hydration
-                    .read()
-                    .ok()
-                    .and_then(|slot| slot.clone())
-                {
-                    reevaluate_fit_facts(&registry_for_hydration, worker_manual_split, &hardware)
-                        .await;
                 }
                 tracing::info!(
                     count = advertised,
@@ -5545,7 +5466,7 @@ mod tests {
                 8192,
                 1,
                 "llama.cpp",
-                lucidd::registry::LocalExec::NotEligible {
+                |_size_bytes| lucidd::registry::LocalExec::NotEligible {
                     reason: "it needs about 20 GiB but this computer is short by 10 GiB"
                         .to_string(),
                 },
@@ -5580,15 +5501,40 @@ mod tests {
 mod fallback_probe_tests {
     use super::*;
 
-    struct NullDht;
+    #[derive(Default)]
+    struct RecordingDht {
+        puts: std::sync::Mutex<Vec<(Vec<u8>, Vec<u8>)>>,
+    }
+
+    impl RecordingDht {
+        fn put_count_with_prefix(&self, prefix: &[u8]) -> usize {
+            self.puts
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(key, _)| key.starts_with(prefix))
+                .count()
+        }
+    }
 
     #[async_trait::async_trait]
-    impl lucidd::registry::DhtTransport for NullDht {
-        async fn put_record(&self, _key: Vec<u8>, _value: Vec<u8>) -> anyhow::Result<()> {
+    impl lucidd::registry::DhtTransport for RecordingDht {
+        async fn put_record(&self, key: Vec<u8>, value: Vec<u8>) -> anyhow::Result<()> {
+            self.puts.lock().unwrap().push((key, value));
             Ok(())
         }
-        async fn get_record(&self, _key: Vec<u8>) -> anyhow::Result<Vec<Vec<u8>>> {
-            Ok(Vec::new())
+        async fn get_record(&self, key: Vec<u8>) -> anyhow::Result<Vec<Vec<u8>>> {
+            Ok(self
+                .puts
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(stored, _)| stored == &key)
+                .map(|(_, value)| value.clone())
+                .collect())
+        }
+        async fn start_providing_key(&self, _key: Vec<u8>) -> anyhow::Result<()> {
+            Ok(())
         }
     }
 
@@ -5642,70 +5588,16 @@ mod fallback_probe_tests {
         }
     }
 
-    /// Item 8(b): the shared-probe fallback path publishes the probe to the
-    /// cache, the fit slot and re-evaluates pending facts (the old fallback
-    /// filled only the cache, leaving pulls Pending).
-    #[tokio::test]
-    async fn record_shared_probe_fills_fit_slot_and_resolves_pending_facts() {
-        let temp = tempfile::tempdir().unwrap();
-        let source_root = temp.path().join("source");
-        let artifact_root = temp.path().join("artifacts");
-        let verified_root = artifact_root.join("verified-models");
-        std::fs::create_dir_all(&source_root).unwrap();
-        let source_path = source_root.join("gemma-3-4b-it.gguf");
-        std::fs::write(&source_path, b"pending starter bytes").unwrap();
-        let store = Arc::new(phase_artifact_server::ArtifactStore::new(artifact_root).unwrap());
-        let registry = Arc::new(lucidd::registry::ModelRegistry::new(
-            NodeIdentity::generate(),
-            Arc::new(NullDht),
-        ));
-        let caps = registry
-            .import_verified_gguf_file(
-                store,
-                source_root,
-                source_path,
-                None,
-                verified_root,
-                "gemma-3-4b-it",
-                8192,
-                1,
-                "llama.cpp",
-                lucidd::registry::LocalExec::Pending,
-            )
-            .await
-            .unwrap();
-        let cached: Arc<tokio::sync::RwLock<Option<lucidd::runtime_manager::SystemProbe>>> =
-            Arc::new(tokio::sync::RwLock::new(None));
-        let fit_slot: Arc<std::sync::RwLock<Option<lucidd::runtime_manager::HardwareCapability>>> =
-            Arc::new(std::sync::RwLock::new(None));
-        let ready = Arc::new(tokio::sync::Notify::new());
-        record_shared_probe(
-            &cached,
-            &ready,
-            &fit_slot,
-            &registry,
-            false,
-            fake_probe(64 << 30),
-        )
-        .await;
-        assert!(cached.read().await.is_some());
-        assert!(
-            fit_slot.read().unwrap().is_some(),
-            "the fallback must also fill the fit slot the content gate reads"
-        );
-        assert!(
-            registry.local_exec(&caps.model_cid).await.is_eligible(),
-            "pending pulls must be re-evaluated when the fallback probe lands"
-        );
-    }
+    type FitSlot = Arc<std::sync::RwLock<Option<lucidd::runtime_manager::HardwareCapability>>>;
 
-    /// Import one local GGUF with a `Pending` fit fact, as startup hydration
-    /// does while the shared hardware probe has not reported yet.
-    async fn import_pending_model(
+    /// Import one local GGUF the way startup hydration does: the fit is
+    /// decided inside the import when the fact is written.
+    async fn import_with_fit(
         registry: &Arc<lucidd::registry::ModelRegistry>,
         temp: &tempfile::TempDir,
         alias: &str,
         bytes: &[u8],
+        fit: impl Fn(u64) -> lucidd::registry::LocalExec,
     ) -> lucidd::registry::ModelCid {
         let source_root = temp.path().join(format!("source-{alias}"));
         let artifact_root = temp.path().join(format!("artifacts-{alias}"));
@@ -5725,147 +5617,215 @@ mod fallback_probe_tests {
                 8192,
                 1,
                 "llama.cpp",
-                lucidd::registry::LocalExec::Pending,
+                fit,
             )
             .await
             .unwrap()
             .model_cid
     }
 
-    /// Item 2: hydration does not wait for the hardware probe. A model
-    /// imported while the shared probe is blocked is `Pending` and refused
-    /// with the retryable Pending reason; the probe's re-evaluation resolves
-    /// it by size when it lands.
-    #[tokio::test]
-    async fn hydration_runs_while_the_probe_is_blocked_and_resolves_when_it_lands() {
-        use lucidd::registry::LocalExec;
+    fn empty_fit_slot() -> FitSlot {
+        Arc::new(std::sync::RwLock::new(None))
+    }
 
-        // Probe stub that never returns until this test releases it.
-        let release = Arc::new(tokio::sync::Notify::new());
-        let stub = release.clone();
-        let probe_task = tokio::spawn(async move {
-            stub.notified().await;
-            fake_probe(2_048)
-        });
+    /// Test (a): slot empty at import -> the model is Eligible and runnable
+    /// (no refusal), and it is offered, same as upstream.
+    #[tokio::test]
+    async fn empty_fit_slot_offers_and_runs_the_model_like_upstream() {
+        use lucidd::registry::{local_run_permit, LocalExec, LocalRunBasis, LocalRunLoad};
 
         let temp = tempfile::tempdir().unwrap();
+        let dht = Arc::new(RecordingDht::default());
         let registry = Arc::new(lucidd::registry::ModelRegistry::new(
             NodeIdentity::generate(),
-            Arc::new(NullDht),
+            dht.clone(),
         ));
-        let fit_hardware: Arc<
-            std::sync::RwLock<Option<lucidd::runtime_manager::HardwareCapability>>,
-        > = Arc::new(std::sync::RwLock::new(None));
+        let fit_hardware = empty_fit_slot();
+        let cid = import_with_fit(&registry, &temp, "gemma-3-4b-it", &[0u8; 1024], |size| {
+            local_exec_from_fit_slot(&fit_hardware, false, size)
+        })
+        .await;
 
-        // Hydration decides at once while the probe is still blocked.
-        let pending_small = local_exec_from_fit_slot(&fit_hardware, false, 1024);
-        let pending_big = local_exec_from_fit_slot(&fit_hardware, false, 5_000);
-        assert_eq!(pending_small, LocalExec::Pending);
-        assert_eq!(pending_big, LocalExec::Pending);
+        assert_eq!(registry.local_exec(&cid).await, LocalExec::Eligible);
+        let permit = local_run_permit(&registry, None, false, &cid, LocalRunLoad::Generation).await;
+        assert!(permit.is_permitted(), "must run, not refuse: {permit:?}");
+        assert_eq!(permit.basis(), Some(LocalRunBasis::Fits));
         assert!(
-            lucidd::ollama::is_retryable_model_refusal(pending_small.reason().unwrap()),
-            "the Pending refusal must be retryable"
-        );
-        assert!(
-            !probe_task.is_finished(),
-            "the probe stub must still be blocked"
-        );
-
-        let small = import_pending_model(&registry, &temp, "small-model", &[0u8; 1024]).await;
-        let big = import_pending_model(&registry, &temp, "big-model", &[0u8; 5_000]).await;
-        assert_eq!(registry.local_exec(&small).await, LocalExec::Pending);
-        assert_eq!(registry.local_exec(&big).await, LocalExec::Pending);
-
-        // Release the probe; the normal publication resolves the Pending facts.
-        release.notify_one();
-        let probe = probe_task.await.unwrap();
-        let cached = Arc::new(tokio::sync::RwLock::new(None));
-        let ready = Arc::new(tokio::sync::Notify::new());
-        record_shared_probe(&cached, &ready, &fit_hardware, &registry, false, probe).await;
-        assert_eq!(registry.local_exec(&small).await, LocalExec::Eligible);
-        assert!(
-            !registry.local_exec(&big).await.is_eligible(),
-            "a model larger than the probed fit limit must stay withheld"
+            dht.put_count_with_prefix(lucidd::registry::MODEL_KEY_PREFIX) > 0,
+            "an Eligible model must be advertised"
         );
     }
 
-    /// Item 2: a probe that never finishes must not lock models out forever.
-    /// After the deadline every `Pending` fact becomes `Eligible` with one
-    /// warning; a probe that lands later still re-evaluates them by size.
+    /// Test (b) and item 5: probe lands later with too-small hardware ->
+    /// NotEligible, and the advertisement is really withdrawn (refresh task
+    /// stopped and the catalog republished without the model).
     #[tokio::test]
-    async fn pending_facts_become_eligible_after_the_probe_deadline_with_one_warning() {
-        use lucidd::registry::LocalExec;
-        use std::io::Write;
+    async fn late_probe_that_is_too_small_withholds_and_withdraws_the_offer() {
+        use lucidd::registry::{local_run_permit, LocalExec, LocalRunLoad};
 
         let temp = tempfile::tempdir().unwrap();
+        let dht = Arc::new(RecordingDht::default());
         let registry = Arc::new(lucidd::registry::ModelRegistry::new(
             NodeIdentity::generate(),
-            Arc::new(NullDht),
+            dht.clone(),
         ));
-        let small = import_pending_model(&registry, &temp, "small-model", &[0u8; 1024]).await;
-        let big = import_pending_model(&registry, &temp, "big-model", &[0u8; 5_000]).await;
+        let fit_hardware = empty_fit_slot();
+        let cid = import_with_fit(&registry, &temp, "gemma-3-4b-it", &[0u8; 5_000], |size| {
+            local_exec_from_fit_slot(&fit_hardware, false, size)
+        })
+        .await;
+        assert_eq!(registry.local_exec(&cid).await, LocalExec::Eligible);
+        assert!(dht.put_count_with_prefix(lucidd::registry::MODEL_KEY_PREFIX) > 0);
 
+        let catalog_puts_before = dht.put_count_with_prefix(lucidd::registry::CATALOG_KEY_PREFIX);
         let cached: Arc<tokio::sync::RwLock<Option<lucidd::runtime_manager::SystemProbe>>> =
             Arc::new(tokio::sync::RwLock::new(None));
-        let ready = Arc::new(tokio::sync::Notify::new());
-        let fit_hardware: Arc<
-            std::sync::RwLock<Option<lucidd::runtime_manager::HardwareCapability>>,
-        > = Arc::new(std::sync::RwLock::new(None));
+        record_shared_probe(&cached, &fit_hardware, &registry, false, fake_probe(2_048)).await;
 
-        // Capture WARN lines written during the deadline resolution.
-        struct CaptureWriter(Arc<std::sync::Mutex<Vec<u8>>>);
-        impl Write for CaptureWriter {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(buf);
-                Ok(buf.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        let logs = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
-        let writer_logs = logs.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_ansi(false)
-            .with_max_level(tracing::Level::WARN)
-            .with_writer(move || CaptureWriter(writer_logs.clone()))
-            .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
+        assert!(
+            !registry.local_exec(&cid).await.is_eligible(),
+            "the probe's fit rule must withhold a too-big model"
+        );
+        assert!(
+            registry.unoffered_reason("gemma-3-4b-it").await.is_some(),
+            "the shortfall reason must be recorded"
+        );
+        let permit = local_run_permit(&registry, None, false, &cid, LocalRunLoad::Generation).await;
+        assert!(!permit.is_permitted(), "the offer must be gone: {permit:?}");
+        assert!(
+            dht.put_count_with_prefix(lucidd::registry::CATALOG_KEY_PREFIX) > catalog_puts_before,
+            "withdrawing the offer must republish the catalog without the model"
+        );
+    }
 
-        // The probe stays blocked past the deadline (60 s in production; the
-        // deadline is a parameter so the test uses milliseconds).
-        resolve_pending_after_probe_deadline(
-            &cached,
-            &ready,
-            &registry,
-            std::time::Duration::from_millis(20),
-        )
+    /// Test (c): the probe lands DURING the import (slot empty before, filled
+    /// at write time) -> the fact written is the real one, with no third state.
+    #[tokio::test]
+    async fn probe_landing_during_import_is_used_for_the_recorded_fact() {
+        use lucidd::registry::LocalExec;
+
+        let temp = tempfile::tempdir().unwrap();
+        let dht = Arc::new(RecordingDht::default());
+        let registry = Arc::new(lucidd::registry::ModelRegistry::new(
+            NodeIdentity::generate(),
+            dht.clone(),
+        ));
+        let fit_hardware = empty_fit_slot();
+        let slot = fit_hardware.clone();
+        let cid = import_with_fit(&registry, &temp, "too-big", &[0u8; 5_000], move |size| {
+            // The probe result lands while the import is running.
+            {
+                let mut guard = slot.write().unwrap();
+                if guard.is_none() {
+                    *guard = Some(fake_probe(2_048).hardware);
+                }
+            }
+            local_exec_from_fit_slot(&slot, false, size)
+        })
         .await;
 
-        assert_eq!(registry.local_exec(&small).await, LocalExec::Eligible);
-        assert_eq!(registry.local_exec(&big).await, LocalExec::Eligible);
-        let text = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
         assert_eq!(
-            text.matches("hardware probe did not finish in time")
-                .count(),
-            1,
-            "expected exactly one warning, got: {text}"
+            registry.local_exec(&cid).await,
+            LocalExec::NotEligible {
+                reason:
+                    lucidd::ollama::local_model_exec(&fake_probe(2_048).hardware, false, 5_000,)
+                        .reason()
+                        .unwrap()
+                        .to_string(),
+            },
+            "the fact written at import time must use the probe that landed"
         );
+        assert_eq!(
+            dht.put_count_with_prefix(lucidd::registry::MODEL_KEY_PREFIX),
+            0,
+            "a model the landed probe says is too big must not be advertised"
+        );
+    }
 
-        // A probe that lands later still re-evaluates every fact by size.
+    /// Item 3: a probe landing between the first fit read and the fact write
+    /// is caught by the re-read right after the write.
+    #[tokio::test]
+    async fn probe_landing_between_fit_read_and_write_is_rechecked() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let temp = tempfile::tempdir().unwrap();
+        let dht = Arc::new(RecordingDht::default());
+        let registry = Arc::new(lucidd::registry::ModelRegistry::new(
+            NodeIdentity::generate(),
+            dht.clone(),
+        ));
+        let fit_hardware = empty_fit_slot();
+        let slot = fit_hardware.clone();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let fit_calls = calls.clone();
+        let cid = import_with_fit(&registry, &temp, "too-big", &[0u8; 5_000], move |size| {
+            if fit_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                // First read: the hardware is not known yet.
+                return local_exec_from_fit_slot(&slot, false, size);
+            }
+            // By the re-read the probe has landed.
+            *slot.write().unwrap() = Some(fake_probe(2_048).hardware);
+            local_exec_from_fit_slot(&slot, false, size)
+        })
+        .await;
+
+        assert!(calls.load(Ordering::SeqCst) >= 2, "the fit must be re-read");
+        assert!(
+            !registry.local_exec(&cid).await.is_eligible(),
+            "the re-check must replace the hardware-less fact"
+        );
+        assert_eq!(
+            dht.put_count_with_prefix(lucidd::registry::MODEL_KEY_PREFIX),
+            0,
+            "the re-checked NotEligible model must not be advertised"
+        );
+    }
+
+    /// Item 4: the shared-probe path publishes the probe to the cache, the
+    /// fit slot and re-evaluates every recorded fit fact.
+    #[tokio::test]
+    async fn record_shared_probe_fills_fit_slot_and_reevaluates_facts() {
+        use lucidd::registry::LocalExec;
+
+        let temp = tempfile::tempdir().unwrap();
+        let dht = Arc::new(RecordingDht::default());
+        let registry = Arc::new(lucidd::registry::ModelRegistry::new(
+            NodeIdentity::generate(),
+            dht,
+        ));
+        let fit_hardware = empty_fit_slot();
+        let cid = import_with_fit(&registry, &temp, "gemma-3-4b-it", &[0u8; 1024], |size| {
+            local_exec_from_fit_slot(&fit_hardware, false, size)
+        })
+        .await;
+        // A recorded NotEligible fact (e.g. from a previous pass) must be
+        // re-evaluated when the probe lands.
+        registry
+            .set_local_exec(
+                cid,
+                LocalExec::NotEligible {
+                    reason: "it does not fit this computer".to_string(),
+                },
+            )
+            .await;
+        let cached: Arc<tokio::sync::RwLock<Option<lucidd::runtime_manager::SystemProbe>>> =
+            Arc::new(tokio::sync::RwLock::new(None));
         record_shared_probe(
             &cached,
-            &ready,
             &fit_hardware,
             &registry,
             false,
-            fake_probe(2_048),
+            fake_probe(64 << 30),
         )
         .await;
-        assert_eq!(registry.local_exec(&small).await, LocalExec::Eligible);
+        assert!(cached.read().await.is_some());
         assert!(
-            !registry.local_exec(&big).await.is_eligible(),
-            "the late probe must still withhold a model larger than its limit"
+            fit_hardware.read().unwrap().is_some(),
+            "the probe must fill the fit slot the content gate reads"
+        );
+        assert!(
+            registry.local_exec(&cid).await.is_eligible(),
+            "recorded facts must be re-evaluated when the probe lands"
         );
     }
 

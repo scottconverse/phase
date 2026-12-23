@@ -1449,9 +1449,6 @@ pub enum LocalExec {
         /// Plain-language explanation of the shortfall.
         reason: String,
     },
-    /// The hardware fit check has not finished yet. Behave like `NotEligible`
-    /// until the probe lands and the model is re-evaluated.
-    Pending,
 }
 
 impl LocalExec {
@@ -1459,15 +1456,10 @@ impl LocalExec {
         matches!(self, Self::Eligible | Self::EligibleByManualSplit { .. })
     }
 
-    pub fn is_pending(&self) -> bool {
-        matches!(self, Self::Pending)
-    }
-
     pub fn reason(&self) -> Option<&str> {
         match self {
             Self::Eligible | Self::EligibleByManualSplit { .. } => None,
             Self::NotEligible { reason } => Some(reason),
-            Self::Pending => Some("the local-model fit check is still running"),
         }
     }
 
@@ -1478,7 +1470,6 @@ impl LocalExec {
             Self::Eligible => None,
             Self::EligibleByManualSplit { fit_reason } => Some(fit_reason),
             Self::NotEligible { reason } => Some(reason),
-            Self::Pending => Some("the local-model fit check is still running"),
         }
     }
 }
@@ -1577,9 +1568,9 @@ pub const LOCAL_RUN_REFUSAL_MARKER: &str = "cannot run on this computer";
 ///   manual / static split), or
 /// - the quorum engine has a `Ready` plan for this CID.
 ///
-/// `NotEligible` and `Pending` are denied otherwise, with a plain-language
-/// reason (never "not loaded"). A permit carries the basis, and a load that
-/// does not run as that basis is denied with the model's fit reason.
+/// `NotEligible` is denied otherwise, with a plain-language reason (never
+/// "not loaded"). A permit carries the basis, and a load that does not run as
+/// that basis is denied with the model's fit reason.
 #[derive(Clone)]
 pub struct LocalRunGate {
     registry: Arc<ModelRegistry>,
@@ -1613,7 +1604,7 @@ impl LocalRunGate {
     }
 
     /// Fail-closed gate with only the registry fit fact (no quorum, no
-    /// manual split). `NotEligible` and `Pending` are denied.
+    /// manual split). `NotEligible` is denied.
     pub fn registry_only(registry: Arc<ModelRegistry>) -> Self {
         Self::new(registry, None, false)
     }
@@ -1711,7 +1702,7 @@ pub async fn local_run_permit(
         LocalExec::EligibleByManualSplit { .. } => {
             manual_split.then_some(LocalRunBasis::ManualSplit)
         }
-        LocalExec::NotEligible { .. } | LocalExec::Pending => {
+        LocalExec::NotEligible { .. } => {
             if manual_split {
                 Some(LocalRunBasis::ManualSplit)
             } else if let Some(quorum) = cluster_quorum {
@@ -3113,7 +3104,7 @@ impl ModelRegistry {
 
     /// Register `caps` in `loaded` and publish its advertisement when allowed.
     /// Returns `true` when an advertisement was published. A model that is
-    /// [`LocalExec::NotEligible`] or [`LocalExec::Pending`] is still registered
+    /// [`LocalExec::NotEligible`] is still registered
     /// in `loaded` (exactly like an eligible model) but is not advertised as
     /// servable by this machine alone, unless `force_advertise` is set because
     /// the quorum engine has a Ready plan for it.
@@ -3153,7 +3144,7 @@ impl ModelRegistry {
             }
             // Withdraw any earlier single-machine advertisement of this CID:
             // a model that is not eligible must not stay advertised alone.
-            self.stop_model_advertisement(&cid).await;
+            self.withdraw_model_advertisement(&cid).await;
             return Ok(false);
         }
 
@@ -3230,9 +3221,23 @@ impl ModelRegistry {
     }
 
     /// Stop only the single-machine advertisement refresh task for `cid`.
-    async fn stop_model_advertisement(&self, cid: &ModelCid) {
+    /// Returns `true` when a refresh task was running (it was advertised).
+    async fn stop_model_advertisement(&self, cid: &ModelCid) -> bool {
         if let Some(task) = self.refresh_tasks.lock().await.remove(cid) {
             task.abort();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Withdraw the single-machine advertisement for `cid` the same way
+    /// [`Self::withdraw`] does for a removed model: abort its refresh task
+    /// and republish the signed catalog without it, so the offer leaves the
+    /// DHT now instead of waiting for the advertisement TTL.
+    async fn withdraw_model_advertisement(&self, cid: &ModelCid) {
+        if self.stop_model_advertisement(cid).await && self.dht_publish_enabled() {
+            self.refresh_network_catalog().await;
         }
     }
 
@@ -3399,10 +3404,10 @@ impl ModelRegistry {
     }
 
     /// Reconcile advertisement state with `model_cid`'s current eligibility,
-    /// e.g. after a pending fit check is re-evaluated once the hardware probe
-    /// finishes. An eligible loaded model (or one the quorum forced to be
-    /// advertised) is advertised if it was not yet; a withheld model's
-    /// single-machine advertisement is stopped unless the quorum forced it.
+    /// e.g. after a fit re-evaluation once the hardware probe finishes. An
+    /// eligible loaded model (or one the quorum forced to be advertised) is
+    /// advertised if it was not yet; a withheld model's single-machine
+    /// advertisement is withdrawn unless the quorum forced it.
     pub async fn reconcile_local_exec_advertisement(&self, model_cid: &ModelCid) {
         // A quorum pause deliberately withholds this model even when it fits:
         // reconcile must never undo it. Only the quorum's resume (which clears
@@ -3444,7 +3449,7 @@ impl ModelRegistry {
                 }
             }
         } else {
-            self.stop_model_advertisement(model_cid).await;
+            self.withdraw_model_advertisement(model_cid).await;
         }
     }
 
@@ -3468,16 +3473,6 @@ impl ModelRegistry {
                 .await;
         }
         evaluated
-    }
-
-    /// Backwards-compatible name for [`Self::reevaluate_local_exec`]: it no
-    /// longer stops at `Pending` entries, so a fact recorded after a probe
-    /// pass (or a capacity of 0) is still re-evaluated.
-    pub async fn resolve_pending_local_exec(
-        &self,
-        decide: impl FnMut(u64) -> LocalExec,
-    ) -> Vec<ModelCid> {
-        self.reevaluate_local_exec(decide).await
     }
 
     /// Resolve `model_id` (alias, `:latest` alias or CID) to the CID of a
@@ -3688,7 +3683,7 @@ impl ModelRegistry {
         context_length: u32,
         max_concurrent: u32,
         backend: &str,
-        local_exec: LocalExec,
+        fit: impl Fn(u64) -> LocalExec,
     ) -> Result<ModelCapabilities> {
         let normalized_alias = normalize_model_alias(alias)?;
         let cache = self.gguf_hash_cache.clone();
@@ -3724,7 +3719,7 @@ impl ModelRegistry {
             } else {
                 backend
             },
-            local_exec,
+            fit,
         )
         .await
     }
@@ -3745,7 +3740,7 @@ impl ModelRegistry {
         context_length: u32,
         max_concurrent: u32,
         backend: &str,
-        local_exec: LocalExec,
+        fit: impl Fn(u64) -> LocalExec,
     ) -> Result<ModelCapabilities> {
         let normalized_alias = normalize_model_alias(alias)?;
         let cache = self.gguf_hash_cache.clone();
@@ -3786,7 +3781,7 @@ impl ModelRegistry {
             } else {
                 backend
             },
-            local_exec,
+            fit,
         )
         .await
     }
@@ -4023,13 +4018,22 @@ impl ModelRegistry {
         context_length: u32,
         max_concurrent: u32,
         backend: &str,
-        local_exec: LocalExec,
+        fit: impl Fn(u64) -> LocalExec,
     ) -> Result<ModelCapabilities> {
         self.register_installed_content(normalized_alias, model_cid, "gguf", size_bytes)
             .await?;
-        // Record (or update on re-import) the fit fact before any
-        // advertisement decision, so a stale fact never outlives a re-import.
-        self.set_local_exec(model_cid, local_exec).await;
+        // Decide the fit now that verification and installation are done, so
+        // a hardware probe that landed during a long GGUF hash is used, and
+        // record it before any advertisement decision.
+        let exec = fit(size_bytes);
+        self.set_local_exec(model_cid, exec.clone()).await;
+        // Re-read the fit once right after recording it: a probe that landed
+        // between the first read and the write must not leave a fact that was
+        // decided without hardware behind.
+        let recheck = fit(size_bytes);
+        if recheck != exec {
+            self.set_local_exec(model_cid, recheck).await;
+        }
 
         let existing_loaded = {
             let loaded = self.loaded.read().await;

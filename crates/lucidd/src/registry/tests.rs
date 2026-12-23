@@ -1965,7 +1965,7 @@ async fn verified_gguf_import_binds_alias_worker_path_and_blob_cid() {
             4096,
             1,
             "llama.cpp",
-            LocalExec::Eligible,
+            |_size_bytes| LocalExec::Eligible,
         )
         .await
         .unwrap();
@@ -2018,7 +2018,7 @@ async fn verified_gguf_import_refuses_silent_alias_replacement() {
             4096,
             1,
             "llama.cpp",
-            LocalExec::Eligible,
+            |_size_bytes| LocalExec::Eligible,
         )
         .await
         .unwrap();
@@ -2033,7 +2033,7 @@ async fn verified_gguf_import_refuses_silent_alias_replacement() {
             4096,
             1,
             "llama.cpp",
-            LocalExec::Eligible,
+            |_size_bytes| LocalExec::Eligible,
         )
         .await
         .expect_err("an existing alias must not be silently rebound");
@@ -2466,7 +2466,7 @@ async fn not_eligible_gguf_is_registered_loaded_but_not_advertised() {
             4096,
             1,
             "llama.cpp",
-            LocalExec::NotEligible {
+            |_size_bytes| LocalExec::NotEligible {
                 reason: "it needs about 20 GiB but this computer is short by 10 GiB".to_string(),
             },
         )
@@ -2520,7 +2520,7 @@ async fn local_exec_state_lookup_matches_alias_tag_and_cid() {
             4096,
             1,
             "llama.cpp",
-            LocalExec::NotEligible {
+            |_size_bytes| LocalExec::NotEligible {
                 reason: "it needs about 20 GiB but this computer is short by 10 GiB".to_string(),
             },
         )
@@ -2538,7 +2538,7 @@ async fn local_exec_state_lookup_matches_alias_tag_and_cid() {
             4096,
             1,
             "llama.cpp",
-            LocalExec::Eligible,
+            |_size_bytes| LocalExec::Eligible,
         )
         .await
         .unwrap();
@@ -2624,7 +2624,7 @@ async fn import_gguf_for_fit_test(
             4096,
             1,
             "llama.cpp",
-            exec,
+            move |_size_bytes| exec.clone(),
         )
         .await
         .unwrap()
@@ -2703,10 +2703,10 @@ async fn withdraw_installed_content_clears_the_recorded_fit_fact() {
     );
 }
 
-/// Item 5: re-evaluating facts is idempotent and covers every recorded fact,
-/// not only `Pending`: removing a manual split makes the model NotEligible
-/// again and stops its advertisement; adding a split later makes it Eligible
-/// and advertised again.
+/// Item 5: re-evaluating facts is idempotent and covers every recorded fact:
+/// removing a manual split makes the model NotEligible again and stops its
+/// advertisement; adding a split later makes it Eligible and advertised
+/// again.
 #[tokio::test]
 async fn reevaluate_local_exec_follows_manual_split_removal_and_addition() {
     let temp = tempfile::tempdir().unwrap();
@@ -2724,7 +2724,7 @@ async fn reevaluate_local_exec_follows_manual_split_removal_and_addition() {
     // Remove the manual split: the recorded Eligible fact must be
     // re-evaluated to NotEligible and its advertisement stopped.
     registry
-        .resolve_pending_local_exec(|_size_bytes| LocalExec::NotEligible {
+        .reevaluate_local_exec(|_size_bytes| LocalExec::NotEligible {
             reason: FIT_SHORTFALL_REASON.to_string(),
         })
         .await;
@@ -2744,7 +2744,7 @@ async fn reevaluate_local_exec_follows_manual_split_removal_and_addition() {
     // Add a split later: Eligible again and advertised.
     let puts_before = transport.put_count_with_prefix(MODEL_KEY_PREFIX);
     registry
-        .resolve_pending_local_exec(|_size_bytes| LocalExec::Eligible)
+        .reevaluate_local_exec(|_size_bytes| LocalExec::Eligible)
         .await;
     assert!(registry.local_exec(&cid).await.is_eligible());
     assert!(
@@ -2754,6 +2754,49 @@ async fn reevaluate_local_exec_follows_manual_split_removal_and_addition() {
     assert!(
         transport.put_count_with_prefix(MODEL_KEY_PREFIX) > puts_before,
         "adding a split later must republish the advertisement"
+    );
+}
+
+/// Round 6 item 5: re-evaluation that turns an advertised Eligible model into
+/// NotEligible must withdraw the offer for real: abort the refresh task and
+/// republish the signed catalog without the model.
+#[tokio::test]
+async fn reevaluation_withheld_model_withdraws_its_catalog_offer() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Arc::new(ArtifactStore::new(temp.path().join("artifacts")).unwrap());
+    let transport = Arc::new(MockTransport::default());
+    let identity = NodeIdentity::generate();
+    let peer = peer_id_from_ed25519_pubkey(&identity.verifying_key().to_bytes()).unwrap();
+    *transport.catalog_providers.lock().unwrap() = Some(vec![peer]);
+    let registry = ModelRegistry::new(identity, transport.clone());
+    let caps = import_gguf_for_fit_test(&registry, store, &temp, "gemma4-26b", true).await;
+    let cid = caps.model_cid;
+    assert!(registry.refresh_tasks.lock().await.contains_key(&cid));
+    let snapshots = transport.values_with_prefix(CATALOG_KEY_PREFIX);
+    let snapshot = SignedCatalog::decode(snapshots.last().unwrap(), peer, unix_ms_now()).unwrap();
+    assert_eq!(snapshot.models.len(), 1, "an Eligible model is offered");
+
+    registry
+        .reevaluate_local_exec(|_size_bytes| LocalExec::NotEligible {
+            reason: FIT_SHORTFALL_REASON.to_string(),
+        })
+        .await;
+
+    assert!(!registry.local_exec(&cid).await.is_eligible());
+    assert!(
+        !registry.refresh_tasks.lock().await.contains_key(&cid),
+        "the refresh task must be aborted"
+    );
+    let snapshots = transport.values_with_prefix(CATALOG_KEY_PREFIX);
+    let snapshot = SignedCatalog::decode(snapshots.last().unwrap(), peer, unix_ms_now()).unwrap();
+    assert!(
+        snapshot.models.is_empty(),
+        "the catalog must no longer offer the withheld model"
+    );
+    assert_eq!(
+        registry.local_models_async().await.len(),
+        1,
+        "the withheld model stays registered in loaded"
     );
 }
 
@@ -2780,7 +2823,7 @@ async fn recorded_unmeasured_capacity_fact_is_reevaluated() {
             4096,
             1,
             "llama.cpp",
-            LocalExec::NotEligible {
+            |_size_bytes| LocalExec::NotEligible {
                 reason:
                     "it needs about 2 GiB but this computer's memory capacity could not be measured"
                         .to_string(),
@@ -2792,7 +2835,7 @@ async fn recorded_unmeasured_capacity_fact_is_reevaluated() {
     assert!(!registry.local_exec(&cid).await.is_eligible());
 
     registry
-        .resolve_pending_local_exec(|_size_bytes| LocalExec::Eligible)
+        .reevaluate_local_exec(|_size_bytes| LocalExec::Eligible)
         .await;
     assert!(
         registry.local_exec(&cid).await.is_eligible(),
@@ -3108,17 +3151,22 @@ async fn live_config_manual_split_without_restart_changes_no_fit_fact_or_adverti
     assert!(started_with_split.permit(&cid).await.is_permitted());
 }
 
-/// Round 4 item 1: on a split node, a model whose fit fact is still Pending
-/// (a pull that landed before the startup probe) must not lose embeddings.
+/// Round 4 item 1: on a split node, a model whose fit fact is NotEligible
+/// must not lose embeddings.
 #[tokio::test]
-async fn manual_split_permits_embeddings_while_the_fit_fact_is_pending() {
+async fn manual_split_permits_embeddings_while_the_model_is_not_eligible() {
     let temp = tempfile::tempdir().unwrap();
     let store = Arc::new(ArtifactStore::new(temp.path().join("artifacts")).unwrap());
     let transport = Arc::new(MockTransport::default());
     let registry = Arc::new(ModelRegistry::new(NodeIdentity::generate(), transport as _));
     let caps = import_gguf_for_fit_test(&registry, store, &temp, "small-embed", true).await;
     registry
-        .set_local_exec(caps.model_cid, LocalExec::Pending)
+        .set_local_exec(
+            caps.model_cid,
+            LocalExec::NotEligible {
+                reason: FIT_SHORTFALL_REASON.to_string(),
+            },
+        )
         .await;
     let gate = LocalRunGate::new(registry, None, true);
     let permit = gate
@@ -3127,6 +3175,6 @@ async fn manual_split_permits_embeddings_while_the_fit_fact_is_pending() {
     assert_eq!(
         permit.basis(),
         Some(LocalRunBasis::ManualSplit),
-        "a Pending fit fact on a split node must still permit embeddings: {permit:?}"
+        "a NotEligible model on a split node must still permit embeddings: {permit:?}"
     );
 }

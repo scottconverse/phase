@@ -1489,7 +1489,7 @@ impl Router {
         };
         let mut not_eligible_fallback_refusal: Option<(String, String)> = None;
         let mut skip_local_fast_path = false;
-        if let Some((cid, _, permit_reason)) = &not_eligible {
+        if let Some((_, _, permit_reason)) = &not_eligible {
             match &quorum_route {
                 crate::cluster::quorum::RouteQuorum::Ready { .. }
                     if load == crate::registry::LocalRunLoad::Generation =>
@@ -1532,17 +1532,12 @@ impl Router {
                     }
                 )
             {
-                // A pending fit check is not an offload refusal: keep the
-                // retryable Pending reason (the response adds Retry-After).
-                let reason = if self.registry.local_exec(cid).await.is_pending() {
-                    permit_reason.clone()
-                } else {
-                    local_only_offload_refusal(model_id)
-                };
                 return (
                     RouteDecision {
                         local_only,
-                        via: RouteVia::Refused { reason },
+                        via: RouteVia::Refused {
+                            reason: local_only_offload_refusal(model_id),
+                        },
                         model_id: model_id.to_string(),
                         fallback_peers: Vec::new(),
                         explanation:

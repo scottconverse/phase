@@ -6329,7 +6329,7 @@ async fn models_api_reports_a_ready_sharded_withheld_model_available_locally() {
             8192,
             1,
             "llama.cpp",
-            crate::registry::LocalExec::NotEligible {
+            |_size_bytes| crate::registry::LocalExec::NotEligible {
                 reason: "it needs about 20 GiB but this computer is short by 10 GiB".to_string(),
             },
         )
@@ -6454,7 +6454,7 @@ async fn models_api_hides_a_withheld_model_with_no_plan_and_no_peer() {
             8192,
             1,
             "llama.cpp",
-            crate::registry::LocalExec::NotEligible {
+            |_size_bytes| crate::registry::LocalExec::NotEligible {
                 reason: "it needs about 20 GiB but this computer is short by 10 GiB".to_string(),
             },
         )
@@ -6548,17 +6548,6 @@ async fn models_api_hides_a_withheld_model_with_no_plan_and_no_peer() {
         entry["can_request"], false,
         "a withheld model with no plan and no serving peer must not be requestable: {entry}"
     );
-}
-
-/// Round 4 item 4: a refusal while the local-model fit check is still Pending
-/// is retryable like the quorum refusal (503 + Retry-After).
-#[test]
-fn pending_fit_refusal_is_retryable_with_retry_after() {
-    let reason = "no computer in the circle can run model 'gemma4-26b': the local-model fit check is still running, and no peer serves it";
-    assert!(is_retryable_model_refusal(reason));
-    let response = refused_response(reason);
-    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(response.headers()[header::RETRY_AFTER], "5");
 }
 
 /// Round 4 item 1: on a manual-split node, an embedding-only local model is
