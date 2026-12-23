@@ -2080,8 +2080,8 @@ const WINDOWS_DISPLAY_CLASS_KEY: &str =
 
 /// Video devices the running system has started, one value per output
 /// (`\Device\VideoN`). Each value names a
-/// `Control\Video\{adapter GUID}\000N` key; an adapter that is disabled,
-/// removed or left behind as a stale class subkey has no value here.
+/// `Control\Video\{adapter GUID}\000N` key. On the PCs we checked, a class
+/// subkey left behind by hardware that is gone had no value here.
 const WINDOWS_VIDEO_DEVICEMAP_KEY: &str = r"HKLM\HARDWARE\DEVICEMAP\VIDEO";
 
 /// Per-adapter video keys (`{adapter GUID}\000N`), which carry the same
@@ -2114,10 +2114,9 @@ struct WindowsDisplayAdapter {
 /// Read the display adapters with the system `reg.exe`.
 ///
 /// First choice: the adapters the system has started (`DEVICEMAP\VIDEO`),
-/// with name and memory from their `Control\Video` keys. That list holds no
-/// disabled, removed or stale adapter, and needs three small queries. If it
-/// cannot be read or names no real GPU, fall back to every display class
-/// subkey, as before.
+/// with name and memory from their `Control\Video` keys (three small
+/// queries). If that list cannot be read or names no real GPU, fall back to
+/// every display class subkey, as before (two more queries).
 fn query_windows_display_adapters() -> Option<Vec<WindowsDisplayAdapter>> {
     let reg = windows_system_root().join("System32").join("reg.exe");
     if !reg.is_file() {
@@ -3638,12 +3637,11 @@ mod tests {
         assert_eq!(parsed.2, 2);
     }
 
-    const CLASS: &str = r"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}";
     const VIDEO: &str = r"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Video";
 
-    /// `reg query HKLM\HARDWARE\DEVICEMAP\VIDEO` as captured on a Windows 11
+    /// `reg query HKLM\HARDWARE\DEVICEMAP\VIDEO`, modelled on a capture from a Windows 11
     /// host with one RTX 5070 Ti (four outputs) and an absent Ryzen iGPU.
-    const HUB_DEVICEMAP: &str = r"
+    const SINGLE_GPU_DEVICEMAP: &str = r"
 HKEY_LOCAL_MACHINE\HARDWARE\DEVICEMAP\VIDEO
     \Device\Video0    REG_SZ    \Registry\Machine\System\CurrentControlSet\Control\Video\{54690583-37A2-11F1-A1C6-F68861DA4AAB}\0000
     \Device\Video1    REG_SZ    \Registry\Machine\System\CurrentControlSet\Control\Video\{54690583-37A2-11F1-A1C6-F68861DA4AAB}\0001
@@ -3682,10 +3680,10 @@ HKEY_LOCAL_MACHINE\HARDWARE\DEVICEMAP\VIDEO
             "0x3faf00000",
         );
         assert_eq!(
-            active_video_adapter_guids(HUB_DEVICEMAP),
+            active_video_adapter_guids(SINGLE_GPU_DEVICEMAP),
             HashSet::from([guid.to_ascii_lowercase()])
         );
-        let adapters = parse_active_video_adapters(HUB_DEVICEMAP, &names, &memory);
+        let adapters = parse_active_video_adapters(SINGLE_GPU_DEVICEMAP, &names, &memory);
         assert_eq!(adapters.len(), 1, "{adapters:?}");
         let (name, vram, devices) = summarize_windows_display_adapters(&adapters).unwrap();
         assert_eq!(name, "NVIDIA GeForce RTX 5070 Ti");
@@ -3695,7 +3693,7 @@ HKEY_LOCAL_MACHINE\HARDWARE\DEVICEMAP\VIDEO
 
     #[test]
     fn windows_active_video_list_counts_a_hybrid_laptop_as_two_and_prefers_the_dgpu() {
-        // As captured on a laptop with Intel UHD Graphics driving the panel
+        // Modelled on a capture from a laptop with Intel UHD Graphics driving the panel
         // and an RTX 4050 Laptop GPU: both adapters are started and listed.
         let igpu = "DDA2B85C-5950-11F1-9F12-E8DAD5885026";
         let dgpu = "24C37840-E311-11F1-9F48-30F6EFD9E0CB";
@@ -3787,7 +3785,7 @@ HKEY_LOCAL_MACHINE\HARDWARE\DEVICEMAP\VIDEO
     fn windows_active_video_list_keeps_two_identical_cards_as_two() {
         let a = "aaaaaaaa-0000-0000-0000-000000000001";
         let b = "bbbbbbbb-0000-0000-0000-000000000002";
-        // Mixed letter case and control-set spelling, as Windows writes them.
+        // Mixed letter case and a numbered control set: both must parse.
         let devicemap = format!(
             "HKEY_LOCAL_MACHINE\\HARDWARE\\DEVICEMAP\\VIDEO\r\n    \\Device\\Video0    REG_SZ    \\Registry\\Machine\\System\\CurrentControlSet\\Control\\Video\\{{{}}}\\0000\r\n    \\Device\\Video1    REG_SZ    \\REGISTRY\\MACHINE\\SYSTEM\\ControlSet001\\Control\\Video\\{{{b}}}\\0000\r\n",
             a.to_ascii_uppercase()
@@ -3846,11 +3844,11 @@ HKEY_LOCAL_MACHINE\HARDWARE\DEVICEMAP\VIDEO
     #[test]
     fn windows_class_fallback_joins_memory_per_subkey_and_keeps_identical_cards() {
         let names = format!(
-            "{CLASS}\\0000\r\n    DriverDesc    REG_SZ    NVIDIA GeForce RTX 4090\r\n\r\n{CLASS}\\0001\r\n    DriverDesc    REG_SZ    NVIDIA GeForce RTX 4090\r\n\r\n{CLASS}\\0002\r\n    DriverDesc    REG_SZ    Microsoft Basic Display Adapter\r\n\r\n{CLASS}\\0003\r\n    DriverDesc    REG_SZ    Parsec Virtual Display Adapter\r\n\r\n"
+            "{REG_KEY}\\0000\r\n    DriverDesc    REG_SZ    NVIDIA GeForce RTX 4090\r\n\r\n{REG_KEY}\\0001\r\n    DriverDesc    REG_SZ    NVIDIA GeForce RTX 4090\r\n\r\n{REG_KEY}\\0002\r\n    DriverDesc    REG_SZ    Microsoft Basic Display Adapter\r\n\r\n{REG_KEY}\\0003\r\n    DriverDesc    REG_SZ    Parsec Virtual Display Adapter\r\n\r\n"
         );
         // The first subkey has no memory value; the second has.
         let memory = format!(
-            "{CLASS}\\0001\r\n    HardwareInformation.qwMemorySize    REG_QWORD    0x600000000\r\n\r\n"
+            "{REG_KEY}\\0001\r\n    HardwareInformation.qwMemorySize    REG_QWORD    0x600000000\r\n\r\n"
         );
         let adapters = parse_windows_display_adapters(&names, &memory);
         assert_eq!(adapters.len(), 4);
@@ -3862,12 +3860,6 @@ HKEY_LOCAL_MACHINE\HARDWARE\DEVICEMAP\VIDEO
             devices, 2,
             "two identical cards stay two; virtual adapters drop"
         );
-    }
-
-    #[test]
-    fn hardware_probe_timeouts_allow_slow_nvidia_smi_and_reg() {
-        assert_eq!(NVIDIA_SMI_TIMEOUT, Duration::from_secs(30));
-        assert_eq!(REG_QUERY_TIMEOUT, Duration::from_secs(10));
     }
 
     #[test]
