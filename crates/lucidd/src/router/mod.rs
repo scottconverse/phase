@@ -393,10 +393,10 @@ const FAILOVER_LOG_REASON_MAX_CHARS: usize = 120;
 
 /// One attempt's error reduced to a log-safe, bounded summary. A remote peer
 /// controls the `Rejected` reason text, so the failover log lines never
-/// print that text raw: every peer refusal becomes one fixed label, and
-/// any other error text has control characters removed, whitespace
-/// collapsed, and length capped. (The HTTP handlers still log the one
-/// surfaced error as they did before.)
+/// print that text raw: every peer refusal becomes a fixed label (`busy` or
+/// `peer refused`), and any other error text has control characters removed,
+/// whitespace collapsed, and length capped. (The HTTP handlers still log the
+/// one surfaced error as they did before.)
 fn failover_log_summary(error: &RouterError) -> String {
     if is_busy_dispatch_error(error) {
         return "busy".to_string();

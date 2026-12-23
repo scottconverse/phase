@@ -4147,8 +4147,9 @@ fn failover_peer_refusal_outranks_transport() {
         }
     }
 
-    // A local refusal such as a trust-tier change is not a peer refusal; it
-    // stays tied with the transport error and the first attempt is kept.
+    // A local refusal on a later attempt (such as a trust-tier change) is
+    // not a peer refusal; it stays tied with the transport error, so the
+    // first attempt is kept.
     let err = select_failover_error(vec![
         RouterError::Relay(transport.into()),
         RouterError::Refused {
@@ -4256,7 +4257,7 @@ async fn failover_through_the_router_surfaces_the_fallback_refusal() {
         Err(err) => err,
     };
     assert!(
-        is_peer_refusal(&err),
+        is_peer_refusal(&err) && err.to_string().contains("submitter not authorized"),
         "the fallback's refusal must be surfaced, not the first peer's transport error: {err}"
     );
 }
