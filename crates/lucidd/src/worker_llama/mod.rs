@@ -233,11 +233,11 @@ pub struct LlamaCppConfig {
     pub extra_env: Vec<(String, String)>,
 
     /// Device name passed as `--device` on a spawn without `--rpc` endpoints.
-    /// On Windows with several Vulkan adapters LUCID pins the one device it
-    /// counts and advertises (`VulkanN` from the pinned `llama-server
-    /// --list-devices`). Spawns with `--rpc` endpoints pass no `--device`, so
-    /// the command line stays upstream's. `None` lets llama.cpp pick its
-    /// default devices.
+    /// On Windows with several Vulkan adapters LUCID selects the best device
+    /// (discrete first, then largest memory) for this pin and for the VRAM it
+    /// advertises (`VulkanN` from the pinned `llama-server --list-devices`).
+    /// Spawns with `--rpc` endpoints pass no `--device`, so the command line
+    /// stays upstream's. `None` lets llama.cpp pick its default devices.
     pub device: Option<String>,
 
     /// Optional loopback-only (`127.0.0.1:<PORT>` / `[::1]:<PORT>`) `ggml-rpc-server`

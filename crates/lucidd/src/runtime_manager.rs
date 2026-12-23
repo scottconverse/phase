@@ -196,9 +196,9 @@ pub struct HardwareCapability {
     pub gpu_backend: String,
     pub gpu_name: Option<String>,
     pub gpu_vram_bytes: Option<u64>,
-    /// GPU devices llama.cpp would see: `1` on Apple Silicon, the NVIDIA
-    /// device count on Linux, `0` without a GPU. Slice planning needs
-    /// exactly one per participant.
+    /// GPU devices llama.cpp would see: `1` on Apple Silicon, the active
+    /// device count of the chosen backend on Linux and Windows, `0` without
+    /// a GPU. Slice planning needs exactly one per participant.
     #[serde(default)]
     pub gpu_count: u32,
     pub recommended_max_model_bytes: u64,
@@ -2310,13 +2310,12 @@ struct GpuMemoryFacts {
 ///    device's listing sums every heap (ggml-vulkan), so a claim far above
 ///    the registry figure includes shared memory;
 /// 3. a claim that is more than 3/5 of physical RAM is shared memory. This
-///    only applies to names that are not recognized discrete cards: on the
-///    registry path the claim IS the card's own registry dedicated memory, and
-///    a discrete card (RX 6800 16 GB on 24 GB RAM, RTX 5090 32 GB on 32 GB
-///    RAM) legitimately has more VRAM than 3/5 of RAM. For a recognized
-///    discrete card the claim is never treated as shared, so no rule can give
-///    it a budget above its own dedicated memory. It stays on for unknown and
-///    integrated-looking names (an APU with a large carve-out);
+///    only applies to names that are not recognized discrete cards (a
+///    recognized discrete card such as the RX 6800 16 GB on 24 GB RAM or the
+///    RTX 5090 32 GB on 32 GB RAM legitimately has more VRAM than 3/5 of
+///    RAM). On the registry path the claim is the registry dedicated figure,
+///    which is also the budget there, so the flag does not change that
+///    budget;
 /// 4. the adapter name, only as a last tie-break.
 fn gpu_is_integrated(
     name: &str,
@@ -2558,14 +2557,12 @@ fn summarize_llama_devices(
         .cloned()
         .collect();
     let selected = select_llama_gpu_device(&active, adapters, total_ram_bytes)?;
-    // Several Vulkan devices: LUCID pins llama-server and ggml-rpc-server to
-    // the single best one with `--device VulkanN` (see
-    // `windows_vulkan_device_selection`), so the split rule sees one device.
-    let count = if backend.eq_ignore_ascii_case("vulkan") && active.len() > 1 {
-        1
-    } else {
-        u32::try_from(active.len()).unwrap_or(u32::MAX)
-    };
+    // Every active device of the chosen backend counts, as upstream does.
+    // Sharded spawns (`--rpc` endpoints) pass no `--device`, so llama-server
+    // sees all of them and one `--tensor-split` weight would land on the first
+    // device, not on `selected`. Unsharded spawns still get `--device VulkanN`
+    // and this card's VRAM.
+    let count = u32::try_from(active.len()).unwrap_or(u32::MAX);
     let listed_bytes = selected.total_mib.map(|mib| mib.saturating_mul(MIB));
     let facts = llama_device_facts(selected, adapters, total_ram_bytes);
     let integrated = gpu_is_integrated(&selected.name, listed_bytes, facts);

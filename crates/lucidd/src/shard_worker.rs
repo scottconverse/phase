@@ -2232,8 +2232,8 @@ pub struct ManagedRpcServerConfig {
     /// also gets. Cannot override `LLAMA_CACHE`.
     pub extra_env: Vec<(String, String)>,
     /// Device name passed as `--device` (Windows Vulkan `VulkanN` when the
-    /// runtime lists several adapters), matching the device `llama-server`
-    /// is pinned to.
+    /// runtime lists several adapters): the selected device, the same one
+    /// unsharded `llama-server` spawns are pinned to.
     pub device: Option<String>,
     /// Deadline for a spawned server to accept connections.
     pub ready_timeout: Duration,

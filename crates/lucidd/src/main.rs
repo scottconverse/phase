@@ -924,8 +924,8 @@ fn validate_local_wasm_cli(
 /// runtime binary. On Linux a CUDA build loads the CUDA 12 runtime libraries
 /// from the host's install, found next to `libggml-cuda.so`, via
 /// `LD_LIBRARY_PATH`. On Windows, when the verified `llama-server --list-devices`
-/// lists several Vulkan adapters, the single device LUCID uses (discrete
-/// first, then largest memory) is passed as `--device VulkanN` — the listed
+/// lists several Vulkan adapters, the selected device (discrete first, then
+/// largest memory) is passed as `--device VulkanN` — the listed
 /// device name, not a raw `GGML_VK_VISIBLE_DEVICES` index which ggml maps
 /// before filtering and deduplication, so it can pin the wrong GPU. The
 /// binary path is resolved (canonicalized) first so `llama-server` and
