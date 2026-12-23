@@ -900,8 +900,10 @@ async fn burst_of_authorized_connections_republishes_once() {
 }
 
 // The "publishes nothing" tests below check the result of the whole path.
-// Several checks overlap on it (at the start of a pass and before each
-// record), so one of these tests fails only when all of them are gone.
+// Only the consume-only tests have records to publish; they fail when the
+// start-of-pass checks and one per-record check are gone. The other tests
+// have no active refresh task, so they check that a pass with nothing
+// active publishes nothing.
 #[tokio::test]
 async fn tor_join_only_peer_connect_publishes_nothing() {
     let transport = Arc::new(MockTransport::default());
@@ -1334,6 +1336,9 @@ async fn republish_rechecks_publish_gate_before_each_record() {
         registry.catalog_refresh_task.lock().await.is_some(),
         "control: the catalog timer runs, so the pass would publish a catalog"
     );
+    // The setup above announced the catalog provider key. Forget that, so
+    // the pass would announce again if its gate did not stop it.
+    *registry.catalog_provider_announced.lock().await = None;
     transport.disable_publish_after_next_alias_put(&registry);
     let peer = PeerId::random();
     let republisher = republisher_for(&registry, vec![peer]);
