@@ -862,15 +862,17 @@ impl Router {
             .registry
             .find_public_pool_peers_by_model_id(&remote_alias)
             .await;
-        // Same CID comparison as the ordinary route: a public offer for an
-        // alias answered by a locally installed model must carry the exact
-        // installed CID, even on the explicit public-only route, so it never
-        // silently resolves to different weights.
-        let local_public_cids = self
-            .local_public_cids_for(&remote_alias, is_virtual_chat_alias(&remote_alias))
-            .await;
-        if !local_public_cids.is_empty() {
-            offers.retain(|(_, caps)| local_public_cids.contains(&caps.model_cid));
+        // Same CID comparison as the ordinary route: an explicit alias that
+        // names a locally installed model must carry the exact installed CID,
+        // even on the explicit public-only route, so it never silently
+        // resolves to different weights. A virtual alias (`auto` / `lucid`) is
+        // the caller's explicit public-only choice and keeps upstream's
+        // behaviour: no local-CID filter.
+        if !is_virtual_chat_alias(&remote_alias) {
+            let local_public_cids = self.local_public_cids_for(&remote_alias, false).await;
+            if !local_public_cids.is_empty() {
+                offers.retain(|(_, caps)| local_public_cids.contains(&caps.model_cid));
+            }
         }
         let candidates = self.eligible_public_candidates(offers, &authorized_issuers);
         let (peers, ranking_explanation) = self.rank_remote_candidates(candidates).await;
@@ -1153,8 +1155,31 @@ impl Router {
             return None;
         }
         let authorized = self.authorized_issuers();
+        // A virtual alias answered by a locally installed, withheld model
+        // (not permitted for generation) must not fall back to the public
+        // pool: the standing `public_consume_enabled` flag is not a
+        // per-request public choice (the public-only header/route is).
+        let local_withheld = if virtual_alias {
+            let mut withheld = false;
+            for caps in local.iter().filter(|caps| caps.supports_chat()) {
+                if !self
+                    .local_run_permit_for(
+                        &caps.model_cid,
+                        crate::registry::LocalRunLoad::Generation,
+                    )
+                    .await
+                    .is_permitted()
+                {
+                    withheld = true;
+                    break;
+                }
+            }
+            withheld
+        } else {
+            false
+        };
         let public_fallback_possible =
-            !requires_tools && !requires_vision && self.public_consuming();
+            !requires_tools && !requires_vision && self.public_consuming() && !local_withheld;
         let public_offers = if public_fallback_possible {
             self.registry.public_pool_offers().await
         } else {

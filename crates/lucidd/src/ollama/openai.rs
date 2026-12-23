@@ -471,8 +471,9 @@ pub(super) async fn handle_chat_completions(
             if uses_tools && crate::router::tools::is_tool_backend_refusal(&reason) {
                 return bad_request(TOOL_BACKEND_UNSUPPORTED);
             }
-            // The worker found the slice quorum unmet at dispatch time.
-            if is_quorum_refusal(&reason) {
+            // The worker found the slice quorum unmet at dispatch time, or
+            // the local-model fit check is still pending: retryable.
+            if is_retryable_model_refusal(&reason) {
                 return busy_openai_error(&format!(
                     "router refused: {}",
                     sanitize_for_log(&reason)

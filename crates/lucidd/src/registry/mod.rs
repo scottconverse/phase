@@ -1511,13 +1511,16 @@ pub enum LocalRunLoad {
 impl LocalRunBasis {
     /// Whether a load of this flavour actually runs as the basis that
     /// justified the permit. A whole-model-local embeddings load is allowed
-    /// only when the model fits or the Ready plan keeps everything local.
+    /// only when the model fits, the running worker has a manual split (no
+    /// slice planning, so `--rpc` / `--tensor-split` stay in the spawn), or
+    /// the Ready plan keeps everything local.
     pub fn allows(self, load: LocalRunLoad) -> bool {
         match load {
             LocalRunLoad::Generation => true,
             LocalRunLoad::Embeddings => matches!(
                 self,
                 Self::Fits
+                    | Self::ManualSplit
                     | Self::ReadyPlan {
                         uses_helpers: false
                     }

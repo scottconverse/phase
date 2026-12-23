@@ -1112,7 +1112,9 @@ fn no_ready_chat_model(local_only: bool) -> &'static str {
 }
 
 fn is_retryable_model_refusal(reason: &str) -> bool {
-    is_quorum_refusal(reason) || matches!(reason, NO_READY_CHAT_MODEL | NO_READY_LOCAL_CHAT_MODEL)
+    is_quorum_refusal(reason)
+        || reason.contains("the local-model fit check is still running")
+        || matches!(reason, NO_READY_CHAT_MODEL | NO_READY_LOCAL_CHAT_MODEL)
 }
 
 fn with_resolved_model(mut response: Response, resolved: Option<&str>) -> Response {
