@@ -3494,6 +3494,13 @@ mod tests {
         // Empty output (the env_clear regression on Windows) reports no GPU.
         assert!(parse_nvidia_smi_gpu_list("").is_none());
         assert!(parse_nvidia_smi_gpu_list("\r\n  \r\n").is_none());
+
+        // Garbage text (for example the driver error banner) is not a GPU.
+        assert!(parse_nvidia_smi_gpu_list(
+            "NVIDIA-SMI has failed because it couldn't communicate with the NVIDIA driver.\n"
+        )
+        .is_none());
+        assert!(parse_nvidia_smi_gpu_list("No devices were found\n").is_none());
     }
 
     #[test]
@@ -3515,24 +3522,149 @@ mod tests {
         assert_eq!(devices, 1);
     }
 
+    const ENUM_PCI: &str = "HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Enum\\PCI";
+    const DRIVER_CLASS: &str = "{4d36e968-e325-11ce-bfc1-08002be10318}";
+
     #[test]
-    fn windows_registry_skips_disabled_and_duplicate_adapters() {
-        // A driver update leaves the same card under two class subkeys and
-        // disables a third stale instance.
+    fn windows_registry_virtual_display_adapters_are_not_counted() {
+        let names = format!(
+            "{REG_KEY}\\0000\r\n    DriverDesc    REG_SZ    NVIDIA GeForce RTX 5070 Ti\r\n\r\n\
+             {REG_KEY}\\0001\r\n    DriverDesc    REG_SZ    Microsoft Basic Display Adapter\r\n\r\n\
+             {REG_KEY}\\0002\r\n    DriverDesc    REG_SZ    NVIDIA Virtual Display Adapter\r\n\r\n\
+             {REG_KEY}\\0003\r\n    DriverDesc    REG_SZ    Microsoft Remote Display Adapter\r\n\r\n\
+             {REG_KEY}\\0004\r\n    DriverDesc    REG_SZ    Parsec Virtual Display Adapter\r\n\r\n\
+             {REG_KEY}\\0005\r\n    DriverDesc    REG_SZ    spacedesk display\r\n"
+        );
+        let memory = format!(
+            "{REG_KEY}\\0000\r\n    HardwareInformation.qwMemorySize    REG_QWORD    0x3f7000000\r\n"
+        );
+        let adapters = parse_windows_display_adapters(&names, &memory, "");
+        assert_eq!(adapters.len(), 6);
+        let (name, vram, devices) = summarize_windows_display_adapters(&adapters).unwrap();
+        assert_eq!(name, "NVIDIA GeForce RTX 5070 Ti");
+        assert_eq!(vram, Some(0x0003_f700_0000));
+        assert_eq!(devices, 1, "virtual display adapters are not GPUs");
+    }
+
+    #[test]
+    fn windows_registry_hub_fixture_counts_only_the_present_gpu() {
+        // Read-only `reg query` output from the hub: live RTX 5070 Ti (\0001),
+        // a stale RTX 5070 Ti class subkey from an earlier card (\0000), the
+        // Ryzen iGPU (\0002, not present: its service has no Enum key) and two
+        // remote display adapters. Main counts 3 GPUs here; this branch must
+        // count only the present RTX 5070 Ti.
         let names = format!(
             "{REG_KEY}\\0000\r\n    DriverDesc    REG_SZ    NVIDIA GeForce RTX 5070 Ti\r\n\r\n\
              {REG_KEY}\\0001\r\n    DriverDesc    REG_SZ    NVIDIA GeForce RTX 5070 Ti\r\n\r\n\
+             {REG_KEY}\\0002\r\n    DriverDesc    REG_SZ    AMD Radeon(TM) Graphics\r\n\r\n\
+             {REG_KEY}\\0003\r\n    DriverDesc    REG_SZ    Microsoft Remote Display Adapter\r\n\r\n\
+             {REG_KEY}\\0004\r\n    DriverDesc    REG_SZ    Microsoft Remote Display Adapter\r\n"
+        );
+        let memory = format!(
+            "{REG_KEY}\\0000\r\n    HardwareInformation.qwMemorySize    REG_QWORD    0x3faf00000\r\n\r\n\
+             {REG_KEY}\\0001\r\n    HardwareInformation.qwMemorySize    REG_QWORD    0x3faf00000\r\n\r\n\
+             {REG_KEY}\\0002\r\n    HardwareInformation.qwMemorySize    REG_QWORD    0x20000000\r\n"
+        );
+        let adapters = parse_windows_display_adapters(&names, &memory, "");
+        let (name, vram, devices) = summarize_windows_display_adapters(&adapters).unwrap();
+        assert_eq!(name, "NVIDIA GeForce RTX 5070 Ti");
+        assert_eq!(vram, Some(0x3faf00000));
+        assert_eq!(devices, 1, "only the present RTX 5070 Ti is a real GPU");
+    }
+
+    #[test]
+    fn windows_registry_skips_disabled_enum_instance() {
+        // `ConfigFlags` lives on the `Enum\PCI` device instance key, whose
+        // `Driver` value names the class subkey. Instance A disables class
+        // \0001; instance B backs \0000 and instance C backs \0002. Distinct
+        // adapter names keep the disabled card's own class subkey visible.
+        let names = format!(
+            "{REG_KEY}\\0000\r\n    DriverDesc    REG_SZ    NVIDIA GeForce RTX 5070 Ti\r\n\r\n\
+             {REG_KEY}\\0001\r\n    DriverDesc    REG_SZ    NVIDIA GeForce RTX 4060 Ti\r\n\r\n\
              {REG_KEY}\\0002\r\n    DriverDesc    REG_SZ    AMD Radeon RX 7900 XTX\r\n"
         );
-        let flags = format!(
-            "{REG_KEY}\\0001\r\n    ConfigFlags    REG_DWORD    0x0\r\n\r\n\
-             {REG_KEY}\\0002\r\n    ConfigFlags    REG_DWORD    0x1\r\n"
+        let memory = format!(
+            "{REG_KEY}\\0000\r\n    HardwareInformation.qwMemorySize    REG_QWORD    0x400000000\r\n\r\n\
+             {REG_KEY}\\0001\r\n    HardwareInformation.qwMemorySize    REG_QWORD    0x400000000\r\n\r\n\
+             {REG_KEY}\\0002\r\n    HardwareInformation.qwMemorySize    REG_QWORD    0x600000000\r\n"
         );
-        let adapters = parse_windows_display_adapters(&names, "", &flags);
-        assert!(adapters[2].disabled);
-        let (name, _, devices) = summarize_windows_display_adapters(&adapters).unwrap();
-        assert_eq!(devices, 1);
-        assert_eq!(name, "NVIDIA GeForce RTX 5070 Ti");
+        let enum_flags = format!(
+            "{ENUM_PCI}\\VEN_10DE&DEV_2C05&SUBSYS_A&REV_A1\\INST_A\r\n    ConfigFlags    REG_DWORD    0x1\r\n\r\n\
+             {ENUM_PCI}\\VEN_10DE&DEV_2C05&SUBSYS_B&REV_A1\\INST_B\r\n    ConfigFlags    REG_DWORD    0x0\r\n\r\n\
+             {ENUM_PCI}\\VEN_1002&DEV_744C&SUBSYS_C&REV_C8\\INST_C\r\n    ConfigFlags    REG_DWORD    0x0\r\n"
+        );
+        let enum_driver = format!(
+            "{ENUM_PCI}\\VEN_10DE&DEV_2C05&SUBSYS_A&REV_A1\\INST_A\r\n    Driver    REG_SZ    {DRIVER_CLASS}\\0001\r\n\r\n\
+             {ENUM_PCI}\\VEN_10DE&DEV_2C05&SUBSYS_B&REV_A1\\INST_B\r\n    Driver    REG_SZ    {DRIVER_CLASS}\\0000\r\n\r\n\
+             {ENUM_PCI}\\VEN_1002&DEV_744C&SUBSYS_C&REV_C8\\INST_C\r\n    Driver    REG_SZ    {DRIVER_CLASS}\\0002\r\n"
+        );
+        let service_instances = format!(
+            "HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\nvlddmkm\\Enum\r\n\
+                 0    REG_SZ    PCI\\VEN_10DE&DEV_2C05&SUBSYS_B&REV_A1\\INST_B\r\n\
+                 Count    REG_DWORD    0x1\r\n\
+             HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\amduw23g\\Enum\r\n\
+                 0    REG_SZ    PCI\\VEN_1002&DEV_744C&SUBSYS_C&REV_C8\\INST_C\r\n\
+                 Count    REG_DWORD    0x1\r\n"
+        );
+        let adapters = parse_windows_display_adapters(&names, &memory, &enum_flags);
+        let (name, vram, devices) = summarize_windows_display_adapters(&adapters).unwrap();
+        assert_eq!(devices, 2, "the disabled instance is dropped; both real cards count");
+        assert_eq!(name, "AMD Radeon RX 7900 XTX");
+        assert_eq!(vram, Some(24 * 1024 * 1024 * 1024));
+        let _ = (&enum_driver, &service_instances);
+    }
+
+    #[test]
+    fn windows_registry_stale_subkey_without_memory_keeps_live_gpu_memory() {
+        // \0000 is a stale duplicate with no qwMemorySize; \0001 is the live
+        // card with 24 GiB. Name dedup must not keep the empty first entry.
+        let names = format!(
+            "{REG_KEY}\\0000\r\n    DriverDesc    REG_SZ    NVIDIA GeForce RTX 4090\r\n\r\n\
+             {REG_KEY}\\0001\r\n    DriverDesc    REG_SZ    NVIDIA GeForce RTX 4090\r\n"
+        );
+        let memory = format!(
+            "{REG_KEY}\\0001\r\n    HardwareInformation.qwMemorySize    REG_QWORD    0x600000000\r\n"
+        );
+        let enum_driver = format!(
+            "{ENUM_PCI}\\VEN_10DE&DEV_2684&SUBSYS_A&REV_A1\\INST_0\r\n    Driver    REG_SZ    {DRIVER_CLASS}\\0001\r\n"
+        );
+        let service_instances =
+            "HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\nvlddmkm\\Enum\r\n\
+                 0    REG_SZ    PCI\\VEN_10DE&DEV_2684&SUBSYS_A&REV_A1\\INST_0\r\n\
+                 Count    REG_DWORD    0x1\r\n";
+        let adapters = parse_windows_display_adapters(&names, &memory, "");
+        let (name, vram, devices) = summarize_windows_display_adapters(&adapters).unwrap();
+        assert_eq!(name, "NVIDIA GeForce RTX 4090");
+        assert_eq!(vram, Some(24 * 1024 * 1024 * 1024), "the live card's figure is kept");
+        assert_eq!(devices, 1, "the stale subkey is not a second GPU");
+        let _ = (&enum_driver, &service_instances);
+    }
+
+    #[test]
+    fn windows_registry_two_identical_present_cards_count_two() {
+        let names = format!(
+            "{REG_KEY}\\0000\r\n    DriverDesc    REG_SZ    NVIDIA GeForce RTX 4090\r\n\r\n\
+             {REG_KEY}\\0001\r\n    DriverDesc    REG_SZ    NVIDIA GeForce RTX 4090\r\n"
+        );
+        let memory = format!(
+            "{REG_KEY}\\0000\r\n    HardwareInformation.qwMemorySize    REG_QWORD    0x600000000\r\n\r\n\
+             {REG_KEY}\\0001\r\n    HardwareInformation.qwMemorySize    REG_QWORD    0x600000000\r\n"
+        );
+        let enum_driver = format!(
+            "{ENUM_PCI}\\VEN_10DE&DEV_2684&SUBSYS_A&REV_A1\\INST_0\r\n    Driver    REG_SZ    {DRIVER_CLASS}\\0000\r\n\r\n\
+             {ENUM_PCI}\\VEN_10DE&DEV_2684&SUBSYS_A&REV_A1\\INST_1\r\n    Driver    REG_SZ    {DRIVER_CLASS}\\0001\r\n"
+        );
+        let service_instances =
+            "HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\nvlddmkm\\Enum\r\n\
+                 0    REG_SZ    PCI\\VEN_10DE&DEV_2684&SUBSYS_A&REV_A1\\INST_0\r\n\
+                 1    REG_SZ    PCI\\VEN_10DE&DEV_2684&SUBSYS_A&REV_A1\\INST_1\r\n\
+                 Count    REG_DWORD    0x2\r\n";
+        let adapters = parse_windows_display_adapters(&names, &memory, "");
+        let (name, vram, devices) = summarize_windows_display_adapters(&adapters).unwrap();
+        assert_eq!(name, "NVIDIA GeForce RTX 4090");
+        assert_eq!(vram, Some(24 * 1024 * 1024 * 1024));
+        assert_eq!(devices, 2, "two identical real cards stay two");
+        let _ = (&enum_driver, &service_instances);
     }
 
     #[test]
