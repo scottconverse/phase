@@ -1172,8 +1172,12 @@ fn apply_minimal_tool_env(cmd: &mut std::process::Command) -> &mut std::process:
     cmd
 }
 
-/// Wall-clock budget for one hardware-probe child (`nvidia-smi`, `reg.exe`).
-const HARDWARE_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Wall-clock budget for one `nvidia-smi` probe child. A cold driver or a
+/// multi-GPU Linux host without persistence mode can take many seconds.
+const NVIDIA_SMI_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Wall-clock budget for one `reg.exe` query child.
+const REG_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Run a prepared child with stdout captured and a hard wall-clock timeout.
 /// On timeout the child is killed and reaped and its pipe reader joined.
@@ -1967,7 +1971,7 @@ fn detect_gpu_blocking(os: &str, arch: &str) -> (String, Option<String>, Option<
                     "--format=csv,noheader,nounits",
                 ])
                 .stdin(Stdio::null());
-            if let Some(out) = run_bounded_command(&mut smi_cmd, HARDWARE_PROBE_TIMEOUT) {
+            if let Some(out) = run_bounded_command(&mut smi_cmd, NVIDIA_SMI_TIMEOUT) {
                 if out.status.success() {
                     let line = String::from_utf8_lossy(&out.stdout);
                     if let Some((name, vram, devices)) = parse_nvidia_smi_gpu_list(&line) {
@@ -2007,7 +2011,7 @@ fn detect_gpu_blocking(os: &str, arch: &str) -> (String, Option<String>, Option<
                     "--format=csv,noheader,nounits",
                 ])
                 .stdin(Stdio::null());
-            if let Some(out) = run_bounded_command(&mut smi_cmd, HARDWARE_PROBE_TIMEOUT) {
+            if let Some(out) = run_bounded_command(&mut smi_cmd, NVIDIA_SMI_TIMEOUT) {
                 if out.status.success() {
                     let line = String::from_utf8_lossy(&out.stdout);
                     if let Some((name, vram, devices)) = parse_nvidia_smi_gpu_list(&line) {
@@ -2034,22 +2038,33 @@ fn detect_gpu_blocking(os: &str, arch: &str) -> (String, Option<String>, Option<
 }
 
 /// Parse `nvidia-smi --query-gpu=name,memory.total --format=csv,noheader,nounits`
-/// into `(first GPU name, its VRAM in bytes, GPU count)`. Empty output or a
-/// non-CSV line (such as an error banner) means nvidia-smi found no GPU.
+/// into `(first GPU name, its VRAM in bytes, GPU count)`. Lines that do not
+/// parse as `name, <memory>` (such as a warning or error banner) are skipped;
+/// `None` means no line parsed, so nvidia-smi reported no GPU.
 fn parse_nvidia_smi_gpu_list(stdout: &str) -> Option<(String, Option<u64>, u32)> {
-    let mut lines = stdout
+    let mut gpus = stdout
         .lines()
         .map(str::trim)
-        .filter(|line| !line.is_empty());
-    let first = lines.next()?;
-    let mut parts = first.split(',').map(str::trim);
-    let name = parts.next().filter(|s| !s.is_empty())?.to_owned();
-    let memory = parts.next()?;
-    let vram = memory
-        .parse::<u64>()
-        .ok()
-        .map(|mib| mib.saturating_mul(1024 * 1024));
-    let devices = 1 + lines.count();
+        .filter(|line| !line.is_empty())
+        .filter_map(|line| {
+            let mut parts = line.split(',').map(str::trim);
+            let name = parts.next().filter(|s| !s.is_empty())?.to_owned();
+            let memory = parts.next()?;
+            let vram = memory
+                .parse::<u64>()
+                .ok()
+                .map(|mib| mib.saturating_mul(1024 * 1024));
+            // `[N/A]` (and other bracketed placeholders such as
+            // `[Not Supported]`) still identifies a GPU row with unknown memory.
+            let numeric_or_placeholder =
+                vram.is_some() || (memory.starts_with('[') && memory.ends_with(']'));
+            if !numeric_or_placeholder {
+                return None;
+            }
+            Some((name, vram))
+        });
+    let (name, vram) = gpus.next()?;
+    let devices = 1 + gpus.count();
     Some((name, vram, u32::try_from(devices).unwrap_or(u32::MAX)))
 }
 
@@ -2116,9 +2131,10 @@ struct WindowsDisplayAdapter {
     dedicated_memory_bytes: Option<u64>,
     /// `ConfigFlags` on the `Enum\PCI` instance has CONFIGFLAG_DISABLED set.
     disabled: bool,
-    /// A present `Enum\PCI` device instance whose driver-service `Enum` key
-    /// lists it backs this class subkey (stale subkeys left by a moved card
-    /// do not).
+    /// False only when a linked `Enum\PCI` instance is positively known to be
+    /// absent from its own driver service's present list (stale subkeys left
+    /// by a moved card). No link, an unknown service or a failed query counts
+    /// as present.
     present: bool,
 }
 
@@ -2132,17 +2148,20 @@ fn query_windows_display_adapters() -> Option<Vec<WindowsDisplayAdapter>> {
     if !reg.is_file() {
         return None;
     }
-    let run = |args: &[&str]| -> Option<String> {
+    let run = |args: &[&str]| -> Option<(bool, String)> {
         let mut cmd = std::process::Command::new(&reg);
         hide_windows_console(&mut cmd);
         apply_minimal_tool_env(&mut cmd);
         cmd.args(args).stdin(Stdio::null());
-        let out = run_bounded_command(&mut cmd, HARDWARE_PROBE_TIMEOUT)?;
-        // `reg query` exits non-zero when no subkey has the value; that is
-        // "unknown", not an error, for the optional queries.
-        Some(String::from_utf8_lossy(&out.stdout).into_owned())
+        let out = run_bounded_command(&mut cmd, REG_QUERY_TIMEOUT)?;
+        Some((
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+        ))
     };
-    let query_value = |key: &str, value: &str| run(&["query", key, "/s", "/v", value]);
+    let query_value = |key: &str, value: &str| -> Option<String> {
+        run(&["query", key, "/s", "/v", value]).map(|(_, out)| out)
+    };
     let names = query_value(WINDOWS_DISPLAY_CLASS_KEY, "DriverDesc")?;
     let memory = query_value(
         WINDOWS_DISPLAY_CLASS_KEY,
@@ -2152,14 +2171,35 @@ fn query_windows_display_adapters() -> Option<Vec<WindowsDisplayAdapter>> {
     let enum_flags = query_value(WINDOWS_DISPLAY_ENUM_KEY, "ConfigFlags").unwrap_or_default();
     let enum_driver = query_value(WINDOWS_DISPLAY_ENUM_KEY, "Driver").unwrap_or_default();
     let enum_service = query_value(WINDOWS_DISPLAY_ENUM_KEY, "Service").unwrap_or_default();
-    let mut service_instances = String::new();
+    // The service evidence combines the `Enum\PCI` `Service` mapping with,
+    // for each driver service, either its present-instance `Enum` list or,
+    // when that key is missing, the service key itself (which proves the
+    // service exists with no present devices). A service whose queries fail
+    // or time out contributes nothing and counts as unknown (present).
+    let mut service_evidence = enum_service.clone();
+    service_evidence.push('\n');
     for service in display_driver_services(&names, &enum_driver, &enum_service) {
         // The `Enum` key holds each present instance as a direct value
         // (`0    REG_SZ    PCI\...\<instance>`), so no `/s` is needed.
-        let key = format!("{WINDOWS_SERVICES_KEY}\\{service}\\Enum");
-        if let Some(out) = run(&["query", &key]) {
-            service_instances.push_str(&out);
-            service_instances.push('\n');
+        let enum_key = format!("{WINDOWS_SERVICES_KEY}\\{service}\\Enum");
+        match run(&["query", &enum_key]) {
+            Some((true, out)) => {
+                let has_instance = parse_reg_query_values(&out)
+                    .iter()
+                    .any(|(_, ty, data)| ty == "REG_SZ" && data.trim().contains('\\'));
+                if has_instance {
+                    service_evidence.push_str(&out);
+                    service_evidence.push('\n');
+                }
+            }
+            Some((false, _)) => {
+                let service_key = format!("{WINDOWS_SERVICES_KEY}\\{service}");
+                if let Some((true, out)) = run(&["query", &service_key]) {
+                    service_evidence.push_str(&out);
+                    service_evidence.push('\n');
+                }
+            }
+            None => {}
         }
     }
     Some(parse_windows_display_adapters(
@@ -2167,8 +2207,23 @@ fn query_windows_display_adapters() -> Option<Vec<WindowsDisplayAdapter>> {
         &memory,
         &enum_flags,
         &enum_driver,
-        &service_instances,
+        &service_evidence,
     ))
+}
+
+/// Split one `reg query` value row into `(type, data)`.
+fn split_reg_row(line: &str) -> Option<(String, String)> {
+    let fields: Vec<&str> = line
+        .trim()
+        .split("    ")
+        .map(str::trim)
+        .filter(|f| !f.is_empty())
+        .collect();
+    if fields.len() >= 3 && fields[1].starts_with("REG_") {
+        Some((fields[1].to_string(), fields[2..].join(" ")))
+    } else {
+        None
+    }
 }
 
 /// Parse `reg query ... /s /v <value>` output into `(subkey, type, data)`.
@@ -2181,14 +2236,8 @@ fn parse_reg_query_values(output: &str) -> Vec<(String, String, String)> {
             continue;
         }
         let Some(key) = &current_key else { continue };
-        let fields: Vec<&str> = line
-            .trim()
-            .split("    ")
-            .map(str::trim)
-            .filter(|f| !f.is_empty())
-            .collect();
-        if fields.len() >= 3 && fields[1].starts_with("REG_") {
-            rows.push((key.clone(), fields[1].to_string(), fields[2..].join(" ")));
+        if let Some((ty, data)) = split_reg_row(line) {
+            rows.push((key.clone(), ty, data));
         }
     }
     rows
@@ -2254,36 +2303,102 @@ fn disabled_display_class_keys(enum_config_flags: &str, enum_driver: &str) -> Ha
         .collect()
 }
 
-/// Lowercased class subkeys backed by a live device instance, or `None` when
-/// there is no `Enum\PCI` evidence at all (older fixtures). The instance must
-/// have a `Driver` value pointing at the class subkey, and when the combined
-/// `Services\<driver>\Enum` output is available its instance id must be
-/// listed there (that key lists only devices currently present). A stale
-/// subkey left by a card moved to another slot is therefore not live.
-fn live_display_class_keys(enum_driver: &str, service_instances: &str) -> Option<HashSet<String>> {
-    let drivers: Vec<(String, String)> = parse_reg_query_values(enum_driver)
-        .into_iter()
-        .filter(|(_, ty, _)| ty == "REG_SZ")
-        .map(|(key, _, data)| (key.to_ascii_lowercase(), class_key_from_driver(&data)))
-        .collect();
-    if drivers.is_empty() {
-        return None;
-    }
-    let present_instances: HashSet<String> = parse_reg_query_values(service_instances)
-        .into_iter()
-        .filter(|(_, ty, data)| ty == "REG_SZ" && data.trim().contains('\\'))
-        .map(|(_, _, data)| data.trim().to_ascii_lowercase())
-        .collect();
-    let mut live = HashSet::new();
-    for (enum_key, class_key) in drivers {
-        if present_instances.is_empty() {
-            // No service instance list was available; fall back to the link.
-            live.insert(class_key);
-        } else if enum_instance_id(&enum_key).is_some_and(|id| present_instances.contains(id)) {
-            live.insert(class_key);
+/// Per-service presence evidence parsed from `service_evidence`: the
+/// `Enum\PCI` `Service` values map each instance to its driver service, and
+/// each service section says which instances its `Enum` key lists (or that
+/// the service key exists without an `Enum` key).
+#[derive(Default)]
+struct ServicePresenceEvidence {
+    /// Lowercased `Enum\PCI` instance id (`pci\ven_...\<instance>`) to
+    /// lowercased driver service name.
+    service_by_instance: HashMap<String, String>,
+    /// Lowercased service name to the present instance ids its `Enum` key
+    /// lists, or `None` when the service key exists without an `Enum` key.
+    /// A service missing from the map is unknown and counts as present.
+    present_by_service: HashMap<String, Option<HashSet<String>>>,
+}
+
+fn parse_service_presence_evidence(evidence: &str) -> ServicePresenceEvidence {
+    let mut parsed = ServicePresenceEvidence::default();
+    let mut current_key: Option<String> = None;
+    for line in evidence.lines() {
+        if line.starts_with("HKEY_") {
+            let key = line.trim().to_ascii_lowercase();
+            if let Some((_, after)) = key.split_once(r"\services\") {
+                if let Some(service) = after.strip_suffix(r"\enum") {
+                    if !service.contains('\\') {
+                        parsed
+                            .present_by_service
+                            .insert(service.to_string(), Some(HashSet::new()));
+                    }
+                } else if !after.contains('\\') {
+                    parsed
+                        .present_by_service
+                        .entry(after.to_string())
+                        .or_insert(None);
+                }
+            }
+            current_key = Some(key);
+            continue;
+        }
+        let Some(key) = &current_key else { continue };
+        let Some((ty, data)) = split_reg_row(line) else {
+            continue;
+        };
+        if ty != "REG_SZ" {
+            continue;
+        }
+        if key.contains(r"\enum\pci\") {
+            if let Some(instance_id) = enum_instance_id(key) {
+                let service = data.trim().to_ascii_lowercase();
+                if !service.is_empty() {
+                    parsed
+                        .service_by_instance
+                        .insert(instance_id.to_string(), service);
+                }
+            }
+        } else if let Some((_, after)) = key.split_once(r"\services\") {
+            if let Some(service) = after.strip_suffix(r"\enum") {
+                let instance = data.trim().to_ascii_lowercase();
+                if !service.contains('\\') && instance.contains('\\') {
+                    if let Some(Some(instances)) = parsed.present_by_service.get_mut(service) {
+                        instances.insert(instance);
+                    }
+                }
+            }
         }
     }
-    Some(live)
+    // A service whose `Enum` key was read but listed nothing is inconclusive;
+    // treat it as unknown so its adapters count as present.
+    parsed
+        .present_by_service
+        .retain(|_, state| !matches!(state, Some(instances) if instances.is_empty()));
+    parsed
+}
+
+/// Lowercased class subkeys positively shown to have no present device
+/// instance: the class subkey has an `Enum\PCI` `Driver` link, its instance's
+/// own service is known, and that service's evidence lists no such instance
+/// (either the `Enum` key lacks it or the service key exists without an
+/// `Enum` key). A class subkey with no `Enum\PCI` link, or whose service is
+/// unknown or whose query failed, is NOT in this set and counts as present.
+fn absent_display_class_keys(enum_driver: &str, service_evidence: &str) -> HashSet<String> {
+    let evidence = parse_service_presence_evidence(service_evidence);
+    parse_reg_query_values(enum_driver)
+        .into_iter()
+        .filter(|(_, ty, _)| ty == "REG_SZ")
+        .filter_map(|(key, _, driver)| {
+            let enum_key = key.to_ascii_lowercase();
+            let instance_id = enum_instance_id(&enum_key)?;
+            let service = evidence.service_by_instance.get(instance_id)?;
+            let present = evidence.present_by_service.get(service)?;
+            let absent = match present {
+                None => true,
+                Some(instances) => !instances.contains(instance_id),
+            };
+            absent.then(|| class_key_from_driver(&driver))
+        })
+        .collect()
 }
 
 /// Driver service names (`Service` value on `Enum\PCI` instances) attached
@@ -2325,21 +2440,21 @@ fn display_driver_services(names: &str, enum_driver: &str, enum_service: &str) -
 
 /// Join the `DriverDesc` and memory-size class subkeys with the `Enum\PCI`
 /// instance `ConfigFlags`, `Driver` and driver-service present-instance
-/// lists. `CONFIGFLAG_DISABLED` (bit 0) marks a disabled device; a class
-/// subkey with no live `Enum` instance is a stale entry.
+/// evidence. `CONFIGFLAG_DISABLED` (bit 0) marks a disabled device; only a
+/// positively found instance that is disabled or not present is excluded.
 fn parse_windows_display_adapters(
     names: &str,
     memory: &str,
     enum_config_flags: &str,
     enum_driver: &str,
-    service_instances: &str,
+    service_evidence: &str,
 ) -> Vec<WindowsDisplayAdapter> {
     let memory_by_key: BTreeMap<String, u64> = parse_reg_query_values(memory)
         .into_iter()
         .filter_map(|(key, ty, data)| parse_reg_u64(&ty, &data).map(|bytes| (key, bytes)))
         .collect();
     let disabled = disabled_display_class_keys(enum_config_flags, enum_driver);
-    let live = live_display_class_keys(enum_driver, service_instances);
+    let absent = absent_display_class_keys(enum_driver, service_evidence);
     parse_reg_query_values(names)
         .into_iter()
         .filter(|(_, ty, _)| ty == "REG_SZ")
@@ -2348,7 +2463,7 @@ fn parse_windows_display_adapters(
             WindowsDisplayAdapter {
                 dedicated_memory_bytes: memory_by_key.get(&key).copied().filter(|b| *b > 0),
                 disabled: disabled.contains(&lower),
-                present: live.as_ref().is_none_or(|keys| keys.contains(&lower)),
+                present: !absent.contains(&lower),
                 name,
             }
         })
@@ -3694,6 +3809,17 @@ mod tests {
     }
 
     #[test]
+    fn nvidia_smi_warning_line_before_gpus_counts_both() {
+        let parsed = parse_nvidia_smi_gpu_list(
+            "Warning: NVML persistence mode is disabled\nNVIDIA A, 1024\nNVIDIA B, 2048\n",
+        )
+        .unwrap();
+        assert_eq!(parsed.0, "NVIDIA A");
+        assert_eq!(parsed.1, Some(1024 * 1024 * 1024));
+        assert_eq!(parsed.2, 2);
+    }
+
+    #[test]
     fn nvidia_smi_env_keeps_minimal_windows_variables() {
         let mut cmd = std::process::Command::new("nvidia-smi");
         apply_nvidia_smi_env(&mut cmd);
@@ -3782,18 +3908,30 @@ mod tests {
              {ENUM_PCI}\\VEN_10DE&DEV_2C05&SUBSYS_144D196E&REV_A1\\76F081CD0E2DB04800\r\n    Driver    REG_SZ    {DRIVER_CLASS}\\0000\r\n\r\n\
              {ENUM_PCI}\\VEN_10DE&DEV_2C05&SUBSYS_53101462&REV_A1\\E475067F962DB04800\r\n    Driver    REG_SZ    {DRIVER_CLASS}\\0001\r\n"
         );
+        // `Enum\PCI` `Service` values map each instance to its driver service.
+        let enum_service = format!(
+            "{ENUM_PCI}\\VEN_1002&DEV_164E&SUBSYS_D0001458&REV_CB\\4&16012499&0&0041\r\n    Service    REG_SZ    amduw23g\r\n\r\n\
+             {ENUM_PCI}\\VEN_10DE&DEV_2C05&SUBSYS_144D196E&REV_A1\\76F081CD0E2DB04800\r\n    Service    REG_SZ    nvlddmkm\r\n\r\n\
+             {ENUM_PCI}\\VEN_10DE&DEV_2C05&SUBSYS_53101462&REV_A1\\E475067F962DB04800\r\n    Service    REG_SZ    nvlddmkm\r\n"
+        );
         // `Services\nvlddmkm\Enum` lists only the present card. The AMD
-        // service has no Enum key because that iGPU is not present.
-        let service_instances =
-            "HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\nvlddmkm\\Enum\r\n\
+        // service key exists (`Services\amduw23g`, Start 0x3) but has no Enum
+        // key (the iGPU is not present: Get-PnpDevice Present=False).
+        let service_evidence = format!(
+            "{enum_service}\
+             HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\nvlddmkm\\Enum\r\n\
                  0    REG_SZ    PCI\\VEN_10DE&DEV_2C05&SUBSYS_53101462&REV_A1\\E475067F962DB04800\r\n\
-                 Count    REG_DWORD    0x1\r\n";
+                 Count    REG_DWORD    0x1\r\n\
+             HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\amduw23g\r\n\
+                 Type    REG_DWORD    0x1\r\n\
+                 Start    REG_DWORD    0x3\r\n"
+        );
         let adapters = parse_windows_display_adapters(
             &names,
             &memory,
             &enum_flags,
             &enum_driver,
-            service_instances,
+            &service_evidence,
         );
         assert!(
             !adapters[0].present,
@@ -3833,19 +3971,23 @@ mod tests {
              {ENUM_PCI}\\VEN_10DE&DEV_2C05&SUBSYS_B&REV_A1\\INST_B\r\n    Driver    REG_SZ    {DRIVER_CLASS}\\0000\r\n\r\n\
              {ENUM_PCI}\\VEN_1002&DEV_744C&SUBSYS_C&REV_C8\\INST_C\r\n    Driver    REG_SZ    {DRIVER_CLASS}\\0002\r\n"
         );
-        let service_instances =
-            "HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\nvlddmkm\\Enum\r\n\
+        let service_evidence = format!(
+            "{ENUM_PCI}\\VEN_10DE&DEV_2C05&SUBSYS_A&REV_A1\\INST_A\r\n    Service    REG_SZ    nvlddmkm\r\n\r\n\
+             {ENUM_PCI}\\VEN_10DE&DEV_2C05&SUBSYS_B&REV_A1\\INST_B\r\n    Service    REG_SZ    nvlddmkm\r\n\r\n\
+             {ENUM_PCI}\\VEN_1002&DEV_744C&SUBSYS_C&REV_C8\\INST_C\r\n    Service    REG_SZ    amduw23g\r\n\r\n\
+             HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\nvlddmkm\\Enum\r\n\
                  0    REG_SZ    PCI\\VEN_10DE&DEV_2C05&SUBSYS_B&REV_A1\\INST_B\r\n\
                  Count    REG_DWORD    0x1\r\n\
              HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\amduw23g\\Enum\r\n\
                  0    REG_SZ    PCI\\VEN_1002&DEV_744C&SUBSYS_C&REV_C8\\INST_C\r\n\
-                 Count    REG_DWORD    0x1\r\n";
+                 Count    REG_DWORD    0x1\r\n"
+        );
         let adapters = parse_windows_display_adapters(
             &names,
             &memory,
             &enum_flags,
             &enum_driver,
-            service_instances,
+            &service_evidence,
         );
         assert!(!adapters[0].disabled);
         assert!(adapters[1].disabled);
@@ -3871,14 +4013,18 @@ mod tests {
             "{REG_KEY}\\0001\r\n    HardwareInformation.qwMemorySize    REG_QWORD    0x600000000\r\n"
         );
         let enum_driver = format!(
-            "{ENUM_PCI}\\VEN_10DE&DEV_2684&SUBSYS_A&REV_A1\\INST_0\r\n    Driver    REG_SZ    {DRIVER_CLASS}\\0001\r\n"
+            "{ENUM_PCI}\\VEN_10DE&DEV_2684&SUBSYS_A&REV_A1\\INST_STALE\r\n    Driver    REG_SZ    {DRIVER_CLASS}\\0000\r\n\r\n\
+             {ENUM_PCI}\\VEN_10DE&DEV_2684&SUBSYS_A&REV_A1\\INST_0\r\n    Driver    REG_SZ    {DRIVER_CLASS}\\0001\r\n"
         );
-        let service_instances =
-            "HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\nvlddmkm\\Enum\r\n\
+        let service_evidence = format!(
+            "{ENUM_PCI}\\VEN_10DE&DEV_2684&SUBSYS_A&REV_A1\\INST_STALE\r\n    Service    REG_SZ    nvlddmkm\r\n\r\n\
+             {ENUM_PCI}\\VEN_10DE&DEV_2684&SUBSYS_A&REV_A1\\INST_0\r\n    Service    REG_SZ    nvlddmkm\r\n\r\n\
+             HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\nvlddmkm\\Enum\r\n\
                  0    REG_SZ    PCI\\VEN_10DE&DEV_2684&SUBSYS_A&REV_A1\\INST_0\r\n\
-                 Count    REG_DWORD    0x1\r\n";
+                 Count    REG_DWORD    0x1\r\n"
+        );
         let adapters =
-            parse_windows_display_adapters(&names, &memory, "", &enum_driver, service_instances);
+            parse_windows_display_adapters(&names, &memory, "", &enum_driver, &service_evidence);
         assert!(
             !adapters[0].present,
             "no Enum instance backs the stale subkey"
@@ -3908,18 +4054,98 @@ mod tests {
             "{ENUM_PCI}\\VEN_10DE&DEV_2684&SUBSYS_A&REV_A1\\INST_0\r\n    Driver    REG_SZ    {DRIVER_CLASS}\\0000\r\n\r\n\
              {ENUM_PCI}\\VEN_10DE&DEV_2684&SUBSYS_A&REV_A1\\INST_1\r\n    Driver    REG_SZ    {DRIVER_CLASS}\\0001\r\n"
         );
-        let service_instances =
-            "HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\nvlddmkm\\Enum\r\n\
+        let service_evidence = format!(
+            "{ENUM_PCI}\\VEN_10DE&DEV_2684&SUBSYS_A&REV_A1\\INST_0\r\n    Service    REG_SZ    nvlddmkm\r\n\r\n\
+             {ENUM_PCI}\\VEN_10DE&DEV_2684&SUBSYS_A&REV_A1\\INST_1\r\n    Service    REG_SZ    nvlddmkm\r\n\r\n\
+             HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\nvlddmkm\\Enum\r\n\
                  0    REG_SZ    PCI\\VEN_10DE&DEV_2684&SUBSYS_A&REV_A1\\INST_0\r\n\
                  1    REG_SZ    PCI\\VEN_10DE&DEV_2684&SUBSYS_A&REV_A1\\INST_1\r\n\
-                 Count    REG_DWORD    0x2\r\n";
+                 Count    REG_DWORD    0x2\r\n"
+        );
         let adapters =
-            parse_windows_display_adapters(&names, &memory, "", &enum_driver, service_instances);
+            parse_windows_display_adapters(&names, &memory, "", &enum_driver, &service_evidence);
         assert!(adapters[0].present && adapters[1].present);
         let (name, vram, devices) = summarize_windows_display_adapters(&adapters).unwrap();
         assert_eq!(name, "NVIDIA GeForce RTX 4090");
         assert_eq!(vram, Some(24 * 1024 * 1024 * 1024));
         assert_eq!(devices, 2, "two identical real cards stay two");
+    }
+
+    #[test]
+    fn windows_registry_failed_service_query_keeps_other_vendor_adapter() {
+        // NVIDIA's service `Enum` lists its live instance; AMD's service query
+        // failed, so its service has no evidence section at all. The success
+        // of NVIDIA's query must not mark the AMD adapter absent.
+        let names = format!(
+            "{REG_KEY}\\0000\r\n    DriverDesc    REG_SZ    NVIDIA GeForce RTX 4090\r\n\r\n\
+             {REG_KEY}\\0001\r\n    DriverDesc    REG_SZ    AMD Radeon RX 7900 XTX\r\n"
+        );
+        let memory = format!(
+            "{REG_KEY}\\0000\r\n    HardwareInformation.qwMemorySize    REG_QWORD    0x400000000\r\n\r\n\
+             {REG_KEY}\\0001\r\n    HardwareInformation.qwMemorySize    REG_QWORD    0x600000000\r\n"
+        );
+        let enum_driver = format!(
+            "{ENUM_PCI}\\VEN_10DE&DEV_2684&SUBSYS_A&REV_A1\\INST_NV\r\n    Driver    REG_SZ    {DRIVER_CLASS}\\0000\r\n\r\n\
+             {ENUM_PCI}\\VEN_1002&DEV_744C&SUBSYS_B&REV_C8\\INST_AMD\r\n    Driver    REG_SZ    {DRIVER_CLASS}\\0001\r\n"
+        );
+        let service_evidence = format!(
+            "{ENUM_PCI}\\VEN_10DE&DEV_2684&SUBSYS_A&REV_A1\\INST_NV\r\n    Service    REG_SZ    nvlddmkm\r\n\r\n\
+             {ENUM_PCI}\\VEN_1002&DEV_744C&SUBSYS_B&REV_C8\\INST_AMD\r\n    Service    REG_SZ    amduw23g\r\n\r\n\
+             HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\nvlddmkm\\Enum\r\n\
+                 0    REG_SZ    PCI\\VEN_10DE&DEV_2684&SUBSYS_A&REV_A1\\INST_NV\r\n\
+                 Count    REG_DWORD    0x1\r\n"
+        );
+        let adapters =
+            parse_windows_display_adapters(&names, &memory, "", &enum_driver, &service_evidence);
+        assert!(adapters[0].present, "NVIDIA's instance is listed");
+        assert!(
+            adapters[1].present,
+            "AMD's service query failed, so its adapter must count as present"
+        );
+        let (name, vram, devices) = summarize_windows_display_adapters(&adapters).unwrap();
+        assert_eq!(name, "AMD Radeon RX 7900 XTX");
+        assert_eq!(vram, Some(24 * 1024 * 1024 * 1024));
+        assert_eq!(devices, 2, "neither vendor's adapter is dropped");
+    }
+
+    #[test]
+    fn windows_registry_vendor_adapter_without_pci_link_counts_as_present() {
+        // \0000 is a normal PCI GPU listed by its service; \0001 is a
+        // vendor-named display-class adapter with no Enum\PCI Driver link
+        // (for example a GPU-P / VMBus adapter). "No link found" is unknown,
+        // not absent, so both adapters count.
+        let names = format!(
+            "{REG_KEY}\\0000\r\n    DriverDesc    REG_SZ    NVIDIA GeForce RTX 4090\r\n\r\n\
+             {REG_KEY}\\0001\r\n    DriverDesc    REG_SZ    AMD Radeon Pro V520\r\n"
+        );
+        let memory = format!(
+            "{REG_KEY}\\0000\r\n    HardwareInformation.qwMemorySize    REG_QWORD    0x600000000\r\n\r\n\
+             {REG_KEY}\\0001\r\n    HardwareInformation.qwMemorySize    REG_QWORD    0x400000000\r\n"
+        );
+        let enum_driver = format!(
+            "{ENUM_PCI}\\VEN_10DE&DEV_2684&SUBSYS_A&REV_A1\\INST_NV\r\n    Driver    REG_SZ    {DRIVER_CLASS}\\0000\r\n"
+        );
+        let service_evidence = format!(
+            "{ENUM_PCI}\\VEN_10DE&DEV_2684&SUBSYS_A&REV_A1\\INST_NV\r\n    Service    REG_SZ    nvlddmkm\r\n\r\n\
+             HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\nvlddmkm\\Enum\r\n\
+                 0    REG_SZ    PCI\\VEN_10DE&DEV_2684&SUBSYS_A&REV_A1\\INST_NV\r\n\
+                 Count    REG_DWORD    0x1\r\n"
+        );
+        let adapters =
+            parse_windows_display_adapters(&names, &memory, "", &enum_driver, &service_evidence);
+        assert!(adapters[0].present, "the linked PCI GPU is present");
+        assert!(
+            adapters[1].present,
+            "a vendor adapter with no Enum\\PCI link is unknown, not absent"
+        );
+        let (_, _, devices) = summarize_windows_display_adapters(&adapters).unwrap();
+        assert_eq!(devices, 2, "the adapter with no PCI link still counts");
+    }
+
+    #[test]
+    fn hardware_probe_timeouts_allow_slow_nvidia_smi_and_reg() {
+        assert_eq!(NVIDIA_SMI_TIMEOUT, Duration::from_secs(30));
+        assert_eq!(REG_QUERY_TIMEOUT, Duration::from_secs(10));
     }
 
     #[test]
