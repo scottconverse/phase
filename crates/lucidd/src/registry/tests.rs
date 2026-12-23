@@ -3085,13 +3085,12 @@ async fn live_config_manual_split_without_restart_changes_no_fit_fact_or_adverti
     let embedding = started_with_split
         .permit_for(&cid, LocalRunLoad::Embeddings)
         .await;
-    assert!(
-        matches!(
-            &embedding,
-            LocalRunPermit::Denied { reason } if reason.contains("short by 4 GiB")
-        ),
-        "an embeddings load must not use a manual-split permit: {embedding:?}"
+    assert_eq!(
+        embedding.basis(),
+        Some(LocalRunBasis::ManualSplit),
+        "a manual-split worker runs embeddings through its split: {embedding:?}"
     );
+    assert!(!LocalRunBasis::ReadyPlan { uses_helpers: true }.allows(LocalRunLoad::Embeddings));
 
     // Same class: removing the split in the live config while the worker
     // still runs with it keeps the gate open (the worker still offloads).
@@ -3107,4 +3106,27 @@ async fn live_config_manual_split_without_restart_changes_no_fit_fact_or_adverti
         .await;
     assert!(registry.local_exec(&cid).await.is_eligible());
     assert!(started_with_split.permit(&cid).await.is_permitted());
+}
+
+/// Round 4 item 1: on a split node, a model whose fit fact is still Pending
+/// (a pull that landed before the startup probe) must not lose embeddings.
+#[tokio::test]
+async fn manual_split_permits_embeddings_while_the_fit_fact_is_pending() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Arc::new(ArtifactStore::new(temp.path().join("artifacts")).unwrap());
+    let transport = Arc::new(MockTransport::default());
+    let registry = Arc::new(ModelRegistry::new(NodeIdentity::generate(), transport as _));
+    let caps = import_gguf_for_fit_test(&registry, store, &temp, "small-embed", true).await;
+    registry
+        .set_local_exec(caps.model_cid, LocalExec::Pending)
+        .await;
+    let gate = LocalRunGate::new(registry, None, true);
+    let permit = gate
+        .permit_for(&caps.model_cid, LocalRunLoad::Embeddings)
+        .await;
+    assert_eq!(
+        permit.basis(),
+        Some(LocalRunBasis::ManualSplit),
+        "a Pending fit fact on a split node must still permit embeddings: {permit:?}"
+    );
 }

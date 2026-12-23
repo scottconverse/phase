@@ -6065,29 +6065,36 @@ async fn virtual_auto_alias_never_picks_a_public_offer_with_different_weights() 
     controller.shutdown().await;
 }
 
-/// Baseline: `auto` may use a public offer whose CID matches the locally
-/// installed model when the user enabled public consumption.
+/// Round 4 item 2: a virtual alias (`auto`) is answered by a locally
+/// installed model that is withheld (not permitted). The standing
+/// `public_consume_enabled` flag is not a per-request public choice, so a
+/// same-CID public offer must not serve the request (Michael: never fall
+/// back to PublicPool for a locally installed model without an explicit
+/// separate choice).
 #[tokio::test]
-async fn virtual_auto_alias_may_pick_a_matching_cid_public_offer() {
+async fn virtual_auto_alias_does_not_use_a_public_offer_for_a_withheld_local_model() {
     let transport = Arc::new(MockDht::default());
     let (_temp, registry, installed_cid) =
         registry_with_withheld_gguf_on_transport("gemma4-26b", transport.clone()).await;
     let mut same = sample_caps("gemma4-26b", 1);
     same.model_cid = installed_cid;
-    let public_peer = attach_public_pool_offer(&registry, &transport, same).await;
+    attach_public_pool_offer(&registry, &transport, same).await;
     let worker: Arc<dyn DynWorker> = Arc::new(EchoWorker::new());
     let (router, controller) =
         public_consuming_router(NodeIdentity::generate(), registry, Some(worker)).await;
-    let ready = router
-        .ready_chat_model("auto", false, false)
-        .await
-        .expect("matching-CID public offer should remain usable for auto");
+    let ready = router.ready_chat_model("auto", false, false).await;
     assert!(
-        matches!(ready.decision.via, RouteVia::PublicPool { peer_id } if peer_id == public_peer),
-        "{:?}",
-        ready.decision.via
+        !matches!(
+            ready.as_ref().map(|ready| &ready.decision.via),
+            Some(RouteVia::PublicPool { .. })
+        ),
+        "auto must not route a withheld local model to the public pool: {:?}",
+        ready.map(|ready| ready.decision.via)
     );
-    assert_eq!(ready.caps.model_cid, installed_cid);
+    assert!(
+        ready.is_none(),
+        "no trusted-circle peer serves the withheld model, so auto has no ready model"
+    );
     controller.shutdown().await;
 }
 
@@ -6128,6 +6135,28 @@ async fn public_only_route_requires_the_installed_cid_for_a_locally_known_alias(
         decision.via
     );
     assert_eq!(cid, Some(installed_cid));
+    controller.shutdown().await;
+}
+
+/// Round 4 item 3: the explicit public-only route is the caller's separate
+/// public choice. For a virtual alias (`auto`) it keeps upstream's behaviour:
+/// no installed-CID filter, so a public peer serving another model is used.
+#[tokio::test]
+async fn public_only_route_with_a_virtual_alias_uses_a_public_peer_serving_another_model() {
+    let transport = Arc::new(MockDht::default());
+    let (_temp, registry, _installed_cid) =
+        registry_with_fitting_gguf_on_transport("gemma4-26b", transport.clone()).await;
+    let public_peer =
+        attach_public_pool_offer(&registry, &transport, sample_caps("auto", 42)).await;
+    let (router, controller) =
+        public_consuming_router(NodeIdentity::generate(), registry, None).await;
+    let (decision, cid) = router.route_public_only("auto").await;
+    assert!(
+        matches!(decision.via, RouteVia::PublicPool { peer_id } if peer_id == public_peer),
+        "public-only with auto must use the public peer, got {:?}",
+        decision.via
+    );
+    assert_eq!(cid, Some(ModelCid([42; 32])));
     controller.shutdown().await;
 }
 
@@ -6684,4 +6713,62 @@ fn worker_capacity_denial_and_dropped_plan_are_refusals_not_worker_errors() {
         }
         other => panic!("a dropped plan must be a refusal, got {other:?}"),
     }
+}
+
+/// Round 4 item 1: a manual-split worker has no slice plan, so its embedding
+/// instances keep `--rpc` / `--tensor-split` and run through that split. The
+/// embedding route and an inbound embedding relay are therefore permitted on
+/// the ManualSplit basis, as upstream ran them.
+#[tokio::test]
+async fn manual_split_permits_embedding_route_and_relay_for_a_withheld_model() {
+    use phase_manifest::ManifestBuilder;
+    use phase_protocol::EmbeddingJobSpec;
+
+    let (_temp, registry, cid) = registry_with_withheld_gguf("gemma4-26b").await;
+    let router = withheld_router(registry.clone())
+        .with_local_rpc_offload(true)
+        .with_manual_split(true);
+    let (decision, returned_cid) = router.route_embedding("gemma4-26b", false).await;
+    assert!(
+        matches!(decision.via, RouteVia::TrustedCircleSharded),
+        "a manual-split worker must permit an embedding route through its split: {:?}",
+        decision.via
+    );
+    assert_eq!(returned_cid, Some(cid));
+
+    let client = NodeIdentity::generate();
+    let manifest = ManifestBuilder::new(JobSpec::Embedding(EmbeddingJobSpec {
+        model_cid: cid.to_hex(),
+        input: vec!["hello".into()],
+    }))
+    .expires_at(chrono::Utc::now() + chrono::Duration::minutes(5))
+    .sign_with(&client)
+    .unwrap();
+    let policy = Arc::new(PolicyEngine::new_for_tests(
+        PolicyConfig {
+            authorized_submitters: vec![manifest.signer_pubkey.clone()],
+            ..PolicyConfig::default()
+        },
+        PolicyState::default(),
+    ));
+    let gate = Arc::new(crate::registry::LocalRunGate::new(
+        registry.clone(),
+        None,
+        true,
+    ));
+    let context =
+        InboundRelayContext::new(Arc::new(crate::echo::EchoWorker::new()), registry, policy)
+            .with_local_run_gate(gate);
+    let bytes = serde_json::to_vec(&manifest).unwrap();
+    let admitted = prepare_inbound_relay(
+        node_identity_peer_id(&client),
+        bytes,
+        None,
+        &context,
+        admit_live_slot,
+    )
+    .await
+    .expect("a manual-split worker must relay an embedding job through its split");
+    assert_eq!(admitted.2, "gemma4-26b");
+    assert_eq!(admitted.3, PeerTier::TrustedCircle);
 }

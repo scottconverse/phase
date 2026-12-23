@@ -6499,3 +6499,144 @@ async fn models_api_hides_a_withheld_model_with_no_plan_and_no_peer() {
         "a withheld model with no plan and no serving peer must not be requestable: {entry}"
     );
 }
+
+/// Round 4 item 4: a refusal while the local-model fit check is still Pending
+/// is retryable like the quorum refusal (503 + Retry-After).
+#[test]
+fn pending_fit_refusal_is_retryable_with_retry_after() {
+    let reason = "no computer in the circle can run model 'gemma4-26b': the local-model fit check is still running, and no peer serves it";
+    assert!(is_retryable_model_refusal(reason));
+    let response = refused_response(reason);
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response.headers()[header::RETRY_AFTER], "5");
+}
+
+/// Round 4 item 1: on a manual-split node, an embedding-only local model is
+/// available locally in `/api/lucid/models` (its embeddings load runs through
+/// the worker's split).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn models_api_reports_an_embedding_only_model_available_locally_on_a_split_node() {
+    use crate::registry::DhtTransport;
+    use crate::{ModelRegistry, PhaseNetDhtTransport, PolicyEngine};
+    use phase_net::{Discovery, DiscoveryConfig, ReachabilityConfig};
+
+    let temp = tempfile::tempdir().unwrap();
+    let identity = NodeIdentity::generate();
+    let discovery = Arc::new(
+        Discovery::new_with_reachability(
+            DiscoveryConfig {
+                identity: Some(identity.clone()),
+                ..DiscoveryConfig::default()
+            },
+            ReachabilityConfig {
+                outbound_only: true,
+                ..ReachabilityConfig::default()
+            },
+        )
+        .unwrap(),
+    );
+    let transport: Arc<dyn DhtTransport> = Arc::new(PhaseNetDhtTransport::new(discovery.clone()));
+    let registry = Arc::new(ModelRegistry::new(identity.clone(), transport.clone()));
+    let caps = crate::registry::ModelCapabilities::now(
+        "embed-only",
+        crate::registry::ModelCid([7; 32]),
+        "unknown",
+        8192,
+        1,
+        crate::registry::LLAMA_CPP_EMBEDDING_BACKEND,
+    );
+    registry
+        .set_local_exec(
+            caps.model_cid,
+            crate::registry::LocalExec::NotEligible {
+                reason: "it needs about 20 GiB but this computer is short by 10 GiB".to_string(),
+            },
+        )
+        .await;
+    registry.advertise_loaded(caps).await.unwrap();
+    let policy = Arc::new(
+        PolicyEngine::load_or_default(Some(temp.path().join("policy.toml")))
+            .await
+            .unwrap(),
+    );
+    let token_path = temp.path().join("control.token");
+    let consumer = crate::consumer::ConsumerControl::open(
+        identity.clone(),
+        transport,
+        policy.clone(),
+        temp.path().join("grants.json"),
+        token_path.clone(),
+    )
+    .unwrap();
+    let token = std::fs::read_to_string(&token_path)
+        .unwrap()
+        .trim()
+        .to_string();
+    let node_config =
+        crate::node_config::NodeConfigStore::load_or_default(Some(temp.path().join("node.toml")))
+            .unwrap();
+    let probe: crate::runtime_manager::SystemProbe = serde_json::from_value(serde_json::json!({
+        "hardware": test_hardware(1),
+        "existing_inference": {
+            "ollama_running": false,
+            "ollama_version": null,
+            "ollama_store_found": false,
+            "lmstudio_store_found": false
+        },
+        "runtime": {
+            "status": "not_installed",
+            "pinned_path": null,
+            "pinned_sha256": null,
+            "detected_path": null,
+            "downloadable_tag": null,
+            "downloadable_backend": null,
+            "downloadable_size_bytes": null
+        },
+        "discovered_models": [],
+        "onboarding_completed": false,
+        "providing_enabled": false
+    }))
+    .unwrap();
+    let state = AppState {
+        router: Arc::new(
+            LucidRouter::new(
+                None,
+                registry.clone(),
+                policy.clone(),
+                identity.clone(),
+                discovery.clone(),
+            )
+            .with_local_rpc_offload(true)
+            .with_manual_split(true),
+        ),
+        client_identity: identity,
+        registry,
+        model_dir: None,
+        artifact_store: None,
+        verified_model_dir: None,
+        content_plane: None,
+        consumer,
+        discovery,
+        policy,
+        node_config,
+        cached_probe: Arc::new(tokio::sync::RwLock::new(Some(probe))),
+        fit_hardware: Arc::new(std::sync::RwLock::new(Some(test_hardware(1)))),
+        runtime_lock: Default::default(),
+        started_at: tokio::time::Instant::now(),
+        shard_stage_bridge_port: None,
+        tor_socks5_proxy: None,
+    };
+    let app = router(state, false);
+    let response =
+        send_with_bearer(&app, Method::GET, "/api/lucid/models", Some(&token), None).await;
+    assert_eq!(response.status, StatusCode::OK);
+    let body = response.json();
+    let entry = body["models"]
+        .as_array()
+        .and_then(|models| models.iter().find(|m| m["id"] == "embed-only"))
+        .unwrap_or_else(|| panic!("embedding-only model missing from /api/lucid/models: {body}"));
+    assert_eq!(
+        entry["available_locally"], true,
+        "a split node must report an embedding-only model available locally (round 4 item 1): {entry}"
+    );
+}
