@@ -3844,14 +3844,17 @@ HKEY_LOCAL_MACHINE\HARDWARE\DEVICEMAP\VIDEO
     #[test]
     fn windows_class_fallback_joins_memory_per_subkey_and_keeps_identical_cards() {
         let names = format!(
-            "{REG_KEY}\\0000\r\n    DriverDesc    REG_SZ    NVIDIA GeForce RTX 4090\r\n\r\n{REG_KEY}\\0001\r\n    DriverDesc    REG_SZ    NVIDIA GeForce RTX 4090\r\n\r\n{REG_KEY}\\0002\r\n    DriverDesc    REG_SZ    Microsoft Basic Display Adapter\r\n\r\n{REG_KEY}\\0003\r\n    DriverDesc    REG_SZ    Parsec Virtual Display Adapter\r\n\r\n"
+            "{REG_KEY}\\0000\r\n    DriverDesc    REG_SZ    NVIDIA GeForce RTX 4090\r\n\r\n{REG_KEY}\\0001\r\n    DriverDesc    REG_SZ    NVIDIA GeForce RTX 4090\r\n\r\n{REG_KEY}\\0002\r\n    DriverDesc    REG_SZ    Microsoft Basic Display Adapter\r\n\r\n{REG_KEY}\\0003\r\n    DriverDesc    REG_SZ    Parsec Virtual Display Adapter\r\n\r\n{REG_KEY}\\0004\r\n    DriverDesc    REG_SZ    NVIDIA Virtual Display Adapter\r\n\r\n"
         );
-        // The first subkey has no memory value; the second has.
+        // The first subkey has no memory value; the second has. The last
+        // row is a constructed case: a virtual adapter that carries a GPU
+        // vendor's name and the largest memory value. Only the virtual
+        // adapter filter keeps it out of the count and the choice.
         let memory = format!(
-            "{REG_KEY}\\0001\r\n    HardwareInformation.qwMemorySize    REG_QWORD    0x600000000\r\n\r\n"
+            "{REG_KEY}\\0001\r\n    HardwareInformation.qwMemorySize    REG_QWORD    0x600000000\r\n\r\n{REG_KEY}\\0004\r\n    HardwareInformation.qwMemorySize    REG_QWORD    0x800000000\r\n\r\n"
         );
         let adapters = parse_windows_display_adapters(&names, &memory);
-        assert_eq!(adapters.len(), 4);
+        assert_eq!(adapters.len(), 5);
         assert_eq!(adapters[0].dedicated_memory_bytes, None);
         let (name, vram, devices) = summarize_windows_display_adapters(&adapters).unwrap();
         assert_eq!(name, "NVIDIA GeForce RTX 4090");
