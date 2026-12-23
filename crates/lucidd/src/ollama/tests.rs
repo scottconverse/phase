@@ -6164,6 +6164,56 @@ fn local_fit_rule_compares_directly_with_recommended_max_model_bytes() {
 }
 
 #[test]
+fn multi_gpu_host_fit_limit_scales_with_gpu_count() {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    // Two 24 GiB cards: the probe measures one card (0.8 x 24 GiB = 19.2 GiB),
+    // but llama.cpp splits layers across every local GPU, so the fit limit is
+    // the probed card VRAM times the card count (48 GiB).
+    let one_card = ((24 * GIB) as f64 * 0.80) as u64;
+    let mut hardware = test_hardware(one_card);
+    hardware.gpu_vram_bytes = Some(24 * GIB);
+    hardware.gpu_count = 2;
+
+    assert!(
+        local_model_exec(&hardware, false, 40 * GIB).is_eligible(),
+        "a 40 GiB model must be eligible on 2 x 24 GiB cards"
+    );
+
+    let too_big = local_model_exec(&hardware, false, 60 * GIB);
+    assert!(
+        !too_big.is_eligible(),
+        "60 GiB must not fit 2 x 24 GiB cards"
+    );
+    let reason = too_big.reason().expect("withheld model has a reason");
+    let multi_card_limit = 24 * GIB * 2;
+    let shortfall = (60 * GIB - multi_card_limit).div_ceil(GIB);
+    assert_eq!(shortfall, 12);
+    assert!(
+        reason.contains(&format!("short by {shortfall} GiB")),
+        "shortfall must be measured against the multi-card limit: {reason}"
+    );
+
+    // One card is unchanged: 40 GiB does not fit one 24 GiB card.
+    let mut single = hardware.clone();
+    single.gpu_count = 1;
+    assert!(
+        !local_model_exec(&single, false, 40 * GIB).is_eligible(),
+        "a single card must keep the one-card limit"
+    );
+
+    // Unified-memory (Metal) hosts keep the one-card figure even when the
+    // probe reports more than one device.
+    let mut unified = test_hardware(16 * GIB);
+    unified.gpu_backend = "metal".to_string();
+    unified.gpu_vram_bytes = None;
+    unified.gpu_count = 2;
+    assert!(
+        !local_model_exec(&unified, false, 17 * GIB).is_eligible(),
+        "unified memory must not be multiplied by GPU count"
+    );
+}
+
+#[test]
 fn helper_budget_does_not_cap_the_owner_local_models() {
     const GIB: u64 = 1024 * 1024 * 1024;
     // The helper budget is what the owner lends to peers; it is not an input

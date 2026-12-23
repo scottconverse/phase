@@ -1111,7 +1111,7 @@ fn no_ready_chat_model(local_only: bool) -> &'static str {
     }
 }
 
-fn is_retryable_model_refusal(reason: &str) -> bool {
+pub fn is_retryable_model_refusal(reason: &str) -> bool {
     is_quorum_refusal(reason)
         || reason.contains("the local-model fit check is still running")
         || matches!(reason, NO_READY_CHAT_MODEL | NO_READY_LOCAL_CHAT_MODEL)
@@ -2586,6 +2586,7 @@ async fn starter_device_capacity(state: &AppState) -> crate::starter_models::Dev
     let probe = current_or_fresh_probe(state).await;
     crate::starter_models::DeviceCapacity {
         local_model_bytes: probe.hardware.recommended_max_model_bytes,
+        local_fit_bytes: local_fit_limit_bytes(&probe.hardware),
         pool_bytes: state
             .router
             .cluster_quorum()
@@ -3432,10 +3433,35 @@ struct ModelPoolFit {
     shortfall_bytes: u64,
 }
 
+/// The model-size limit for plain local execution on `hardware`.
+///
+/// `recommended_max_model_bytes` is measured from ONE GPU (the first card),
+/// but llama.cpp puts every local discrete GPU in the default device set and
+/// splits layers across them. On a multi-GPU dedicated-VRAM host the limit is
+/// the probed card VRAM times `gpu_count` (the card's full VRAM: the 0.8
+/// working-set factor times one card times the count is 38.4 GiB on 2 x 24 GB,
+/// which would still refuse a 40 GiB model that upstream runs). This can
+/// over-estimate capacity on unequal cards, which only restores upstream's
+/// behaviour of trying the load. Unified-memory (Metal, integrated) and CPU
+/// hosts, and hosts with `gpu_count` 0 or 1, keep the one-card
+/// `recommended_max_model_bytes` figure.
+pub fn local_fit_limit_bytes(hardware: &crate::runtime_manager::HardwareCapability) -> u64 {
+    let base = hardware.recommended_max_model_bytes;
+    if hardware.gpu_count > 1 && matches!(hardware.gpu_backend.as_str(), "cuda" | "vulkan") {
+        match hardware.gpu_vram_bytes {
+            Some(vram) => vram.saturating_mul(u64::from(hardware.gpu_count)),
+            None => base.saturating_mul(u64::from(hardware.gpu_count)),
+        }
+    } else {
+        base
+    }
+}
+
 /// The machine's own fit rule for a local GGUF, the same rule
 /// `starter_models::recommend` uses: the model is eligible when it is no
-/// larger than the hardware probe's `recommended_max_model_bytes`
-/// (`0` means the capacity is unknown). The operator's helper budget
+/// larger than the hardware probe's `recommended_max_model_bytes`, scaled by
+/// the local GPU count on a multi-GPU dedicated-VRAM host (`0` means the
+/// capacity is unknown). The operator's helper budget
 /// (`cluster_helper_budget_bytes`, what they lend to peers) never caps their
 /// own local models.
 ///
@@ -3449,7 +3475,7 @@ pub fn local_model_exec(
     size_bytes: u64,
 ) -> crate::registry::LocalExec {
     use crate::registry::LocalExec;
-    let capacity = hardware.recommended_max_model_bytes;
+    let capacity = local_fit_limit_bytes(hardware);
     if capacity > 0 && size_bytes <= capacity {
         return LocalExec::Eligible;
     }

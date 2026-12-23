@@ -624,6 +624,11 @@ pub struct DeviceCapacity {
     /// Largest model this device holds locally (`recommended_max_model_bytes`;
     /// 0 when unknown).
     pub local_model_bytes: u64,
+    /// Fit limit for plain local execution (`ollama::local_fit_limit_bytes`):
+    /// `local_model_bytes` scaled by the local GPU count on a multi-GPU
+    /// dedicated-VRAM host. Badging and recommendations keep the one-card
+    /// `local_model_bytes`.
+    pub local_fit_bytes: u64,
     /// Trusted-Circle GPU pool including helpers (0 without a cluster).
     pub pool_bytes: u64,
     /// Free space on the model-storage volume (0 when unknown).
@@ -754,7 +759,7 @@ fn starter_local_exec(
     manual_split_applied: bool,
 ) -> crate::registry::LocalExec {
     use crate::registry::LocalExec;
-    let capacity_bytes = capacity.local_model_bytes;
+    let capacity_bytes = capacity.local_fit_bytes;
     if capacity_bytes > 0 && spec.model.size_bytes <= capacity_bytes {
         return LocalExec::Eligible;
     }
@@ -1474,6 +1479,7 @@ mod tests {
     fn ample_capacity() -> DeviceCapacity {
         DeviceCapacity {
             local_model_bytes: u64::MAX,
+            local_fit_bytes: u64::MAX,
             pool_bytes: 0,
             free_disk_bytes: 0,
         }
@@ -1797,6 +1803,7 @@ mod tests {
         const GIB: u64 = 1 << 30;
         let cap = |local: u64, pool: u64, disk: u64| DeviceCapacity {
             local_model_bytes: local * GIB,
+            local_fit_bytes: local * GIB,
             pool_bytes: pool * GIB,
             free_disk_bytes: disk * GIB,
         };
@@ -2491,6 +2498,7 @@ mod tests {
         for (label, hardware) in profiles {
             let capacity = DeviceCapacity {
                 local_model_bytes: hardware.recommended_max_model_bytes,
+                local_fit_bytes: crate::ollama::local_fit_limit_bytes(&hardware),
                 pool_bytes: 0,
                 free_disk_bytes: 0,
             };
