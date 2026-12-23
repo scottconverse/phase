@@ -1182,10 +1182,9 @@ async fn route_job(
     let (decision, cid, resolved) = if chat_model {
         select_chat_route(state, model, local_only, requires_tools, requires_vision).await
     } else {
-        let (decision, cid) = state
-            .router
-            .route_with_capabilities(model, local_only, requires_tools, requires_vision)
-            .await;
+        // Non-chat jobs are embedding jobs: the router checks the local-run
+        // permit for a whole-model-local embedding load.
+        let (decision, cid) = state.router.route_embedding(model, local_only).await;
         (decision, cid, None)
     };
     if let RouteVia::Refused { reason } = &decision.via {
@@ -1397,7 +1396,7 @@ fn build_router(
                 verified_model_dir: verified_model_dir.clone(),
                 content_plane: state.content_plane.clone(),
                 local_llama_worker: state.model_dir.is_some(),
-                cli_manual_split: state.router.cli_manual_split_configured(),
+                manual_split_applied: state.router.manual_split_applied(),
             }),
         )),
         _ => None,
@@ -3379,28 +3378,23 @@ async fn local_exec_for_path(
 /// using the shared hardware probe and the live node config.
 async fn local_exec_for_size(state: &AppState, size_bytes: u64) -> crate::registry::LocalExec {
     let probe = current_or_fresh_probe(state).await;
-    let cfg = state.node_config.snapshot();
-    let manual_split = state.router.cli_manual_split_configured();
-    local_model_exec(&probe.hardware, &cfg, manual_split, size_bytes)
+    let manual_split = state.router.manual_split_applied();
+    local_model_exec(&probe.hardware, manual_split, size_bytes)
 }
 
 /// Re-evaluate every locally recorded fit fact against the cached hardware
-/// probe and the live node config. Called from every probe refresh and from
-/// the settings update hook so a fact never goes stale.
+/// probe. Called from every probe refresh; the fit rule reads only the probe
+/// and the startup-captured worker split, never the live node config.
 async fn reevaluate_all_local_exec(state: &AppState) {
     let Some(probe) = state.cached_probe.read().await.clone() else {
         return;
     };
     publish_fit_hardware(state, &probe.hardware);
     let hardware = probe.hardware;
-    let manual_split = state.router.cli_manual_split_configured();
-    let store = state.node_config.clone();
+    let manual_split = state.router.manual_split_applied();
     state
         .registry
-        .reevaluate_local_exec(|size_bytes| {
-            let cfg = store.snapshot();
-            local_model_exec(&hardware, &cfg, manual_split, size_bytes)
-        })
+        .reevaluate_local_exec(|size_bytes| local_model_exec(&hardware, manual_split, size_bytes))
         .await;
 }
 
@@ -3441,21 +3435,18 @@ struct ModelPoolFit {
 /// larger than the hardware probe's `recommended_max_model_bytes`
 /// (`0` means the capacity is unknown). The operator's helper budget
 /// (`cluster_helper_budget_bytes`, what they lend to peers) never caps their
-/// own local models. An operator-configured manual RPC / tensor split
-/// (`--llama-rpc-peers`, `--llama-rpc-servers`, `--llama-tensor-split`, or a
-/// manual `ClusterSplitMode`) makes the model eligible because the operator
-/// decided the split.
+/// own local models.
+///
+/// `manual_split_applied` is the split the RUNNING worker actually has,
+/// captured at startup from the values the worker was built with (explicit
+/// CLI flags, or `cluster_enabled` + saved helper peers + a manual / static
+/// split). A split saved in the live config does nothing here until restart.
 pub fn local_model_exec(
     hardware: &crate::runtime_manager::HardwareCapability,
-    node_cfg: &crate::node_config::NodeConfig,
-    cli_manual_split: bool,
+    manual_split_applied: bool,
     size_bytes: u64,
 ) -> crate::registry::LocalExec {
     use crate::registry::LocalExec;
-    let manual_split = cli_manual_split || node_cfg.manual_rpc_split_configured();
-    if manual_split {
-        return LocalExec::Eligible;
-    }
     let capacity = hardware.recommended_max_model_bytes;
     if capacity > 0 && size_bytes <= capacity {
         return LocalExec::Eligible;
@@ -3470,6 +3461,9 @@ pub fn local_model_exec(
         let shortfall = size_bytes.saturating_sub(capacity).div_ceil(gib).max(1);
         format!("it needs about {needed} GiB but this computer is short by {shortfall} GiB")
     };
+    if manual_split_applied {
+        return LocalExec::EligibleByManualSplit { fit_reason: reason };
+    }
     LocalExec::NotEligible { reason }
 }
 
@@ -3660,9 +3654,20 @@ async fn handle_control_models(State(state): State<AppState>, headers: HeaderMap
             .find(|r| r.caps.model_cid == m.model_cid)
             .map(|r| r.providers.iter().filter(|p| is_trusted_circle(p)).count())
             .unwrap_or(0);
+        let load = loaded
+            .iter()
+            .find(|caps| caps.model_cid == m.model_cid)
+            .map(|caps| {
+                if caps.supports_chat() {
+                    crate::registry::LocalRunLoad::Generation
+                } else {
+                    crate::registry::LocalRunLoad::Embeddings
+                }
+            })
+            .unwrap_or(crate::registry::LocalRunLoad::Generation);
         let locally_permitted = state
             .router
-            .local_run_permit(&m.model_cid)
+            .local_run_permit_for(&m.model_cid, load)
             .await
             .is_permitted();
         let has_remote_provider = peer_count > 0;
@@ -3750,9 +3755,14 @@ async fn handle_control_models(State(state): State<AppState>, headers: HeaderMap
         } else {
             vec!["text"]
         };
+        let load = if caps.supports_chat() {
+            crate::registry::LocalRunLoad::Generation
+        } else {
+            crate::registry::LocalRunLoad::Embeddings
+        };
         let locally_permitted = state
             .router
-            .local_run_permit(&caps.model_cid)
+            .local_run_permit_for(&caps.model_cid, load)
             .await
             .is_permitted();
         let peer_count = remote
@@ -5265,11 +5275,10 @@ async fn handle_control_settings(
             tracing::warn!(error = %err, "failed to sync DHT model publication after settings update");
         }
     }
-    // Fit inputs read by the local-model rule changed (cluster on/off, helper
-    // peers, manual split): re-evaluate every recorded fit fact.
-    if rpc_config_changed {
-        reevaluate_all_local_exec(&state).await;
-    }
+    // The local-model fit rule reads only the hardware probe and the worker's
+    // startup-captured split, never the live node config: a split saved here
+    // changes nothing until restart (`restart_required`), so no fit
+    // re-evaluation is needed on a settings change.
     control_response(
         StatusCode::OK,
         serde_json::json!({

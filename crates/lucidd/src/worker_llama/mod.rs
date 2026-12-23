@@ -1367,18 +1367,6 @@ impl LlamaCppWorker {
         } else {
             model_id.to_string()
         };
-        // Single local-run choke point: never start a llama-server child for a
-        // model this computer may not load and run now (inference, embeddings,
-        // explicit activation, keep-warm and preload all land here).
-        if let Some(gate) = &self.inner.config.local_run_gate {
-            if let crate::registry::LocalRunPermit::Denied { reason } =
-                gate.permit_model(model_id).await
-            {
-                return Err(WorkerError::Other(format!(
-                    "model '{model_id}' cannot run on this computer: {reason}"
-                )));
-            }
-        }
         // Slice planning manages generation loads; embedding instances then
         // run on this device alone.
         let managed = self.inner.config.cluster_quorum.is_some();
@@ -1393,8 +1381,9 @@ impl LlamaCppWorker {
             SpawnPlan::Ready(plan) => Some(plan.fingerprint()),
             SpawnPlan::Unmanaged => None,
             SpawnPlan::NotReady(reason) => {
-                // An instance of a plan that is no longer ready must not
-                // keep serving.
+                // A plan that dropped between routing and load keeps its
+                // retryable quorum refusal and still retires an instance of
+                // the plan that is no longer ready.
                 let stale = self
                     .inner
                     .loaded_models
@@ -1414,6 +1403,37 @@ impl LlamaCppWorker {
             SpawnPlan::Unmanaged => !managed && self.uses_rpc_layer_offload(),
             SpawnPlan::NotReady(_) => false,
         };
+        // Single local-run choke point: never start a llama-server child for a
+        // model this computer may not load and run now (inference, embeddings,
+        // explicit activation, keep-warm and preload all land here). The load
+        // must also run as the basis that justified the permit.
+        if let Some(gate) = &self.inner.config.local_run_gate {
+            let load = if embeddings {
+                crate::registry::LocalRunLoad::Embeddings
+            } else {
+                crate::registry::LocalRunLoad::Generation
+            };
+            match gate.permit_model_for(model_id, load).await {
+                crate::registry::LocalRunPermit::Denied { reason } => {
+                    return Err(WorkerError::Other(format!(
+                        "model '{model_id}' {}: {reason}",
+                        crate::registry::LOCAL_RUN_REFUSAL_MARKER
+                    )));
+                }
+                crate::registry::LocalRunPermit::Permitted { basis } => {
+                    // A manual-split basis only justifies a load that really
+                    // offloads through that split; a worker whose load would
+                    // run the whole model locally is refused.
+                    if basis == crate::registry::LocalRunBasis::ManualSplit && !offloads {
+                        let reason = gate.fit_refusal_reason(model_id).await;
+                        return Err(WorkerError::Other(format!(
+                            "model '{model_id}' {}: {reason}",
+                            crate::registry::LOCAL_RUN_REFUSAL_MARKER
+                        )));
+                    }
+                }
+            }
+        }
         if local_only && offloads {
             return Err(local_only_offload_refused(model_id));
         }
@@ -2101,7 +2121,8 @@ impl LlamaCppWorker {
                 gate.permit_model(model_id).await
             {
                 return Err(WorkerError::Other(format!(
-                    "model '{model_id}' cannot run on this computer: {reason}"
+                    "model '{model_id}' {}: {reason}",
+                    crate::registry::LOCAL_RUN_REFUSAL_MARKER
                 )));
             }
         }

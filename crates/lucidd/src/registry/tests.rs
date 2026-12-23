@@ -2906,3 +2906,205 @@ async fn quorum_withdrawal_clears_the_forced_advertisement() {
         puts_before
     );
 }
+
+/// Round 3 item 3: a quorum advertisement pause is remembered per CID. A
+/// fitting model the quorum paused is not re-advertised by a re-evaluation,
+/// a non-forced re-activation, or a providing toggle; only the quorum's own
+/// resume or a withdraw clears the pause.
+#[tokio::test]
+async fn quorum_pause_survives_reevaluation_until_resume_or_withdraw() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Arc::new(ArtifactStore::new(temp.path().join("artifacts")).unwrap());
+    let transport = Arc::new(MockTransport::default());
+    let registry = ModelRegistry::new(NodeIdentity::generate(), transport.clone() as _);
+    let caps = import_gguf_for_fit_test(&registry, store, &temp, "gemma4-26b", true).await;
+    let cid = caps.model_cid;
+    assert!(
+        registry.refresh_tasks.lock().await.contains_key(&cid),
+        "a fitting model is advertised"
+    );
+
+    // The quorum pauses the model (its slices are offline).
+    registry
+        .set_network_advertisement(&cid, false)
+        .await
+        .unwrap();
+    assert!(!registry.refresh_tasks.lock().await.contains_key(&cid));
+
+    // Probe refresh / settings change path re-evaluates every installed model.
+    let puts_before = transport.put_count_with_prefix(MODEL_KEY_PREFIX);
+    registry
+        .reevaluate_local_exec(|_size_bytes| LocalExec::Eligible)
+        .await;
+    assert!(
+        !registry.refresh_tasks.lock().await.contains_key(&cid),
+        "a quorum pause must survive a fit re-evaluation"
+    );
+    assert_eq!(
+        transport.put_count_with_prefix(MODEL_KEY_PREFIX),
+        puts_before
+    );
+
+    // A non-forced re-activation / re-import and a providing toggle must not
+    // re-advertise it either.
+    let loaded = registry.local_models_async().await;
+    registry.advertise_loaded(loaded[0].clone()).await.unwrap();
+    assert!(!registry.refresh_tasks.lock().await.contains_key(&cid));
+    registry
+        .sync_network_publication_for_models(false, None)
+        .await
+        .unwrap();
+    registry
+        .sync_network_publication_for_models(true, None)
+        .await
+        .unwrap();
+    assert!(
+        !registry.refresh_tasks.lock().await.contains_key(&cid),
+        "a providing toggle must not undo a quorum pause"
+    );
+    assert_eq!(
+        transport.put_count_with_prefix(MODEL_KEY_PREFIX),
+        puts_before
+    );
+
+    // The quorum's own resume re-advertises it.
+    registry
+        .set_network_advertisement(&cid, true)
+        .await
+        .unwrap();
+    assert!(
+        registry.refresh_tasks.lock().await.contains_key(&cid),
+        "the quorum's resume must re-advertise the model"
+    );
+
+    // Withdraw clears the pause: pause again, withdraw, then a plain
+    // advertisement advertises the model.
+    registry
+        .set_network_advertisement(&cid, false)
+        .await
+        .unwrap();
+    registry.withdraw(&cid).await.unwrap();
+    registry.advertise_loaded(loaded[0].clone()).await.unwrap();
+    assert!(
+        registry.refresh_tasks.lock().await.contains_key(&cid),
+        "withdraw must clear the quorum pause"
+    );
+}
+
+/// Round 3 item 2: the manual split that opens the gate and makes a model
+/// eligible is the split the RUNNING worker has, captured at startup. A live
+/// config flip to a manual split changes nothing until restart: still
+/// NotEligible, still denied, not advertised. A worker started with the split
+/// is Eligible and advertised; removing the split from the live config while
+/// that worker still runs with it keeps the gate open (the worker still
+/// offloads), so the UI and the gate agree.
+#[tokio::test]
+async fn live_config_manual_split_without_restart_changes_no_fit_fact_or_advertisement() {
+    use crate::node_config::{NodeConfig, NodeConfigStore};
+
+    const GIB: u64 = 1024 * 1024 * 1024;
+    let hardware: crate::runtime_manager::HardwareCapability =
+        serde_json::from_value(serde_json::json!({
+            "os": "test",
+            "arch": "test",
+            "cpu_cores": 8,
+            "total_memory_bytes": 34u64 * GIB,
+            "available_memory_bytes": 20u64 * GIB,
+            "gpu_backend": "cuda",
+            "gpu_name": "Test GPU",
+            "gpu_vram_bytes": 16u64 * GIB,
+            "recommended_max_model_bytes": 16 * GIB,
+            "summary": "test"
+        }))
+        .expect("decode test hardware");
+
+    let temp = tempfile::tempdir().unwrap();
+    let store = Arc::new(ArtifactStore::new(temp.path().join("artifacts")).unwrap());
+    let transport = Arc::new(MockTransport::default());
+    let registry = Arc::new(ModelRegistry::new(
+        NodeIdentity::generate(),
+        transport.clone() as _,
+    ));
+    let caps = import_gguf_for_fit_test(&registry, store, &temp, "gemma4-26b", false).await;
+    let cid = caps.model_cid;
+    assert!(!registry.refresh_tasks.lock().await.contains_key(&cid));
+    assert_eq!(transport.put_count_with_prefix(MODEL_KEY_PREFIX), 0);
+
+    // The worker started WITHOUT a manual split. The live config later flips
+    // to a manual split (cluster on + helper + tensor split).
+    let startup_manual_split = false;
+    let live = NodeConfigStore::in_memory(NodeConfig::default());
+    live.update(|cfg| {
+        cfg.cluster_enabled = true;
+        cfg.cluster_rpc_peers = vec![phase_net::PeerId::random().to_string()];
+        cfg.set_cluster_tensor_split(Some("30,70".to_string()));
+        Ok(())
+    })
+    .unwrap();
+    assert!(live.snapshot().manual_rpc_split_configured());
+    // Fit rule ignores the live config: the startup fact still decides.
+    let exec_not_fit = crate::ollama::local_model_exec(&hardware, startup_manual_split, 20 * GIB);
+    assert!(
+        !exec_not_fit.is_eligible(),
+        "a live-config split must not make the model fit"
+    );
+    registry
+        .reevaluate_local_exec(|_size_bytes| exec_not_fit.clone())
+        .await;
+    assert!(!registry.local_exec(&cid).await.is_eligible());
+    assert!(
+        !registry.refresh_tasks.lock().await.contains_key(&cid),
+        "a live-config split must not advertise the model before restart"
+    );
+    assert_eq!(transport.put_count_with_prefix(MODEL_KEY_PREFIX), 0);
+    let gate = LocalRunGate::new(registry.clone(), None, startup_manual_split);
+    assert!(
+        !gate.permit(&cid).await.is_permitted(),
+        "a live-config split must not open the gate before restart"
+    );
+
+    // Control: a worker STARTED with the split is eligible and advertised.
+    let exec_split = crate::ollama::local_model_exec(&hardware, true, 20 * GIB);
+    assert!(
+        matches!(&exec_split, LocalExec::EligibleByManualSplit { fit_reason } if fit_reason.contains("short by 4 GiB")),
+        "a split-eligible model must remember its fit shortfall: {exec_split:?}"
+    );
+    registry
+        .reevaluate_local_exec(|_size_bytes| exec_split.clone())
+        .await;
+    assert!(registry.local_exec(&cid).await.is_eligible());
+    assert!(
+        registry.refresh_tasks.lock().await.contains_key(&cid),
+        "a model eligible through the running worker's split is advertised"
+    );
+    let started_with_split = LocalRunGate::new(registry.clone(), None, true);
+    assert_eq!(
+        started_with_split.permit(&cid).await.basis(),
+        Some(LocalRunBasis::ManualSplit)
+    );
+    let embedding = started_with_split
+        .permit_for(&cid, LocalRunLoad::Embeddings)
+        .await;
+    assert!(
+        matches!(
+            &embedding,
+            LocalRunPermit::Denied { reason } if reason.contains("short by 4 GiB")
+        ),
+        "an embeddings load must not use a manual-split permit: {embedding:?}"
+    );
+
+    // Same class: removing the split in the live config while the worker
+    // still runs with it keeps the gate open (the worker still offloads).
+    live.update(|cfg| {
+        cfg.cluster_enabled = false;
+        cfg.set_cluster_tensor_split(None);
+        Ok(())
+    })
+    .unwrap();
+    assert!(!live.snapshot().manual_rpc_split_configured());
+    registry
+        .reevaluate_local_exec(|_size_bytes| exec_split.clone())
+        .await;
+    assert!(registry.local_exec(&cid).await.is_eligible());
+    assert!(started_with_split.permit(&cid).await.is_permitted());
+}

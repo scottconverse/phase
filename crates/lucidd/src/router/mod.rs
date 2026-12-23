@@ -325,14 +325,16 @@ where
         .await
 }
 
-/// A worker error that is really a refusal (slice quorum not met, or a
-/// local-only request that would reach helpers) is reported as one, so HTTP
-/// answers `503` (with `Retry-After` for quorum) rather than a failure.
+/// A worker error that is really a refusal (slice quorum not met, a local-run
+/// capacity denial, or a local-only request that would reach helpers) is
+/// reported as one, so HTTP answers `503` (with `Retry-After` for quorum)
+/// rather than a failure.
 fn worker_dispatch_error(error: WorkerError) -> RouterError {
     match error {
         WorkerError::Other(reason)
             if reason.starts_with(crate::cluster::quorum::QUORUM_REFUSAL_PREFIX)
-                || reason.starts_with(LOCAL_ONLY_REFUSAL_PREFIX) =>
+                || reason.starts_with(LOCAL_ONLY_REFUSAL_PREFIX)
+                || reason.contains(crate::registry::LOCAL_RUN_REFUSAL_MARKER) =>
         {
             RouterError::Refused { reason }
         }
@@ -509,7 +511,9 @@ pub struct Router {
     /// True only when the operator passed an explicit RPC / tensor-split CLI
     /// flag (`--llama-rpc-servers`, `--llama-rpc-peers`,
     /// `--llama-tensor-split`). Persisted auto-planning peers do not count.
-    cli_manual_split: bool,
+    /// Whether the running local worker actually has a static manual RPC /
+    /// tensor split, captured at startup (see `LocalRunGate`).
+    manual_split_applied: bool,
     resident_models: ResidentModels,
     redundant_config: RedundantVerificationConfig,
     redundant_gate: Arc<Semaphore>,
@@ -660,7 +664,7 @@ impl Router {
             public_config: None,
             public_transport: None,
             local_worker_uses_rpc_offload: false,
-            cli_manual_split: false,
+            manual_split_applied: false,
             resident_models: ResidentModels::none(),
             redundant_config: RedundantVerificationConfig::default(),
             redundant_gate: Arc::new(Semaphore::new(1)),
@@ -955,40 +959,41 @@ impl Router {
         self.local_worker_uses_rpc_offload
     }
 
-    /// Mark the local worker as configured by an explicit operator manual
-    /// RPC / tensor-split CLI flag. This is separate from
-    /// [`Self::with_local_rpc_offload`], which is also true for automatic
-    /// slice planning with saved helper peers.
-    pub fn with_cli_manual_split(mut self, cli_manual_split: bool) -> Self {
-        self.cli_manual_split = cli_manual_split;
+    /// Mark the local worker as having a real manual RPC / tensor split that
+    /// was captured at startup from the values the worker was built with.
+    /// This is separate from [`Self::with_local_rpc_offload`], which is also
+    /// true for automatic slice planning with saved helper peers.
+    pub fn with_manual_split(mut self, manual_split_applied: bool) -> Self {
+        self.manual_split_applied = manual_split_applied;
         self
     }
 
-    /// True only when the operator passed an explicit manual-split CLI flag.
-    pub fn cli_manual_split_configured(&self) -> bool {
-        self.cli_manual_split
-    }
-
-    /// True when the operator configured a real manual RPC layer / tensor
-    /// split: explicit CLI flags, or the live node config has cluster mode on,
-    /// at least one helper, and a manual `cluster_tensor_split`. Automatic
-    /// slice planning peers (cluster on + Auto + saved helpers) never count.
-    fn manual_split_configured(&self) -> bool {
-        self.cli_manual_split
-            || self
-                .public_config
-                .as_ref()
-                .is_some_and(|store| store.snapshot().manual_rpc_split_configured())
+    /// True when the running worker actually has a static manual RPC / tensor
+    /// split captured at startup. A split saved in the live config changes
+    /// nothing here until restart.
+    pub fn manual_split_applied(&self) -> bool {
+        self.manual_split_applied
     }
 
     /// The single local-run choke point for this router's registry, quorum
-    /// engine, live node config and CLI manual-split fact.
+    /// engine and startup-captured manual-split fact, for a generation load.
     pub async fn local_run_permit(&self, cid: &ModelCid) -> crate::registry::LocalRunPermit {
+        self.local_run_permit_for(cid, crate::registry::LocalRunLoad::Generation)
+            .await
+    }
+
+    /// The single local-run choke point for a load of flavour `load`.
+    pub async fn local_run_permit_for(
+        &self,
+        cid: &ModelCid,
+        load: crate::registry::LocalRunLoad,
+    ) -> crate::registry::LocalRunPermit {
         crate::registry::local_run_permit(
             &self.registry,
             self.cluster_quorum.as_ref(),
-            self.manual_split_configured(),
+            self.manual_split_applied,
             cid,
+            load,
         )
         .await
     }
@@ -1277,6 +1282,7 @@ impl Router {
                 local_only,
                 requires_tools,
                 requires_vision,
+                crate::registry::LocalRunLoad::Generation,
                 std::slice::from_ref(caps),
             )
             .await;
@@ -1351,6 +1357,27 @@ impl Router {
             local_only,
             requires_tools,
             requires_vision,
+            crate::registry::LocalRunLoad::Generation,
+            &local_models,
+        )
+        .await
+    }
+
+    /// Route an embedding job. Embedding instances run the whole model on
+    /// this machine alone, so a withheld model with only a helper-backed plan
+    /// or a split is refused with its capacity reason.
+    pub(crate) async fn route_embedding(
+        &self,
+        model_id: &str,
+        local_only: bool,
+    ) -> (RouteDecision, Option<ModelCid>) {
+        let local_models = self.registry.local_models_async().await;
+        self.route_with_local_snapshot(
+            model_id,
+            local_only,
+            false,
+            false,
+            crate::registry::LocalRunLoad::Embeddings,
             &local_models,
         )
         .await
@@ -1362,6 +1389,7 @@ impl Router {
         local_only: bool,
         requires_tools: bool,
         requires_vision: bool,
+        load: crate::registry::LocalRunLoad,
         local_models: &[ModelCapabilities],
     ) -> (RouteDecision, Option<ModelCid>) {
         let has_local_worker = self.local_worker.is_some();
@@ -1421,8 +1449,8 @@ impl Router {
                     .map(|(cid, alias, _exec)| (cid, alias)),
             };
             match state {
-                Some((cid, alias)) => match self.local_run_permit(&cid).await {
-                    crate::registry::LocalRunPermit::Permitted => None,
+                Some((cid, alias)) => match self.local_run_permit_for(&cid, load).await {
+                    crate::registry::LocalRunPermit::Permitted { .. } => None,
                     crate::registry::LocalRunPermit::Denied { reason } => {
                         Some((cid, alias, reason))
                     }
@@ -1436,12 +1464,24 @@ impl Router {
         };
         let mut not_eligible_fallback_refusal: Option<(String, String)> = None;
         let mut skip_local_fast_path = false;
-        if not_eligible.is_some() {
+        if let Some((_, _, permit_reason)) = &not_eligible {
             match &quorum_route {
-                crate::cluster::quorum::RouteQuorum::Ready { .. } => {
+                crate::cluster::quorum::RouteQuorum::Ready { .. }
+                    if load == crate::registry::LocalRunLoad::Generation =>
+                {
                     // The quorum plan is authoritative: the local fast path
                     // below decides Local vs TrustedCircleSharded, keeping its
                     // tool, vision and WAN home-coordinator delegation rules.
+                }
+                crate::cluster::quorum::RouteQuorum::Ready { .. } => {
+                    // A whole-model-local embedding load cannot use a
+                    // helper-backed plan: fall through to a trusted-circle
+                    // peer, else refuse with the model's fit reason.
+                    skip_local_fast_path = true;
+                    not_eligible_fallback_refusal = Some((
+                        permit_reason.clone(),
+                        "the model cannot run as an embedding job on this computer".to_string(),
+                    ));
                 }
                 crate::cluster::quorum::RouteQuorum::NotReady { reason } => {
                     // No authoritative plan to run it: fall through to a
@@ -2097,9 +2137,13 @@ impl Router {
                     JobSpec::Embedding(spec) => ModelCid::from_hex(&spec.model_cid).ok(),
                     _ => None,
                 };
+                let job_load = match &job.payload {
+                    JobSpec::Embedding(_) => crate::registry::LocalRunLoad::Embeddings,
+                    _ => crate::registry::LocalRunLoad::Generation,
+                };
                 if let Some(cid) = job_model_cid {
                     if let crate::registry::LocalRunPermit::Denied { reason } =
-                        self.local_run_permit(&cid).await
+                        self.local_run_permit_for(&cid, job_load).await
                     {
                         return Err(RouterError::Refused {
                             reason: format!(
@@ -4509,10 +4553,17 @@ async fn prepare_inbound_relay<S>(
         .find(|caps| caps.model_cid == requested_cid)
         .ok_or_else(|| format!("model CID '{model_cid}' not loaded on this peer"))?;
     // A loaded model that cannot run on this computer now (does not fit and
-    // no Ready quorum plan / no real manual split) is refused with the plain
-    // capacity reason, never "not loaded".
-    if let crate::registry::LocalRunPermit::Denied { reason } =
-        context.local_run_gate.permit(&requested_cid).await
+    // no Ready quorum plan / no real manual split), or a load flavour the
+    // permitting basis cannot run (an embedding job on a helper-backed plan),
+    // is refused with the plain capacity reason, never "not loaded".
+    let relay_load = match &job.payload {
+        JobSpec::Embedding(_) => crate::registry::LocalRunLoad::Embeddings,
+        _ => crate::registry::LocalRunLoad::Generation,
+    };
+    if let crate::registry::LocalRunPermit::Denied { reason } = context
+        .local_run_gate
+        .permit_for(&requested_cid, relay_load)
+        .await
     {
         return Err(format!(
             "model '{}' cannot run on this peer: {reason}",

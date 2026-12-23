@@ -204,7 +204,7 @@ pub async fn permit_keep_warm_targets(
     let mut denied = Vec::new();
     for cid in &targets.model_cids {
         match gate.permit_hex(cid).await {
-            crate::registry::LocalRunPermit::Permitted => permitted.push(cid.clone()),
+            crate::registry::LocalRunPermit::Permitted { .. } => permitted.push(cid.clone()),
             crate::registry::LocalRunPermit::Denied { reason } => {
                 denied.push((cid.clone(), reason))
             }
@@ -1158,7 +1158,6 @@ mod tests {
         let manual_gate = Arc::new(crate::registry::LocalRunGate::new(
             registry.clone(),
             None,
-            None,
             true,
         ));
         let (permitted, denied) =
@@ -1177,7 +1176,6 @@ mod tests {
         let quorum_gate = Arc::new(crate::registry::LocalRunGate::new(
             registry,
             Some(cluster.handle.clone()),
-            None,
             false,
         ));
         let (permitted, denied) =

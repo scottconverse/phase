@@ -5701,7 +5701,6 @@ async fn prepare_inbound_relay_accepts_a_withheld_model_only_with_a_ready_plan()
     let gate = Arc::new(crate::registry::LocalRunGate::new(
         registry.clone(),
         Some(cluster.handle.clone()),
-        None,
         false,
     ));
     let context_ready =
@@ -5727,7 +5726,7 @@ async fn manual_rpc_split_makes_a_withheld_model_runnable() {
     let (_temp, registry, cid) = registry_with_withheld_gguf("gemma4-26b").await;
     let router = withheld_router(registry)
         .with_local_rpc_offload(true)
-        .with_cli_manual_split(true);
+        .with_manual_split(true);
     let (decision, returned_cid) = router.route_with_cid("gemma4-26b", false).await;
     assert!(
         matches!(decision.via, RouteVia::TrustedCircleSharded),
@@ -5737,43 +5736,52 @@ async fn manual_rpc_split_makes_a_withheld_model_runnable() {
     assert_eq!(returned_cid, Some(cid));
 }
 
-/// The live node config's manual tensor split counts as the same operator
-/// decision when cluster mode is on and a helper peer is configured.
+/// Round 3 item 2: a manual split saved in the live config opens nothing
+/// before a restart. A worker started without a split keeps the withheld
+/// model denied even after the settings change.
 #[tokio::test]
-async fn manual_tensor_split_from_live_config_makes_a_withheld_model_runnable() {
+async fn live_config_manual_split_without_restart_keeps_a_withheld_model_denied() {
     use crate::node_config::{NodeConfig, NodeConfigStore};
 
-    let identity = NodeIdentity::generate();
-    let transport: Arc<dyn DhtTransport> = Arc::new(MockDht::default());
-    let registry = Arc::new(ModelRegistry::new(identity.clone(), transport));
-    let caps = sample_caps("gemma4-26b", 7);
-    let cid = caps.model_cid;
-    registry.advertise_loaded(caps).await.unwrap();
-    registry
-        .mark_model_unoffered("gemma4-26b", WITHHELD_REASON.to_string())
-        .await;
-    let policy = Arc::new(PolicyEngine::new_for_tests(
-        PolicyConfig::default(),
-        PolicyState::default(),
-    ));
-    let router = Router::new(
-        Some(Arc::new(EchoWorker::new())),
-        registry,
-        policy,
-        identity,
-        build_test_discovery(),
-    )
-    .with_local_rpc_offload(true)
-    .with_public_config(NodeConfigStore::in_memory(NodeConfig {
-        cluster_enabled: true,
-        cluster_rpc_peers: vec![PeerId::random().to_string()],
-        cluster_tensor_split: Some("30,70".to_string()),
-        ..Default::default()
-    }));
+    let (_temp, registry, _cid) = registry_with_withheld_gguf("gemma4-26b").await;
+    let router = withheld_router(registry)
+        .with_local_rpc_offload(true)
+        .with_manual_split(false)
+        .with_public_config(NodeConfigStore::in_memory(NodeConfig {
+            cluster_enabled: true,
+            cluster_rpc_peers: vec![PeerId::random().to_string()],
+            cluster_tensor_split: Some("30,70".to_string()),
+            ..Default::default()
+        }));
+    let (decision, returned_cid) = router.route_with_cid("gemma4-26b", false).await;
+    assert!(
+        matches!(
+            &decision.via,
+            RouteVia::Refused { reason }
+                if reason.contains("no computer in the circle can run model 'gemma4-26b'")
+                    && reason.contains("short by 10 GiB")
+        ),
+        "a live-config manual split must not open the gate before restart: {:?}",
+        decision.via
+    );
+    assert!(returned_cid.is_none());
+}
+
+/// Round 3 item 2: a worker that STARTED with the manual split can run the
+/// withheld model, even though the live config no longer shows a manual split.
+#[tokio::test]
+async fn worker_started_with_manual_split_makes_a_withheld_model_runnable() {
+    use crate::node_config::{NodeConfig, NodeConfigStore};
+
+    let (_temp, registry, cid) = registry_with_withheld_gguf("gemma4-26b").await;
+    let router = withheld_router(registry)
+        .with_local_rpc_offload(true)
+        .with_manual_split(true)
+        .with_public_config(NodeConfigStore::in_memory(NodeConfig::default()));
     let (decision, returned_cid) = router.route_with_cid("gemma4-26b", false).await;
     assert!(
         matches!(decision.via, RouteVia::TrustedCircleSharded),
-        "a manual tensor split in the live config must make the model runnable, got {:?}",
+        "the startup-captured manual split must make the model runnable, got {:?}",
         decision.via
     );
     assert_eq!(returned_cid, Some(cid));
@@ -6562,4 +6570,118 @@ async fn not_eligible_model_with_no_plan_blocks_every_local_run_path() {
         );
     }
     drop(temp);
+}
+
+/// Round 3 item 1: a NotEligible model with a Ready helper plan still runs a
+/// chat job as the plan, but its embedding route and an inbound embedding
+/// relay job are refused with the capacity reason (an embedding instance
+/// would run the whole model locally).
+#[tokio::test]
+async fn embedding_route_and_relay_refuse_a_withheld_model_with_only_a_ready_helper_plan() {
+    use phase_manifest::ManifestBuilder;
+    use phase_protocol::EmbeddingJobSpec;
+
+    let (_temp, registry, cid) = registry_with_withheld_gguf("gemma4-26b").await;
+    let cid_hex = cid.to_hex();
+    let cluster = crate::cluster::quorum::test_support::cluster(&cid_hex, 3, &[4, 4]);
+    cluster.poll().await;
+    cluster.poll().await;
+    let router = withheld_router(registry.clone()).with_cluster_quorum(cluster.handle.clone());
+
+    // Chat still runs as the Ready helper plan.
+    let (chat, chat_cid) = router.route_with_cid("gemma4-26b", false).await;
+    assert!(
+        matches!(chat.via, RouteVia::TrustedCircleSharded),
+        "{:?}",
+        chat.via
+    );
+    assert_eq!(chat_cid, Some(cid));
+
+    // The router embedding route refuses with the capacity reason.
+    let (decision, returned_cid) = router.route_embedding("gemma4-26b", false).await;
+    assert!(
+        matches!(
+            &decision.via,
+            RouteVia::Refused { reason }
+                if reason.contains("short by 10 GiB")
+                    && !reason.contains("trusted-circle slices")
+        ),
+        "the embedding route must refuse with the fit reason: {:?}",
+        decision.via
+    );
+    assert!(returned_cid.is_none());
+
+    // The inbound embedding relay refuses too.
+    let client = NodeIdentity::generate();
+    let manifest = ManifestBuilder::new(JobSpec::Embedding(EmbeddingJobSpec {
+        model_cid: cid_hex.clone(),
+        input: vec!["hello".into()],
+    }))
+    .expires_at(chrono::Utc::now() + chrono::Duration::minutes(5))
+    .sign_with(&client)
+    .unwrap();
+    let policy = Arc::new(PolicyEngine::new_for_tests(
+        PolicyConfig {
+            authorized_submitters: vec![manifest.signer_pubkey.clone()],
+            ..PolicyConfig::default()
+        },
+        PolicyState::default(),
+    ));
+    let gate = Arc::new(crate::registry::LocalRunGate::new(
+        registry.clone(),
+        Some(cluster.handle.clone()),
+        false,
+    ));
+    let context =
+        InboundRelayContext::new(Arc::new(crate::echo::EchoWorker::new()), registry, policy)
+            .with_local_run_gate(gate);
+    let bytes = serde_json::to_vec(&manifest).unwrap();
+    let refused = prepare_inbound_relay(
+        node_identity_peer_id(&client),
+        bytes,
+        None,
+        &context,
+        admit_live_slot,
+    )
+    .await;
+    let reason = match refused {
+        Err(reason) => reason,
+        Ok(_) => panic!("an inbound embedding job on a helper-backed plan must be refused"),
+    };
+    assert!(
+        !reason.contains("not loaded on this peer"),
+        "refusal must carry the fit reason: {reason}"
+    );
+    assert!(
+        reason.contains("cannot run on this peer") && reason.contains("short by 10 GiB"),
+        "expected the capacity refusal, got: {reason}"
+    );
+}
+
+/// Round 3 item 4: a worker-level capacity denial and a dropped slice plan
+/// map to the router refusal type (HTTP 503) instead of a worker error (500).
+#[test]
+fn worker_capacity_denial_and_dropped_plan_are_refusals_not_worker_errors() {
+    use crate::cluster::quorum::QUORUM_REFUSAL_PREFIX;
+
+    let capacity = worker_dispatch_error(WorkerError::Other(format!(
+        "model 'gemma4-26b' {}: it needs about 20 GiB but this computer is short by 10 GiB",
+        crate::registry::LOCAL_RUN_REFUSAL_MARKER
+    )));
+    match capacity {
+        RouterError::Refused { reason } => {
+            assert!(reason.contains("short by 10 GiB"), "{reason}");
+        }
+        other => panic!("a capacity denial must be a refusal, got {other:?}"),
+    }
+
+    let quorum = worker_dispatch_error(WorkerError::Other(format!(
+        "{QUORUM_REFUSAL_PREFIX}: 3/9 slices online"
+    )));
+    match quorum {
+        RouterError::Refused { reason } => {
+            assert!(crate::ollama::is_quorum_refusal(&reason), "{reason}");
+        }
+        other => panic!("a dropped plan must be a refusal, got {other:?}"),
+    }
 }

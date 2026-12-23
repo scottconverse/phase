@@ -6142,13 +6142,12 @@ fn test_hardware(recommended_max_model_bytes: u64) -> crate::runtime_manager::Ha
 fn local_fit_rule_compares_directly_with_recommended_max_model_bytes() {
     const GIB: u64 = 1024 * 1024 * 1024;
     let hardware = test_hardware(16 * GIB);
-    let cfg = crate::node_config::NodeConfig::default();
 
     // Same rule as starter_models::recommend: no 1.25x + 2 GiB overhead.
-    let fits = local_model_exec(&hardware, &cfg, false, 16 * GIB);
+    let fits = local_model_exec(&hardware, false, 16 * GIB);
     assert!(fits.is_eligible(), "a 16 GiB model fits a 16 GiB capacity");
 
-    let too_big = local_model_exec(&hardware, &cfg, false, 17 * GIB);
+    let too_big = local_model_exec(&hardware, false, 17 * GIB);
     assert!(
         !too_big.is_eligible(),
         "17 GiB must not fit a 16 GiB capacity"
@@ -6156,7 +6155,7 @@ fn local_fit_rule_compares_directly_with_recommended_max_model_bytes() {
     let reason = too_big.reason().expect("withheld model has a reason");
     assert!(reason.contains("short by"), "unexpected reason: {reason}");
 
-    let small = local_model_exec(&hardware, &cfg, false, 4 * GIB);
+    let small = local_model_exec(&hardware, false, 4 * GIB);
     assert!(
         small.is_eligible(),
         "4 GiB model must fit a 16 GiB capacity"
@@ -6167,16 +6166,11 @@ fn local_fit_rule_compares_directly_with_recommended_max_model_bytes() {
 #[test]
 fn helper_budget_does_not_cap_the_owner_local_models() {
     const GIB: u64 = 1024 * 1024 * 1024;
-    // The helper budget is what the owner lends to peers; it must not cap
-    // their own local models.
+    // The helper budget is what the owner lends to peers; it is not an input
+    // to the owner's own local fit rule.
     let hardware = test_hardware(16 * GIB);
-    let cfg = crate::node_config::NodeConfig {
-        cluster_enabled: true,
-        cluster_helper_budget_bytes: Some(2 * GIB),
-        ..Default::default()
-    };
-    assert!(local_model_exec(&hardware, &cfg, false, 4 * GIB).is_eligible());
-    assert!(!local_model_exec(&hardware, &cfg, false, 17 * GIB).is_eligible());
+    assert!(local_model_exec(&hardware, false, 4 * GIB).is_eligible());
+    assert!(!local_model_exec(&hardware, false, 17 * GIB).is_eligible());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

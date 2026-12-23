@@ -670,6 +670,37 @@ fn resolve_effective_rpc_offload(
     Ok((Vec::new(), None))
 }
 
+/// The static RPC / tensor split the RUNNING llama.cpp worker actually has,
+/// captured at startup from the same values the worker is built with. Only
+/// this fact (never the live config) may open the fit gate or make a model
+/// that does not fit locally eligible:
+/// - any explicit CLI RPC / tensor-split flag (the CLI case), or
+/// - a llama-cpp worker whose startup config has cluster mode on, saved
+///   helper peers, and a manual tensor split (`ClusterSplitMode::Manual`), or
+///   static layer offload with auto splitting off (`ClusterSplitMode::Default`):
+///   upstream runs that worker's models over its RPC peers, and a load only
+///   succeeds when every peer is enrolled and attaches.
+///
+/// Auto slice planning with saved helpers is governed by the quorum engine,
+/// and a leftover split with the cluster off / no helper offloads nothing.
+fn startup_worker_split(
+    cli_manual_split: bool,
+    startup_cfg: &lucidd::node_config::NodeConfig,
+    llama_worker: bool,
+) -> bool {
+    if cli_manual_split {
+        return true;
+    }
+    if !llama_worker || !startup_cfg.cluster_enabled || startup_cfg.cluster_rpc_peers.is_empty() {
+        return false;
+    }
+    matches!(
+        startup_cfg.cluster_split_mode(),
+        lucidd::node_config::ClusterSplitMode::Manual(_)
+            | lucidd::node_config::ClusterSplitMode::Default
+    )
+}
+
 /// This node's measured backend and safe working set, read from the cached
 /// hardware probe; `None` until the probe has run. Feeds both the helper's
 /// capacity offers and the coordinator's own slice capacity.
@@ -1789,10 +1820,9 @@ async fn finish_approved_hydration_import(
 async fn record_shared_probe(
     cached: &Arc<tokio::sync::RwLock<Option<lucidd::runtime_manager::SystemProbe>>>,
     ready: &Arc<tokio::sync::Notify>,
-    store: &Arc<lucidd::node_config::NodeConfigStore>,
     fit_hardware: &Arc<std::sync::RwLock<Option<lucidd::runtime_manager::HardwareCapability>>>,
     registry: &Arc<ModelRegistry>,
-    cli_manual_split: bool,
+    manual_split_applied: bool,
     probe: lucidd::runtime_manager::SystemProbe,
 ) {
     if let Ok(mut slot) = fit_hardware.write() {
@@ -1800,19 +1830,17 @@ async fn record_shared_probe(
     }
     *cached.write().await = Some(probe.clone());
     ready.notify_waiters();
-    reevaluate_fit_facts(registry, store, cli_manual_split, &probe.hardware).await;
+    reevaluate_fit_facts(registry, manual_split_applied, &probe.hardware).await;
 }
 
 async fn reevaluate_fit_facts(
     registry: &Arc<ModelRegistry>,
-    store: &Arc<lucidd::node_config::NodeConfigStore>,
-    cli_manual_split: bool,
+    manual_split_applied: bool,
     hardware: &lucidd::runtime_manager::HardwareCapability,
 ) {
     registry
         .reevaluate_local_exec(|size_bytes| {
-            let cfg = store.snapshot();
-            lucidd::ollama::local_model_exec(hardware, &cfg, cli_manual_split, size_bytes)
+            lucidd::ollama::local_model_exec(hardware, manual_split_applied, size_bytes)
         })
         .await;
 }
@@ -1827,7 +1855,7 @@ async fn await_shared_probe(
     store: &Arc<lucidd::node_config::NodeConfigStore>,
     fit_hardware: &Arc<std::sync::RwLock<Option<lucidd::runtime_manager::HardwareCapability>>>,
     registry: &Arc<ModelRegistry>,
-    cli_manual_split: bool,
+    manual_split_applied: bool,
 ) -> lucidd::runtime_manager::SystemProbe {
     loop {
         let notified = ready.notified();
@@ -1845,10 +1873,9 @@ async fn await_shared_probe(
             record_shared_probe(
                 cached,
                 ready,
-                store,
                 fit_hardware,
                 registry,
-                cli_manual_split,
+                manual_split_applied,
                 probe.clone(),
             )
             .await;
@@ -2066,13 +2093,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // peers in `node.toml`, load them for the local `llama-cpp` worker.
     let (llama_rpc_peers, effective_tensor_split) =
         resolve_effective_rpc_offload(&cli, &node_cfg, worker_choice)?;
-    // A real manual split is only the operator's explicit choice: one of the
-    // RPC / tensor-split CLI flags given on this launch, or a manual split in
-    // the live node config with cluster mode on and helper peers configured.
-    // Auto slice planning with saved `cluster_rpc_peers` is not a manual split.
+    // A real manual split is only what the RUNNING worker actually has: one of
+    // the RPC / tensor-split CLI flags given on this launch, or a saved
+    // startup config with cluster mode on, helper peers, and a manual / static
+    // split. A split saved later in the live config changes nothing until
+    // restart. Auto slice planning with saved `cluster_rpc_peers` is not a
+    // manual split.
     let cli_manual_split = !cli.llama_rpc_servers.is_empty()
         || !cli.llama_rpc_peers.is_empty()
         || cli.llama_tensor_split.is_some();
+    let worker_manual_split = startup_worker_split(
+        cli_manual_split,
+        &node_cfg,
+        worker_choice == Some(WorkerChoice::LlamaCpp),
+    );
     if !llama_rpc_peers.is_empty() && worker_choice != Some(WorkerChoice::LlamaCpp) {
         return Err("--llama-rpc-peers requires a llama-cpp worker (--worker llama-cpp)".into());
     }
@@ -2760,8 +2794,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let run_gate = Arc::new(lucidd::registry::LocalRunGate::new(
                     registry.clone(),
                     cluster_quorum.clone(),
-                    Some(node_config_store.clone()),
-                    cli_manual_split,
+                    worker_manual_split,
                 ));
                 local_run_gate = Some(run_gate.clone());
                 let config = LlamaCppConfig {
@@ -2982,8 +3015,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Arc::new(lucidd::registry::LocalRunGate::new(
             registry.clone(),
             cluster_quorum.clone(),
-            Some(node_config_store.clone()),
-            cli_manual_split,
+            worker_manual_split,
         ))
     });
 
@@ -3242,7 +3274,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     .with_public_transport(public_transport.clone())
     .with_canary_qualifier(canary_qualifier)
     .with_local_rpc_offload(local_worker_uses_rpc_offload)
-    .with_cli_manual_split(cli_manual_split)
+    .with_manual_split(worker_manual_split)
     .with_resident_models(resident_models.clone())
     .with_evidence_runtime(evidence)
     .with_redundant_verification(redundant_config);
@@ -3277,14 +3309,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let probe_slot = fit_hardware.clone();
         let probe_store = node_config_store.clone();
         let probe_registry = registry.clone();
-        let manual_split = cli_manual_split;
+        let manual_split = worker_manual_split;
         tokio::spawn(async move {
             let cfg = probe_store.snapshot();
             let result = lucidd::runtime_manager::probe_system(&cfg).await;
             record_shared_probe(
                 &probe_cache,
                 &probe_notify,
-                &probe_store,
                 &probe_slot,
                 &probe_registry,
                 manual_split,
@@ -3298,15 +3329,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // in `loaded`; this records its per-CID execution eligibility.
     let local_gguf_offer = (worker_choice == Some(WorkerChoice::LlamaCpp)).then(|| {
         let fit_slot = fit_hardware.clone();
-        let store = node_config_store.clone();
-        let manual_split = cli_manual_split;
+        let manual_split = worker_manual_split;
         lucidd::content::LocalGgufOfferGate::new(move |size_bytes| {
             let hardware = fit_slot.read().ok().and_then(|slot| slot.clone());
             let Some(hardware) = hardware else {
                 return lucidd::registry::LocalExec::Pending;
             };
-            let cfg = store.snapshot();
-            lucidd::ollama::local_model_exec(&hardware, &cfg, manual_split, size_bytes)
+            lucidd::ollama::local_model_exec(&hardware, manual_split, size_bytes)
         })
     });
     let content_plane = match content_storage.as_ref() {
@@ -3664,7 +3693,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     &node_config_for_hydration,
                     &fit_hardware_for_hydration,
                     &registry_gate_for_hydration,
-                    cli_manual_split,
+                    worker_manual_split,
                 )
                 .await;
                 let mut advertised = 0usize;
@@ -3692,8 +3721,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let size_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
                         let exec = lucidd::ollama::local_model_exec(
                             &probe.hardware,
-                            &node_config_for_hydration.snapshot(),
-                            cli_manual_split,
+                            worker_manual_split,
                             size_bytes,
                         );
                         match registry_for_hydration
@@ -3790,8 +3818,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .unwrap_or(0);
                     let exec = lucidd::ollama::local_model_exec(
                         &probe.hardware,
-                        &node_config_for_hydration.snapshot(),
-                        cli_manual_split,
+                        worker_manual_split,
                         size_bytes,
                     );
                     match registry_for_hydration
@@ -5607,9 +5634,6 @@ mod fallback_probe_tests {
             )
             .await
             .unwrap();
-        let store_config = Arc::new(lucidd::node_config::NodeConfigStore::in_memory(
-            lucidd::node_config::NodeConfig::default(),
-        ));
         let cached: Arc<tokio::sync::RwLock<Option<lucidd::runtime_manager::SystemProbe>>> =
             Arc::new(tokio::sync::RwLock::new(None));
         let fit_slot: Arc<std::sync::RwLock<Option<lucidd::runtime_manager::HardwareCapability>>> =
@@ -5618,7 +5642,6 @@ mod fallback_probe_tests {
         record_shared_probe(
             &cached,
             &ready,
-            &store_config,
             &fit_slot,
             &registry,
             false,
@@ -5634,5 +5657,76 @@ mod fallback_probe_tests {
             registry.local_exec(&caps.model_cid).await.is_eligible(),
             "pending pulls must be re-evaluated when the fallback probe lands"
         );
+    }
+
+    /// Round 3 items 2 and 6: the manual split captured at startup is only
+    /// what the running worker really offloads with.
+    #[test]
+    fn startup_worker_split_matches_only_what_the_running_worker_offloads() {
+        use lucidd::node_config::{ClusterSplitMode, NodeConfig};
+
+        let peer = PeerId::random().to_string();
+        let manual = NodeConfig {
+            cluster_enabled: true,
+            cluster_rpc_peers: vec![peer.clone()],
+            cluster_tensor_split: Some("30,70".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            manual.cluster_split_mode(),
+            ClusterSplitMode::Manual("30,70".to_string())
+        );
+        let default_offload = NodeConfig {
+            cluster_enabled: true,
+            cluster_rpc_peers: vec![peer.clone()],
+            cluster_auto_split: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            default_offload.cluster_split_mode(),
+            ClusterSplitMode::Default
+        );
+        let auto = NodeConfig {
+            cluster_enabled: true,
+            cluster_rpc_peers: vec![peer.clone()],
+            cluster_auto_split: true,
+            ..Default::default()
+        };
+        let cluster_off = NodeConfig {
+            cluster_enabled: false,
+            cluster_rpc_peers: vec![peer.clone()],
+            cluster_tensor_split: Some("30,70".to_string()),
+            ..Default::default()
+        };
+        let no_helper = NodeConfig {
+            cluster_enabled: true,
+            cluster_tensor_split: Some("30,70".to_string()),
+            ..Default::default()
+        };
+        let plain = NodeConfig::default();
+
+        // Explicit CLI flags (the CLI case).
+        assert!(startup_worker_split(true, &plain, true));
+        // Worker started with the saved manual split.
+        assert!(startup_worker_split(false, &manual, true));
+        // Item 6: `Default` split mode with saved helpers. The worker is built
+        // with a static `rpc_peer_offload` over those helpers and no quorum,
+        // so it really offloads over `--rpc` (and refuses the load unless
+        // every peer is enrolled and attaches). Upstream runs models there;
+        // keep them runnable.
+        assert!(startup_worker_split(false, &default_offload, true));
+        let cli = Cli::try_parse_from(["lucidd"]).unwrap();
+        let (peers, split) =
+            resolve_effective_rpc_offload(&cli, &default_offload, Some(WorkerChoice::LlamaCpp))
+                .unwrap();
+        assert_eq!(peers.len(), 1, "the worker is built with RPC helpers");
+        assert!(split.is_none());
+        // Auto planning is governed by the quorum engine, not a manual split.
+        assert!(!startup_worker_split(false, &auto, true));
+        // Leftover split with the cluster off / no helper offloads nothing.
+        assert!(!startup_worker_split(false, &cluster_off, true));
+        assert!(!startup_worker_split(false, &no_helper, true));
+        // No llama-cpp worker -> no split.
+        assert!(!startup_worker_split(false, &manual, false));
     }
 }

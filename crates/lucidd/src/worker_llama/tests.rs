@@ -4,6 +4,19 @@ use super::*;
 use phase_manifest::ManifestBuilder;
 use phase_protocol::{ChatMessage, ChatRole, SignedReceipt};
 
+/// A DHT that stores nothing: enough for a registry used only for fit facts.
+struct NullDht;
+
+#[async_trait::async_trait]
+impl crate::registry::DhtTransport for NullDht {
+    async fn put_record(&self, _key: Vec<u8>, _value: Vec<u8>) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn get_record(&self, _key: Vec<u8>) -> anyhow::Result<Vec<Vec<u8>>> {
+        Ok(Vec::new())
+    }
+}
+
 /// A `LoadedModel` handle with no real child behind it. The kill switch and
 /// stop signal are inert unless a test drives them explicitly.
 fn test_loaded_model(port: u16, supervisor: tokio::task::JoinHandle<()>) -> Arc<LoadedModel> {
@@ -2692,6 +2705,183 @@ async fn slice_planned_loads_follow_the_active_plan_and_retire_stale_instances()
     assert!(!worker.inner.loaded_models.contains_key(&other));
     assert!(worker.inner.loaded_models.contains_key(cid));
     assert!(worker.inner.loaded_models.contains_key(&embedding));
+}
+
+/// Round 3 item 1: a NotEligible model with a Ready helper plan runs ONLY as
+/// that plan. The chat load passes the choke point into the plan; the same
+/// model's embedding load would clear the RPC split and run whole-model local,
+/// so it is refused with the capacity reason before any spawn.
+#[tokio::test]
+async fn withheld_model_with_ready_helper_plan_runs_chat_as_plan_and_refuses_embeddings() {
+    use crate::cluster::quorum::test_support::cluster;
+
+    const REASON: &str = "it needs about 20 GiB but this computer is short by 10 GiB";
+    let cid = "6363636363636363636363636363636363636363636363636363636363636363";
+    let cluster = cluster(cid, 3, &[4, 4]);
+    cluster.poll().await;
+    cluster.poll().await;
+    assert!(matches!(
+        cluster.handle.route_quorum(cid),
+        crate::cluster::quorum::RouteQuorum::Ready {
+            uses_helpers: true,
+            ..
+        }
+    ));
+    let model_cid = crate::registry::ModelCid::from_hex(cid).unwrap();
+    let registry = Arc::new(crate::registry::ModelRegistry::new(
+        NodeIdentity::generate(),
+        Arc::new(NullDht),
+    ));
+    registry
+        .advertise_loaded(crate::ModelCapabilities::now(
+            "gemma4-26b",
+            model_cid,
+            "Q4_K_M",
+            8192,
+            1,
+            "llama.cpp",
+        ))
+        .await
+        .unwrap();
+    registry
+        .set_local_exec(
+            model_cid,
+            crate::registry::LocalExec::NotEligible {
+                reason: REASON.to_string(),
+            },
+        )
+        .await;
+    let gate = Arc::new(crate::registry::LocalRunGate::new(
+        registry,
+        Some(cluster.handle.clone()),
+        false,
+    ));
+    let discovery = Arc::new(
+        phase_net::Discovery::new(phase_net::DiscoveryConfig {
+            identity: Some(NodeIdentity::generate()),
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+    let offload = rpc_peers::RpcPeerOffload::new(
+        discovery,
+        cluster.helpers.clone(),
+        rpc_peers::RpcPeerTunnelConfig::default(),
+    )
+    .unwrap();
+    let model_dir = tempfile::tempdir().unwrap();
+    std::fs::write(model_dir.path().join(format!("{cid}.gguf")), b"GGUF").unwrap();
+    let worker = LlamaCppWorker::new(
+        NodeIdentity::generate(),
+        LlamaCppConfig {
+            server_binary_path: model_dir.path().join("missing-llama-server"),
+            model_dir: model_dir.path().to_path_buf(),
+            rpc_peer_offload: Some(offload),
+            rpc_cluster_gate: Some(RpcClusterGate::new(|| true)),
+            cluster_quorum: Some(cluster.handle.clone()),
+            local_run_gate: Some(gate),
+            ..LlamaCppConfig::default()
+        },
+    );
+
+    // Chat runs as the Ready plan: it binds the plan's helpers and reaches
+    // the spawn (which fails only because the test has no server binary).
+    let chat_error = match worker.ensure_loaded(cid, false, false).await {
+        Err(error) => error.to_string(),
+        Ok(_) => panic!("no server binary is present"),
+    };
+    assert!(
+        !chat_error.contains(crate::registry::LOCAL_RUN_REFUSAL_MARKER),
+        "a chat load must pass as the Ready plan: {chat_error}"
+    );
+    assert!(
+        chat_error.contains("spawn llama-server"),
+        "expected the Ready plan path to reach the spawn, got: {chat_error}"
+    );
+
+    // The embedding load cannot run as that plan: refused with the fit reason.
+    let embedding_error = match worker.ensure_loaded(cid, true, false).await {
+        Err(error) => error.to_string(),
+        Ok(_) => panic!("embeddings must be refused for a helper-backed plan"),
+    };
+    assert!(
+        embedding_error.contains(crate::registry::LOCAL_RUN_REFUSAL_MARKER),
+        "{embedding_error}"
+    );
+    assert!(
+        embedding_error.contains("short by 10 GiB"),
+        "{embedding_error}"
+    );
+    assert!(worker.inner.ports_in_use.lock().unwrap().is_empty());
+    assert!(worker.inner.loaded_models.is_empty());
+}
+
+/// Round 3 item 4: when a slice plan drops between routing and load, a
+/// configured gate must not hide the retryable quorum refusal or skip
+/// retiring the stale instance of the plan that is no longer ready.
+#[tokio::test]
+async fn gate_denial_keeps_a_dropped_plan_retryable_refusal_and_retires_its_stale_instance() {
+    use crate::cluster::quorum::test_support::{cluster, Behavior};
+    use crate::cluster::quorum::{SpawnPlan, QUORUM_REFUSAL_PREFIX};
+
+    let cid = "6464646464646464646464646464646464646464646464646464646464646464";
+    let cluster = cluster(cid, 3, &[4, 4]);
+    cluster.poll().await;
+    cluster.poll().await;
+    let SpawnPlan::Ready(plan) = cluster.handle.spawn_plan(cid) else {
+        panic!("ready plan expected");
+    };
+    let model_cid = crate::registry::ModelCid::from_hex(cid).unwrap();
+    let registry = Arc::new(crate::registry::ModelRegistry::new(
+        NodeIdentity::generate(),
+        Arc::new(NullDht),
+    ));
+    registry
+        .set_local_exec(
+            model_cid,
+            crate::registry::LocalExec::NotEligible {
+                reason: "it needs about 20 GiB but this computer is short by 10 GiB".to_string(),
+            },
+        )
+        .await;
+    let gate = Arc::new(crate::registry::LocalRunGate::registry_only(registry));
+    let model_dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(model_dir.path()).unwrap();
+    let worker = LlamaCppWorker::new(
+        NodeIdentity::generate(),
+        LlamaCppConfig {
+            model_dir: model_dir.path().to_path_buf(),
+            cluster_quorum: Some(cluster.handle.clone()),
+            local_run_gate: Some(gate),
+            ..LlamaCppConfig::default()
+        },
+    );
+    let mut stale = Arc::into_inner(test_loaded_model(1, tokio::spawn(async {}))).unwrap();
+    stale.plan_fingerprint = Some(plan.fingerprint());
+    worker
+        .inner
+        .loaded_models
+        .insert(cid.to_string(), Arc::new(stale));
+
+    // The plan drops after routing saw it.
+    cluster.transport.set(cluster.helpers[0], Behavior::Refuse);
+    cluster.poll().await;
+    assert!(matches!(
+        cluster.handle.spawn_plan(cid),
+        SpawnPlan::NotReady(_)
+    ));
+
+    let Err(WorkerError::Other(reason)) = worker.ensure_loaded(cid, false, false).await else {
+        panic!("a dropped plan must refuse the load");
+    };
+    assert!(
+        reason.starts_with(QUORUM_REFUSAL_PREFIX),
+        "a dropped plan keeps the retryable quorum refusal, got: {reason}"
+    );
+    assert!(
+        !worker.inner.loaded_models.contains_key(cid),
+        "the stale instance of the dropped plan must still be retired"
+    );
 }
 
 #[tokio::test]

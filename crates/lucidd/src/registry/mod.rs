@@ -1434,6 +1434,14 @@ fn estimate_public_model_gpu_bytes(caps: &ModelCapabilities) -> Option<u64> {
 pub enum LocalExec {
     /// The model fits this computer and may run locally.
     Eligible,
+    /// The model does not fit this computer alone, but the running worker has
+    /// an RPC / tensor split captured at startup that offloads it across
+    /// helpers. It is advertised and may run through that split; a load that
+    /// cannot use the split (embeddings) is refused with `fit_reason`.
+    EligibleByManualSplit {
+        /// Plain-language explanation of the local shortfall.
+        fit_reason: String,
+    },
     /// The model does not fit this computer alone. It stays registered in
     /// `loaded`; the router never picks `RouteVia::Local` for it unless the
     /// quorum engine has a plan or a manual split is configured.
@@ -1448,7 +1456,7 @@ pub enum LocalExec {
 
 impl LocalExec {
     pub fn is_eligible(&self) -> bool {
-        matches!(self, Self::Eligible)
+        matches!(self, Self::Eligible | Self::EligibleByManualSplit { .. })
     }
 
     pub fn is_pending(&self) -> bool {
@@ -1457,18 +1465,75 @@ impl LocalExec {
 
     pub fn reason(&self) -> Option<&str> {
         match self {
+            Self::Eligible | Self::EligibleByManualSplit { .. } => None,
+            Self::NotEligible { reason } => Some(reason),
+            Self::Pending => Some("the local-model fit check is still running"),
+        }
+    }
+
+    /// The plain-language capacity shortfall for this model, when one was
+    /// recorded (also for a manual-split-eligible model).
+    pub fn fit_reason(&self) -> Option<&str> {
+        match self {
             Self::Eligible => None,
+            Self::EligibleByManualSplit { fit_reason } => Some(fit_reason),
             Self::NotEligible { reason } => Some(reason),
             Self::Pending => Some("the local-model fit check is still running"),
         }
     }
 }
 
+/// How the running worker can actually execute a model this permit covers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocalRunBasis {
+    /// The model fits this computer on its own.
+    Fits,
+    /// The running worker has a static RPC / tensor split captured at startup
+    /// (explicit manual split, or saved static RPC helpers in `Default` split
+    /// mode) that offloads the model across helpers.
+    ManualSplit,
+    /// The quorum engine has a `Ready` plan; `uses_helpers` says whether the
+    /// plan offloads layers or runs wholly on this machine.
+    ReadyPlan { uses_helpers: bool },
+}
+
+/// The execution flavour a caller is about to load.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocalRunLoad {
+    /// Chat, vision, activation and keep-warm loads: run through the worker's
+    /// Ready plan or static RPC split when one applies.
+    Generation,
+    /// Embedding instances run the whole model on this machine alone under
+    /// slice planning (they never use planning helpers).
+    Embeddings,
+}
+
+impl LocalRunBasis {
+    /// Whether a load of this flavour actually runs as the basis that
+    /// justified the permit. A whole-model-local embeddings load is allowed
+    /// only when the model fits or the Ready plan keeps everything local.
+    pub fn allows(self, load: LocalRunLoad) -> bool {
+        match load {
+            LocalRunLoad::Generation => true,
+            LocalRunLoad::Embeddings => matches!(
+                self,
+                Self::Fits
+                    | Self::ReadyPlan {
+                        uses_helpers: false
+                    }
+            ),
+        }
+    }
+}
+
 /// Answer from the single local-run choke point: may THIS computer load and
-/// run the model with content CID `cid` right now?
+/// run the model with content CID `cid` right now, and on what basis?
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LocalRunPermit {
-    Permitted,
+    Permitted {
+        /// How the model may run; the load must actually run this way.
+        basis: LocalRunBasis,
+    },
     Denied {
         /// Plain-language reason the model may not run here now.
         reason: String,
@@ -1477,42 +1542,56 @@ pub enum LocalRunPermit {
 
 impl LocalRunPermit {
     pub fn is_permitted(&self) -> bool {
-        matches!(self, Self::Permitted)
+        matches!(self, Self::Permitted { .. })
     }
 
     pub fn denial_reason(&self) -> Option<&str> {
         match self {
-            Self::Permitted => None,
+            Self::Permitted { .. } => None,
             Self::Denied { reason } => Some(reason),
         }
     }
+
+    pub fn basis(&self) -> Option<LocalRunBasis> {
+        match self {
+            Self::Permitted { basis } => Some(*basis),
+            Self::Denied { .. } => None,
+        }
+    }
 }
+
+/// Marker included in every worker refusal produced by the local-run choke
+/// point, so the router maps it to a refusal (503) rather than a worker
+/// failure (500).
+pub const LOCAL_RUN_REFUSAL_MARKER: &str = "cannot run on this computer";
 
 /// The one choke point every path that can start a local inference worker for
 /// a model must call. It answers:
 ///
 /// - the per-CID fit fact is `Eligible`, or
-/// - the operator configured a real manual RPC / tensor split (CLI flags
-///   given explicitly, or `cluster_enabled` + helper peers + a manual
-///   `cluster_tensor_split` in the live node config), or
+/// - the running worker has a real RPC / tensor split captured at startup
+///   (explicit CLI flags, or `cluster_enabled` + helper peers + a saved
+///   manual / static split), or
 /// - the quorum engine has a `Ready` plan for this CID.
 ///
 /// `NotEligible` and `Pending` are denied otherwise, with a plain-language
-/// reason (never "not loaded").
+/// reason (never "not loaded"). A permit carries the basis, and a load that
+/// does not run as that basis is denied with the model's fit reason.
 #[derive(Clone)]
 pub struct LocalRunGate {
     registry: Arc<ModelRegistry>,
     cluster_quorum: Option<crate::cluster::quorum::QuorumHandle>,
-    node_config: Option<Arc<crate::node_config::NodeConfigStore>>,
-    cli_manual_split: bool,
+    /// Whether the running worker actually has a static manual RPC / tensor
+    /// split, captured at startup from the values the worker was built with.
+    /// A split saved in the live config does nothing until restart.
+    manual_split: bool,
 }
 
 impl std::fmt::Debug for LocalRunGate {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LocalRunGate")
-            .field("cli_manual_split", &self.cli_manual_split)
+            .field("manual_split", &self.manual_split)
             .field("has_cluster_quorum", &self.cluster_quorum.is_some())
-            .field("has_node_config", &self.node_config.is_some())
             .finish()
     }
 }
@@ -1521,95 +1600,141 @@ impl LocalRunGate {
     pub fn new(
         registry: Arc<ModelRegistry>,
         cluster_quorum: Option<crate::cluster::quorum::QuorumHandle>,
-        node_config: Option<Arc<crate::node_config::NodeConfigStore>>,
-        cli_manual_split: bool,
+        manual_split: bool,
     ) -> Self {
         Self {
             registry,
             cluster_quorum,
-            node_config,
-            cli_manual_split,
+            manual_split,
         }
     }
 
-    /// Fail-closed gate with only the registry fit fact (no quorum, no live
-    /// config, no CLI manual split). `NotEligible` and `Pending` are denied.
+    /// Fail-closed gate with only the registry fit fact (no quorum, no
+    /// manual split). `NotEligible` and `Pending` are denied.
     pub fn registry_only(registry: Arc<ModelRegistry>) -> Self {
-        Self::new(registry, None, None, false)
+        Self::new(registry, None, false)
     }
 
-    pub fn cli_manual_split(&self) -> bool {
-        self.cli_manual_split
-    }
-
-    /// Whether a real manual split is configured right now.
+    /// Whether the running worker has a real manual RPC / tensor split.
     pub fn manual_split_configured(&self) -> bool {
-        self.cli_manual_split
-            || self
-                .node_config
-                .as_ref()
-                .is_some_and(|store| store.snapshot().manual_rpc_split_configured())
+        self.manual_split
     }
 
+    /// Permit a generation load (chat, vision, activation, keep-warm).
     pub async fn permit(&self, cid: &ModelCid) -> LocalRunPermit {
+        self.permit_for(cid, LocalRunLoad::Generation).await
+    }
+
+    /// Permit a load of flavour `load`.
+    pub async fn permit_for(&self, cid: &ModelCid, load: LocalRunLoad) -> LocalRunPermit {
         local_run_permit(
             &self.registry,
             self.cluster_quorum.as_ref(),
-            self.manual_split_configured(),
+            self.manual_split,
             cid,
+            load,
         )
         .await
     }
 
     pub async fn permit_hex(&self, cid_hex: &str) -> LocalRunPermit {
+        self.permit_hex_for(cid_hex, LocalRunLoad::Generation).await
+    }
+
+    pub async fn permit_hex_for(&self, cid_hex: &str, load: LocalRunLoad) -> LocalRunPermit {
         match ModelCid::from_hex(cid_hex) {
-            Ok(cid) => self.permit(&cid).await,
+            Ok(cid) => self.permit_for(&cid, load).await,
             Err(error) => LocalRunPermit::Denied {
                 reason: format!("invalid model CID '{cid_hex}': {error}"),
             },
         }
     }
 
-    /// Resolve an alias or CID to a local model CID, then ask [`Self::permit`].
-    /// An unknown local model is denied.
+    /// Resolve an alias or CID to a local model CID, then ask
+    /// [`Self::permit`] for a generation load. An unknown local model is
+    /// denied.
     pub async fn permit_model(&self, model_id: &str) -> LocalRunPermit {
+        self.permit_model_for(model_id, LocalRunLoad::Generation)
+            .await
+    }
+
+    /// Resolve an alias or CID to a local model CID, then ask for `load`.
+    pub async fn permit_model_for(&self, model_id: &str, load: LocalRunLoad) -> LocalRunPermit {
         if let Ok(cid) = ModelCid::from_hex(model_id) {
-            return self.permit(&cid).await;
+            return self.permit_for(&cid, load).await;
         }
         match self.registry.local_model_cid(model_id).await {
-            Some(cid) => self.permit(&cid).await,
+            Some(cid) => self.permit_for(&cid, load).await,
             None => LocalRunPermit::Denied {
                 reason: format!("model '{model_id}' is not a known local model"),
             },
         }
     }
+
+    /// The plain-language capacity shortfall recorded for `model_id`
+    /// (including a manual-split-eligible model), for a refusal message.
+    pub async fn fit_refusal_reason(&self, model_id: &str) -> String {
+        let cid = match ModelCid::from_hex(model_id) {
+            Ok(cid) => Some(cid),
+            Err(_) => self.registry.local_model_cid(model_id).await,
+        };
+        match cid {
+            Some(cid) => self
+                .registry
+                .local_exec(&cid)
+                .await
+                .fit_reason()
+                .unwrap_or("it does not fit this computer")
+                .to_string(),
+            None => "it does not fit this computer".to_string(),
+        }
+    }
 }
 
 /// The choke point function shared by [`LocalRunGate`], the router and the
-/// worker.
+/// worker. `manual_split` is the running worker's startup-captured split.
 pub async fn local_run_permit(
     registry: &ModelRegistry,
     cluster_quorum: Option<&crate::cluster::quorum::QuorumHandle>,
     manual_split: bool,
     cid: &ModelCid,
+    load: LocalRunLoad,
 ) -> LocalRunPermit {
     let exec = registry.local_exec(cid).await;
-    if exec.is_eligible() || manual_split {
-        return LocalRunPermit::Permitted;
-    }
-    if let Some(quorum) = cluster_quorum {
-        if matches!(
-            quorum.route_quorum(&cid.to_hex()),
-            crate::cluster::quorum::RouteQuorum::Ready { .. }
-        ) {
-            return LocalRunPermit::Permitted;
+    let fit_reason = |fallback: &str| exec.fit_reason().unwrap_or(fallback).to_string();
+    let basis = match &exec {
+        LocalExec::Eligible => Some(LocalRunBasis::Fits),
+        // Split-eligible only when the running worker really has that split.
+        LocalExec::EligibleByManualSplit { .. } => {
+            manual_split.then_some(LocalRunBasis::ManualSplit)
         }
+        LocalExec::NotEligible { .. } | LocalExec::Pending => {
+            if manual_split {
+                Some(LocalRunBasis::ManualSplit)
+            } else if let Some(quorum) = cluster_quorum {
+                match quorum.route_quorum(&cid.to_hex()) {
+                    crate::cluster::quorum::RouteQuorum::Ready { uses_helpers, .. } => {
+                        Some(LocalRunBasis::ReadyPlan { uses_helpers })
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        }
+    };
+    let Some(basis) = basis else {
+        return LocalRunPermit::Denied {
+            reason: fit_reason("it does not fit this computer"),
+        };
+    };
+    if basis.allows(load) {
+        return LocalRunPermit::Permitted { basis };
     }
     LocalRunPermit::Denied {
-        reason: exec
-            .reason()
-            .unwrap_or("it does not fit this computer")
-            .to_string(),
+        reason: fit_reason(
+            "it does not fit this computer alone and this load cannot use the split",
+        ),
     }
 }
 
@@ -1646,6 +1771,13 @@ pub struct ModelRegistry {
     /// cannot clear a quorum-forced advertisement. Only the quorum's own
     /// withdrawal or a real withdraw/purge removes the entry.
     forced_advertisements: Arc<Mutex<HashSet<ModelCid>>>,
+
+    /// CIDs whose network advertisement the quorum engine deliberately paused
+    /// (`set_network_advertisement(cid, false)`), the mirror of
+    /// `forced_advertisements`. A non-forced reconcile / re-activation /
+    /// providing toggle never re-advertises a paused CID; only the quorum's
+    /// own resume or a real withdraw/purge clears the entry.
+    quorum_paused_advertisements: Arc<Mutex<HashSet<ModelCid>>>,
 
     /// Serializes alias conflict checks with installed-catalog insertion so
     /// concurrent pulls cannot both pass the check and race to rebind a name.
@@ -2607,6 +2739,7 @@ impl ModelRegistry {
             installed: Arc::new(RwLock::new(HashMap::new())),
             local_exec: Arc::new(RwLock::new(HashMap::new())),
             forced_advertisements: Arc::new(Mutex::new(HashSet::new())),
+            quorum_paused_advertisements: Arc::new(Mutex::new(HashSet::new())),
             install_registration: Arc::new(Mutex::new(())),
             refresh_tasks: Arc::new(Mutex::new(HashMap::new())),
             alias_refresh_tasks: Arc::new(Mutex::new(HashMap::new())),
@@ -2698,6 +2831,7 @@ impl ModelRegistry {
             installed: Arc::new(RwLock::new(HashMap::new())),
             local_exec: Arc::new(RwLock::new(HashMap::new())),
             forced_advertisements: Arc::new(Mutex::new(HashSet::new())),
+            quorum_paused_advertisements: Arc::new(Mutex::new(HashSet::new())),
             install_registration: Arc::new(Mutex::new(())),
             refresh_tasks: Arc::new(Mutex::new(HashMap::new())),
             alias_refresh_tasks: Arc::new(Mutex::new(HashMap::new())),
@@ -3002,7 +3136,12 @@ impl ModelRegistry {
             self.forced_advertisements.lock().await.insert(cid);
         }
         let forced = self.forced_advertisements.lock().await.contains(&cid);
-        let eligible = forced || self.local_exec(&cid).await.is_eligible();
+        let quorum_paused = self
+            .quorum_paused_advertisements
+            .lock()
+            .await
+            .contains(&cid);
+        let eligible = forced || (!quorum_paused && self.local_exec(&cid).await.is_eligible());
 
         if !eligible || !self.is_model_dht_publishable(&caps.model_id) {
             {
@@ -3110,7 +3249,12 @@ impl ModelRegistry {
     ) -> Result<()> {
         if advertised {
             // Remember the quorum's forced choice even while DHT publication
-            // is off, so toggling providing back on re-publishes it.
+            // is off, so toggling providing back on re-publishes it. The
+            // quorum's own resume is also what clears a pause.
+            self.quorum_paused_advertisements
+                .lock()
+                .await
+                .remove(model_cid);
             self.forced_advertisements.lock().await.insert(*model_cid);
             if !self.dht_publish_enabled() {
                 return Ok(());
@@ -3131,6 +3275,10 @@ impl ModelRegistry {
             }
         } else {
             self.forced_advertisements.lock().await.remove(model_cid);
+            self.quorum_paused_advertisements
+                .lock()
+                .await
+                .insert(*model_cid);
             self.stop_model_advertisement(model_cid).await;
             Ok(())
         }
@@ -3160,6 +3308,10 @@ impl ModelRegistry {
             .values()
             .any(|installed| installed.model_cid == *model_cid);
         self.forced_advertisements.lock().await.remove(model_cid);
+        self.quorum_paused_advertisements
+            .lock()
+            .await
+            .remove(model_cid);
         if !still_installed {
             self.local_exec.write().await.remove(model_cid);
         }
@@ -3249,6 +3401,18 @@ impl ModelRegistry {
     /// advertised) is advertised if it was not yet; a withheld model's
     /// single-machine advertisement is stopped unless the quorum forced it.
     pub async fn reconcile_local_exec_advertisement(&self, model_cid: &ModelCid) {
+        // A quorum pause deliberately withholds this model even when it fits:
+        // reconcile must never undo it. Only the quorum's resume (which clears
+        // the pause and forces the advertisement) or withdraw/purge clears it.
+        if self
+            .quorum_paused_advertisements
+            .lock()
+            .await
+            .contains(model_cid)
+        {
+            self.stop_model_advertisement(model_cid).await;
+            return;
+        }
         let forced = self.forced_advertisements.lock().await.contains(model_cid);
         let eligible = self.local_exec(model_cid).await.is_eligible();
         if eligible || forced {
@@ -4081,6 +4245,7 @@ impl ModelRegistry {
             if !still_installed && !still_loaded {
                 self.local_exec.write().await.remove(&cid);
                 self.forced_advertisements.lock().await.remove(&cid);
+                self.quorum_paused_advertisements.lock().await.remove(&cid);
             }
         }
         Ok(removed)

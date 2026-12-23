@@ -728,9 +728,10 @@ pub struct StarterContext {
     pub content_plane: Option<Arc<ContentPlane>>,
     /// A live llama.cpp worker serves imported GGUFs without a restart.
     pub local_llama_worker: bool,
-    /// True only when the operator passed an explicit manual RPC / tensor
-    /// split CLI flag (same fact the router and worker gate use).
-    pub cli_manual_split: bool,
+    /// True only when the running worker actually has a static manual RPC /
+    /// tensor split captured at startup (explicit CLI flags, or saved
+    /// cluster + helper + manual split when the worker started).
+    pub manual_split_applied: bool,
 }
 
 pub struct StarterModels {
@@ -744,20 +745,15 @@ pub struct StarterModels {
 
 /// Local execution eligibility for a downloaded starter model: the same
 /// `recommended_max_model_bytes` rule as `recommend()`, using the device
-/// capacity the download was started with. A real operator manual split
-/// (explicit CLI flags, or the live config's cluster + helper + manual
-/// `cluster_tensor_split`) makes the model eligible, matching every other
-/// local-run path.
+/// capacity the download was started with. `manual_split_applied` is the
+/// split the running worker actually has (captured at startup); a split saved
+/// in the live config does nothing here until restart.
 fn starter_local_exec(
     capacity: DeviceCapacity,
     spec: &StarterModelSpec,
-    node_cfg: &crate::node_config::NodeConfig,
-    cli_manual_split: bool,
+    manual_split_applied: bool,
 ) -> crate::registry::LocalExec {
     use crate::registry::LocalExec;
-    if cli_manual_split || node_cfg.manual_rpc_split_configured() {
-        return LocalExec::Eligible;
-    }
     let capacity_bytes = capacity.local_model_bytes;
     if capacity_bytes > 0 && spec.model.size_bytes <= capacity_bytes {
         return LocalExec::Eligible;
@@ -777,6 +773,9 @@ fn starter_local_exec(
             .max(1);
         format!("it needs about {needed} GiB but this computer is short by {shortfall} GiB")
     };
+    if manual_split_applied {
+        return LocalExec::EligibleByManualSplit { fit_reason: reason };
+    }
     LocalExec::NotEligible { reason }
 }
 
@@ -1309,12 +1308,7 @@ impl StarterModels {
             .as_ref()
             .and_then(|plane| plane.local_context_length())
             .unwrap_or(STARTER_CONTEXT_LENGTH);
-        let exec = starter_local_exec(
-            capacity,
-            spec,
-            &self.ctx.node_config.snapshot(),
-            self.ctx.cli_manual_split,
-        );
+        let exec = starter_local_exec(capacity, spec, self.ctx.manual_split_applied);
         let imported = self
             .ctx
             .registry
@@ -1849,6 +1843,10 @@ mod tests {
     }
 
     fn harness(local_llama_worker: bool) -> Harness {
+        harness_with_manual_split(local_llama_worker, false)
+    }
+
+    fn harness_with_manual_split(local_llama_worker: bool, manual_split_applied: bool) -> Harness {
         let temp = tempfile::tempdir().unwrap();
         let artifacts = temp.path().join("artifacts");
         let verified = artifacts.join("verified-models");
@@ -1865,7 +1863,7 @@ mod tests {
             verified_model_dir: verified.clone(),
             content_plane: None,
             local_llama_worker,
-            cli_manual_split: false,
+            manual_split_applied,
         }));
         Harness {
             _temp: temp,
@@ -2412,21 +2410,16 @@ mod tests {
 
     /// The fit predicate used by local model eligibility. Proof version calls
     /// the old `local_model_offer`; the fixed version calls `local_model_exec`.
-    fn fits(
-        hardware: &crate::runtime_manager::HardwareCapability,
-        cfg: &crate::node_config::NodeConfig,
-        size_bytes: u64,
-    ) -> bool {
-        crate::ollama::local_model_exec(hardware, cfg, false, size_bytes).is_eligible()
+    fn fits(hardware: &crate::runtime_manager::HardwareCapability, size_bytes: u64) -> bool {
+        crate::ollama::local_model_exec(hardware, false, size_bytes).is_eligible()
     }
 
     fn fits_with_manual_split(
         hardware: &crate::runtime_manager::HardwareCapability,
-        cfg: &crate::node_config::NodeConfig,
-        cli_manual_split: bool,
+        manual_split_applied: bool,
         size_bytes: u64,
     ) -> bool {
-        crate::ollama::local_model_exec(hardware, cfg, cli_manual_split, size_bytes).is_eligible()
+        crate::ollama::local_model_exec(hardware, manual_split_applied, size_bytes).is_eligible()
     }
 
     fn profile_hardware(
@@ -2495,7 +2488,6 @@ mod tests {
             ),
             ("16 GB CPU", profile_hardware("cpu", 16 * GB, None)),
         ];
-        let cfg = crate::node_config::NodeConfig::default();
         for (label, hardware) in profiles {
             let capacity = DeviceCapacity {
                 local_model_bytes: hardware.recommended_max_model_bytes,
@@ -2504,7 +2496,7 @@ mod tests {
             };
             let pick = recommend(capacity);
             assert!(
-                fits(&hardware, &cfg, pick.model.size_bytes),
+                fits(&hardware, pick.model.size_bytes),
                 "{label}: recommended starter {} ({:.2} GiB, {:.2} GiB usable) must be eligible",
                 pick.id,
                 pick.model.size_bytes as f64 / (1u64 << 30) as f64,
@@ -2519,35 +2511,40 @@ mod tests {
     fn owner_helper_budget_does_not_cap_own_local_models() {
         const GB: u64 = 1_000_000_000;
         let hardware = profile_hardware("metal", 64 * GB, None);
-        let cfg = crate::node_config::NodeConfig {
-            cluster_enabled: true,
-            cluster_helper_budget_bytes: Some(4 * (1u64 << 30)),
-            ..Default::default()
-        };
         let gemma = starter_spec("gemma-3-4b-it").unwrap();
         assert!(
-            fits(&hardware, &cfg, gemma.model.size_bytes),
+            fits(&hardware, gemma.model.size_bytes),
             "a 64 GB Mac lending 4 GiB must still run its own 2.3 GiB model"
         );
     }
 
-    /// A manual RPC / tensor split is the operator's decision and makes an
-    /// oversized model eligible, whether from CLI flags or the live config.
+    /// The manual RPC / tensor split the RUNNING worker actually has
+    /// (captured at startup) makes an oversized model eligible. Auto planning
+    /// and config residue are not a manual split.
     #[test]
     fn manual_split_makes_an_oversized_model_eligible() {
         const GB: u64 = 1_000_000_000;
         let hardware = profile_hardware("cuda", 32 * GB, Some(16 * GB));
-        let cfg = crate::node_config::NodeConfig::default();
         let big = 20 * (1u64 << 30);
-        assert!(!fits(&hardware, &cfg, big));
-        assert!(fits_with_manual_split(&hardware, &cfg, true, big));
+        assert!(!fits(&hardware, big));
+        assert!(fits_with_manual_split(&hardware, true, big));
+        // A model that fits stays plain Eligible, not manual-split-only.
+        let small = 4 * (1u64 << 30);
+        assert_eq!(
+            crate::ollama::local_model_exec(&hardware, true, small),
+            crate::registry::LocalExec::Eligible
+        );
+        // Only a startup config the worker really offloads with is manual;
+        // the live config check itself (cluster on + helper + manual split) is
+        // covered here, and `startup_worker_split` in main applies it once at
+        // startup.
         let manual_cfg = crate::node_config::NodeConfig {
             cluster_enabled: true,
             cluster_rpc_peers: vec![phase_net::PeerId::random().to_string()],
             cluster_tensor_split: Some("30,70".to_string()),
             ..Default::default()
         };
-        assert!(fits_with_manual_split(&hardware, &manual_cfg, false, big));
+        assert!(manual_cfg.manual_rpc_split_configured());
         // Leftover split with the cluster off or no helper is not manual.
         let leftover_off = crate::node_config::NodeConfig {
             cluster_enabled: false,
@@ -2555,29 +2552,47 @@ mod tests {
             cluster_tensor_split: Some("30,70".to_string()),
             ..Default::default()
         };
-        assert!(!fits_with_manual_split(
-            &hardware,
-            &leftover_off,
-            false,
-            big
-        ));
+        assert!(!leftover_off.manual_rpc_split_configured());
         let leftover_no_helper = crate::node_config::NodeConfig {
             cluster_enabled: true,
             cluster_tensor_split: Some("30,70".to_string()),
             ..Default::default()
         };
-        assert!(!fits_with_manual_split(
-            &hardware,
-            &leftover_no_helper,
-            false,
-            big
-        ));
+        assert!(!leftover_no_helper.manual_rpc_split_configured());
     }
 
-    /// Item 8(c): the starter hot-import path must honor a real manual split.
+    /// Item 8(c) + round 3 item 2: the starter hot-import path honors the
+    /// manual split the RUNNING worker actually has (captured at startup). A
+    /// split saved in the live config changes nothing until restart.
     #[tokio::test]
     async fn starter_hot_import_honors_a_manual_split() {
-        let h = harness(true);
+        // Worker started with the manual split: capacity 0 ("could not be
+        // measured") would normally withhold it, but the running split makes
+        // it eligible.
+        let h = harness_with_manual_split(true, true);
+        let spec = installed_fake(&h, "fake-starter");
+        let dir = h.artifacts.join(STARTER_DIR_NAME).join(spec.id);
+        h.starters
+            .register(spec, &dir, DeviceCapacity::default())
+            .await
+            .unwrap();
+        let cid = spec.model_cid().unwrap();
+        let exec = h.registry.local_exec(&cid).await;
+        assert!(
+            exec.is_eligible(),
+            "starter hot-import must honor the worker's manual split"
+        );
+        assert!(
+            matches!(
+                exec,
+                crate::registry::LocalExec::EligibleByManualSplit { .. }
+            ),
+            "the fact must remember it is eligible only through the split: {exec:?}"
+        );
+
+        // Live config flips to a manual split with a worker started without
+        // one: still NotEligible until restart.
+        let h = harness_with_manual_split(true, false);
         let spec = installed_fake(&h, "fake-starter");
         let dir = h.artifacts.join(STARTER_DIR_NAME).join(spec.id);
         h.node_config
@@ -2588,16 +2603,14 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        // Capacity 0 ("could not be measured") would normally withhold it,
-        // but the operator's manual split makes it eligible.
         h.starters
             .register(spec, &dir, DeviceCapacity::default())
             .await
             .unwrap();
         let cid = spec.model_cid().unwrap();
         assert!(
-            h.registry.local_exec(&cid).await.is_eligible(),
-            "starter hot-import must honor the live manual split"
+            !h.registry.local_exec(&cid).await.is_eligible(),
+            "a split saved in the live config must not open the gate before restart"
         );
 
         // Auto slice planning with saved helpers is not a manual split.
