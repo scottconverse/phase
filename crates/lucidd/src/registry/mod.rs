@@ -2988,7 +2988,8 @@ impl ModelRegistry {
     ///
     /// Pausing stops the refresh task and excludes the model from the next
     /// catalog publication. Existing records lapse within [`ADVERTISEMENT_TTL`].
-    /// Resuming republishes at once, unless the model is over the fit limit.
+    /// Resuming republishes at once, unless publication is off, the model is
+    /// not approved for it, or it is over the fit limit.
     /// Unknown CIDs are ignored.
     pub async fn set_network_advertisement(
         &self,
