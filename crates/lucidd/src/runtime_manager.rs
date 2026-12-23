@@ -4405,9 +4405,8 @@ mod tests {
         let (name, vram, devices, integrated) =
             summarize_windows_display_adapters(&adapters, 128 * GIB).unwrap();
         assert_eq!(name, "AMD Radeon(TM) 8060S Graphics");
-        // An APU shares system RAM: its registry memory size is not a
-        // dedicated VRAM pool, so budgets follow physical RAM instead.
-        assert_eq!(vram, None);
+        // The registry figure is the budget, exactly as upstream does.
+        assert_eq!(vram, Some(96 * 1024 * 1024 * 1024));
         assert_eq!(devices, 1);
         assert!(integrated);
     }
@@ -4468,7 +4467,10 @@ mod tests {
         assert_eq!(name, "AMD Radeon 780M Graphics");
         assert_eq!(vram, None);
         assert_eq!(devices, 1);
-        assert!(integrated);
+        assert!(
+            !integrated,
+            "no registry figure: upstream client-mode budget, not a RAM budget"
+        );
     }
 
     #[test]
@@ -5066,9 +5068,9 @@ mod tests {
                 );
             }
 
-            // The registry fallback path (no llama-server probe) must reach
-            // the same classification and keep its dedicated VRAM bounded by
-            // the adapter's own registry figure.
+            // The registry fallback path (no llama-server probe) uses the
+            // adapter's own registry dedicated figure as the budget, exactly
+            // as upstream does; the integrated flag never raises it.
             if let Some(registry) = case.registry {
                 let (name, registry_vram, devices, registry_integrated) =
                     summarize_windows_display_adapters(&adapters, case.ram).unwrap();
@@ -5079,30 +5081,33 @@ mod tests {
                     "{} (registry path)",
                     case.label
                 );
-                if case.integrated {
-                    assert_eq!(registry_vram, None, "{} (registry path)", case.label);
-                } else {
-                    assert_eq!(
-                        registry_vram,
-                        Some(registry),
-                        "{} (registry path)",
-                        case.label
-                    );
-                    let registry_profile = evaluate_contribution_profile_for(
-                        "vulkan",
-                        false,
-                        case.ram,
-                        registry_vram,
-                        1024 * GIB,
-                    );
-                    assert!(
-                        registry_profile.max_memory_budget_bytes <= registry,
-                        "{} (registry path): max budget {} above registry dedicated {}",
-                        case.label,
-                        registry_profile.max_memory_budget_bytes,
-                        registry
-                    );
-                }
+                assert_eq!(
+                    registry_vram,
+                    Some(registry),
+                    "{} (registry path)",
+                    case.label
+                );
+                let registry_profile = evaluate_contribution_profile_for(
+                    "vulkan",
+                    registry_integrated,
+                    case.ram,
+                    registry_vram,
+                    1024 * GIB,
+                );
+                assert!(
+                    registry_profile.max_memory_budget_bytes <= registry,
+                    "{} (registry path): max budget {} above registry dedicated {}",
+                    case.label,
+                    registry_profile.max_memory_budget_bytes,
+                    registry
+                );
+                assert!(
+                    registry_profile.recommended_memory_budget_bytes <= registry,
+                    "{} (registry path): recommended budget {} above registry dedicated {}",
+                    case.label,
+                    registry_profile.recommended_memory_budget_bytes,
+                    registry
+                );
             }
         }
     }
@@ -5309,72 +5314,113 @@ mod tests {
         assert_eq!(vram, Some(8 * GIB));
         assert_eq!(count, 1);
         assert!(!integrated);
-
-        // Both paths use the same selection rule: the registry path also
-        // prefers the discrete 8 GB RTX over an APU reporting 96 GiB.
-        let registry_adapters = vec![
-            adapter("AMD Radeon(TM) 8060S Graphics", Some(96 * GIB)),
-            adapter("NVIDIA GeForce RTX 4060", Some(8 * GIB)),
-        ];
-        let (name, vram, devices, integrated) =
-            summarize_windows_display_adapters(&registry_adapters, 128 * GIB).unwrap();
-        assert_eq!(name, "NVIDIA GeForce RTX 4060");
-        assert_eq!(vram, Some(8 * GIB));
-        assert_eq!(devices, 2);
-        assert!(!integrated);
-
-        let reversed = vec![
-            adapter("NVIDIA GeForce RTX 4060", Some(8 * GIB)),
-            adapter("AMD Radeon(TM) 8060S Graphics", Some(96 * GIB)),
-        ];
-        let (name, vram, devices, integrated) =
-            summarize_windows_display_adapters(&reversed, 128 * GIB).unwrap();
-        assert_eq!(name, "NVIDIA GeForce RTX 4060");
-        assert_eq!(vram, Some(8 * GIB));
-        assert_eq!(devices, 2);
-        assert!(!integrated);
     }
 
     #[test]
-    fn windows_registry_path_classifies_adapters_without_names() {
-        let cases = [
-            (
-                "AMD Radeon(TM) 8060S Graphics",
-                Some(96 * GIB),
-                128 * GIB,
-                true,
-            ),
-            ("AMD Radeon(TM) Graphics", Some(512 * MIB), 32 * GIB, true),
-            ("AMD Radeon 780M Graphics", Some(512 * MIB), 32 * GIB, true),
-            (
-                "AMD Radeon(TM) RX Vega 11 Graphics",
-                Some(2 * GIB),
-                16 * GIB,
-                true,
-            ),
-            ("Intel(R) Arc(TM) Graphics", Some(16 * GIB), 32 * GIB, true),
-            ("Intel(R) Arc(TM) 140V GPU", Some(16 * GIB), 32 * GIB, true),
-            ("Radeon VII", Some(16 * GIB), 32 * GIB, false),
-            ("AMD Radeon R9 390", Some(8 * GIB), 16 * GIB, false),
-            ("AMD Radeon Pro 5500", Some(8 * GIB), 16 * GIB, false),
-            ("AMD Radeon AI PRO R9700", Some(32 * GIB), 64 * GIB, false),
-            (
-                "NVIDIA GeForce RTX 5070 Ti",
-                Some(0x3faf00000),
-                33_947_557_888,
-                false,
-            ),
-            ("AMD Radeon RX 7900 XTX", Some(24 * GIB), 64 * GIB, false),
-        ];
-        for (name, memory, ram, integrated) in cases {
-            let adapters = vec![adapter(name, memory)];
-            let (selected, vram, devices, saw_integrated) =
-                summarize_windows_display_adapters(&adapters, ram).unwrap();
-            assert_eq!(selected, name, "{name}");
-            assert_eq!(saw_integrated, integrated, "{name}");
-            assert_eq!(devices, 1, "{name}");
-            assert_eq!(vram, if integrated { None } else { memory }, "{name}");
+    fn windows_registry_path_budget_is_the_registry_figure() {
+        struct Case {
+            label: &'static str,
+            name: &'static str,
+            registry: Option<u64>,
+            ram: u64,
+            max_budget: u64,
         }
+        let cases = [
+            Case {
+                label: "Radeon Pro VII 16 GB / 64 GB RAM",
+                name: "AMD Radeon Pro VII",
+                registry: Some(16 * GIB),
+                ram: 64 * GIB,
+                max_budget: 14 * GIB,
+            },
+            Case {
+                label: "Arc A350M 4 GB / 16 GB RAM",
+                name: "Intel(R) Arc(TM) A350M/A370M/A550M/A770M",
+                registry: Some(4 * GIB),
+                ram: 16 * GIB,
+                max_budget: 0,
+            },
+            Case {
+                label: "RX 6800 16 GB / 24 GB RAM",
+                name: "AMD Radeon RX 6800",
+                registry: Some(16 * GIB),
+                ram: 24 * GIB,
+                max_budget: 14 * GIB,
+            },
+            Case {
+                label: "RTX 5090 32 GB / 32 GB RAM",
+                name: "NVIDIA GeForce RTX 5090",
+                registry: Some(32 * GIB),
+                ram: 32 * GIB,
+                max_budget: 28 * GIB,
+            },
+            Case {
+                label: "UHD 630 128 MB / 16 GB RAM",
+                name: "Intel(R) UHD Graphics 630",
+                registry: Some(128 * MIB),
+                ram: 16 * GIB,
+                max_budget: 0,
+            },
+            Case {
+                label: "APU 4 GB carve-out / 32 GB RAM",
+                name: "AMD Radeon(TM) Graphics",
+                registry: Some(4 * GIB),
+                ram: 32 * GIB,
+                max_budget: 0,
+            },
+            Case {
+                label: "adapter with no figure",
+                name: "AMD Radeon(TM) 8060S Graphics",
+                registry: None,
+                ram: 128 * GIB,
+                max_budget: 0,
+            },
+        ];
+        for case in cases {
+            let adapters = vec![adapter(case.name, case.registry)];
+            let (name, vram, devices, integrated) =
+                summarize_windows_display_adapters(&adapters, case.ram).unwrap();
+            assert_eq!(name, case.name, "{}", case.label);
+            assert_eq!(
+                vram, case.registry,
+                "{}: the registry figure is the dedicated VRAM",
+                case.label
+            );
+            assert_eq!(devices, 1, "{}", case.label);
+            let profile = evaluate_contribution_profile_for(
+                "vulkan",
+                integrated,
+                case.ram,
+                vram,
+                1024 * GIB,
+            );
+            assert_eq!(
+                profile.max_memory_budget_bytes, case.max_budget,
+                "{}: budget comes from the registry figure, not RAM",
+                case.label
+            );
+            if let Some(figure) = case.registry {
+                assert!(
+                    profile.max_memory_budget_bytes <= figure,
+                    "{}: budget {} above the registry figure {}",
+                    case.label,
+                    profile.max_memory_budget_bytes,
+                    figure
+                );
+            }
+        }
+
+        // Choosing between adapters: the largest registry figure wins, as
+        // upstream does.
+        let two = vec![
+            adapter("NVIDIA GeForce RTX 4060", Some(8 * GIB)),
+            adapter("AMD Radeon(TM) 8060S Graphics", Some(96 * GIB)),
+        ];
+        let (name, vram, devices, _) =
+            summarize_windows_display_adapters(&two, 128 * GIB).unwrap();
+        assert_eq!(name, "AMD Radeon(TM) 8060S Graphics");
+        assert_eq!(vram, Some(96 * GIB));
+        assert_eq!(devices, 2);
     }
 
     #[test]

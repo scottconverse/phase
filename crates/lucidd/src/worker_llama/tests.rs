@@ -917,13 +917,13 @@ fn spawn_command_passes_pinned_vulkan_device_as_device_argument() {
 }
 
 #[test]
-fn spawn_command_keeps_rpc_devices_in_device_list_for_sharded_split() {
+fn spawn_command_pins_local_device_only_without_rpc_endpoints() {
     let key = LlamaApiKey::generate().expect("key");
     let rpc = vec!["127.0.0.1:50052".to_string(), " [::1]:50053 ".to_string()];
-    // The device argument is the complete list resolved from the binary's
-    // `--rpc ... --list-devices` output (`rpc_pinned_device_list`): every
-    // listed RPC device in listed order, then the pinned local device.
-    let cmd = llama_server_command(
+    // A sharded spawn passes no `--device`: on b13526 an explicit `--device`
+    // replaces the default device set, which is where the RPC devices come
+    // from. The argument vector equals the one built with no pin at all.
+    let pinned = llama_server_command(
         test_llama_binary(),
         Path::new("/models/m.gguf"),
         18080,
@@ -935,28 +935,32 @@ fn spawn_command_keeps_rpc_devices_in_device_list_for_sharded_split() {
         &rpc,
         Some("30,20,50"),
         false,
-        Some("RPC0,RPC1,Vulkan1"),
+        Some("Vulkan1"),
     )
     .expect("command builds");
-    let args = command_args(&cmd);
-    let joined = args.join(" ");
-    // b13526 `--device` replaces the default device set, which is where the
-    // RPC devices come from. A sharded spawn must keep them, helpers first
-    // (matching the tensor-split weights, coordinator last).
+    let pinned_args = command_args(&pinned);
     assert!(
-        joined.contains(
-            "--rpc 127.0.0.1:50052,[::1]:50053 --split-mode layer --tensor-split 30,20,50 --device RPC0,RPC1,Vulkan1"
-        ),
-        "{joined}"
+        !pinned_args.iter().any(|arg| arg == "--device"),
+        "no --device for a spawn with --rpc endpoints: {pinned_args:?}"
     );
-    let rpc_pos = args.iter().position(|arg| arg == "--rpc").unwrap();
-    let device_pos = args.iter().position(|arg| arg == "--device").unwrap();
-    assert!(
-        rpc_pos < device_pos,
-        "--device must follow --rpc so RPC device names are registered: {joined}"
-    );
+    let unpinned = llama_server_command(
+        test_llama_binary(),
+        Path::new("/models/m.gguf"),
+        18080,
+        &key,
+        i32::MAX,
+        2048,
+        &[],
+        false,
+        &rpc,
+        Some("30,20,50"),
+        false,
+        None,
+    )
+    .expect("command builds");
+    assert_eq!(pinned_args, command_args(&unpinned));
 
-    // One helper: one RPC device ahead of the local one.
+    // One helper: still no `--device`.
     let single = llama_server_command(
         test_llama_binary(),
         Path::new("/models/m.gguf"),
@@ -969,39 +973,13 @@ fn spawn_command_keeps_rpc_devices_in_device_list_for_sharded_split() {
         &rpc[..1],
         Some("20,80"),
         false,
-        Some("RPC0,Vulkan1"),
-    )
-    .expect("command builds");
-    assert!(
-        command_args(&single)
-            .join(" ")
-            .contains("--tensor-split 20,80 --device RPC0,Vulkan1"),
-        "{}",
-        command_args(&single).join(" ")
-    );
-
-    // Without a local pin, the default device selection still covers RPC.
-    let unsharded_pin = llama_server_command(
-        test_llama_binary(),
-        Path::new("/models/m.gguf"),
-        18080,
-        &key,
-        i32::MAX,
-        2048,
-        &[],
-        false,
-        &[],
-        None,
-        false,
         Some("Vulkan1"),
     )
     .expect("command builds");
     assert!(
-        command_args(&unsharded_pin)
-            .join(" ")
-            .contains("--device Vulkan1"),
-        "{}",
-        command_args(&unsharded_pin).join(" ")
+        !command_args(&single).iter().any(|arg| arg == "--device"),
+        "{:?}",
+        command_args(&single)
     );
 }
 
@@ -1009,8 +987,8 @@ fn spawn_command_keeps_rpc_devices_in_device_list_for_sharded_split() {
 fn spawn_command_without_device_pin_matches_upstream_command_line() {
     let key = LlamaApiKey::generate().expect("key");
     let rpc = vec!["127.0.0.1:50052".to_string()];
-    // `--device` None (non-Windows, CUDA, CPU, probe failed, or a skipped
-    // RPC pin): the command line is upstream's, with no `--device` at all.
+    // `--device` None (non-Windows, CUDA, CPU, or probe failed): the command
+    // line is upstream's, with no `--device` at all.
     let cmd = llama_server_command(
         test_llama_binary(),
         Path::new("/models/m.gguf"),
