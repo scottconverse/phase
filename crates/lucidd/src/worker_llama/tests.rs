@@ -2795,7 +2795,7 @@ async fn withheld_model_with_ready_helper_plan_runs_chat_as_plan_and_refuses_emb
         "a chat load must pass as the Ready plan: {chat_error}"
     );
     assert!(
-        chat_error.contains("spawn llama-server"),
+        chat_error.contains("missing-llama-server"),
         "expected the Ready plan path to reach the spawn, got: {chat_error}"
     );
 
