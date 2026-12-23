@@ -2116,9 +2116,16 @@ fn run_command_with_timeout(
         })
     }
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = cmd
-        .spawn()
-        .map_err(|error| CommandFailure::Spawn(error.kind()))?;
+    let spawned = match cmd.spawn() {
+        // ETXTBSY (26 on Unix): a test fixture script written in parallel was
+        // still open for writing in a forking sibling process. Retry once.
+        Err(error) if cfg!(unix) && error.raw_os_error() == Some(26) => {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            cmd.spawn()
+        }
+        other => other,
+    };
+    let mut child = spawned.map_err(|error| CommandFailure::Spawn(error.kind()))?;
     let stdout_reader = drain(child.stdout.take());
     let stderr_reader = drain(child.stderr.take());
     let deadline = std::time::Instant::now() + timeout;
@@ -4619,6 +4626,21 @@ mod tests {
         }
     }
 
+    /// Write an executable script fixture. The write handle is synced and
+    /// dropped before the mode is set and before any test executes it, so a
+    /// parallel `fork` cannot leave it open for writing (ETXTBSY on Linux).
+    fn write_executable_script(path: &Path, script: &str) {
+        let mut file = fs::File::create(path).unwrap();
+        file.write_all(script.as_bytes()).unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
     /// Write a runnable fake `llama-server` fixture that answers the probe
     /// with `output`.
     fn write_fake_llama_server(dir: &Path, output: &str) -> PathBuf {
@@ -4626,12 +4648,7 @@ mod tests {
         let path = dir.join("llama-server.cmd");
         #[cfg(not(windows))]
         let path = dir.join("llama-server");
-        fs::write(&path, fake_llama_script(output)).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        write_executable_script(&path, &fake_llama_script(output));
         path
     }
 
@@ -4647,12 +4664,7 @@ mod tests {
             dir.join("llama-server"),
             format!("#!/bin/sh\nexit {code}\n"),
         );
-        fs::write(&path, script).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        write_executable_script(&path, &script);
         path
     }
 
