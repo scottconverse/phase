@@ -1287,7 +1287,7 @@ async fn peer_connect_callback_runs_trailing_pass_for_throttled_connection() {
     // A second authorized connection inside the throttle window must still
     // run a trailing pass when the window ends.
     callback(second);
-    // Let the per-event task run inside the throttle window before advancing.
+    // Let the worker see the signal inside the throttle window before advancing.
     tokio::time::sleep(Duration::from_millis(1)).await;
     tokio::time::advance(PEER_CONNECT_REPUBLISH_INTERVAL + Duration::from_millis(1)).await;
     tokio::time::sleep(Duration::from_millis(1)).await;

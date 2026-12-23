@@ -1832,8 +1832,8 @@ pub struct Discovery {
     job_relay_stream_control: libp2p_stream::Control,
     job_relay_stream_handler: Arc<RwLock<Option<JobRelayStreamHandler>>>,
     blob_stream_handler: Arc<RwLock<Option<BlobStreamHandler>>>,
-    /// Notified once per peer connection set after Identify registers the
-    /// peer. `None` → no callback.
+    /// Notified once per connection, after the first Identify on it has
+    /// been processed. `None` → no callback.
     peer_connect_handler: Arc<std::sync::RwLock<Option<PeerConnectHandler>>>,
     shard_stage_handler: Arc<RwLock<Option<ShardStageHandler>>>,
     pair_handler: Arc<RwLock<Option<PairHandler>>>,
@@ -3013,10 +3013,11 @@ impl Discovery {
         Ok(())
     }
 
-    /// Install or clear the callback invoked for each peer after its first
-    /// Identify exchange is received and registered with Kademlia. Repeated
-    /// Identifies on the same connection set do not re-fire; a reconnect
-    /// after the last connection closes fires again. The callback runs on the
+    /// Install or clear the callback invoked once for each connection, after
+    /// the first Identify on it is received and its permitted addresses are
+    /// registered with Kademlia. Repeated Identifies on the same connection
+    /// do not re-fire; every new connection fires once, also when an older
+    /// connection to the same peer is still open. The callback runs on the
     /// swarm driver task, so it must return promptly; do real work on its own
     /// task.
     pub fn set_peer_connect_handler(&self, handler: Option<PeerConnectHandler>) -> Result<()> {

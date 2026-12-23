@@ -801,8 +801,8 @@ fn relay_reservation_target(raw: &str) -> Result<(PeerId, String), String> {
 }
 
 /// Whether this node installs the connection-triggered DHT re-announcement
-/// hook. Nodes whose DHT publication is permanently off (Tor Join-Only,
-/// ConsumeOnly, Infrastructure) never publish, so they skip it entirely.
+/// hook. Tor Join-Only, ConsumeOnly and Infrastructure nodes do not publish
+/// model records, so they skip it entirely.
 fn installs_peer_republisher(tor_socks5_active: bool, mode: NodeMode) -> bool {
     !tor_socks5_active && !matches!(mode, NodeMode::ConsumeOnly | NodeMode::Infrastructure)
 }
@@ -2368,10 +2368,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }));
 
     // A restarted hub keeps DHT records in memory only, so it learns helpers'
-    // models at their next TTL tick (5 min). Re-announce as soon as an
-    // authorized peer connects instead; the registry rate-limits the pass.
-    // Nodes whose DHT publication is permanently off (Tor Join-Only,
-    // ConsumeOnly, Infrastructure) never install the republisher at all.
+    // model records at their next refresh tick (5 min; 30 s for the catalog).
+    // Re-announce as soon as an authorized peer connects instead; the
+    // republisher's worker spaces the passes. Tor Join-Only, ConsumeOnly and
+    // Infrastructure nodes never install the republisher at all.
     if installs_peer_republisher(tor_socks5_active, effective_mode) {
         let consumer_for_announce = Arc::downgrade(&consumer);
         let policy_for_announce = policy.clone();
@@ -2385,8 +2385,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ));
         discovery.set_peer_connect_handler(Some(republisher.callback()))?;
         // Bootstrap dials can complete before the handler is installed above.
-        // Cover peers that are already connected so the first re-announcement
-        // cannot be lost to that race. The registry rate-limits the pass.
+        // Cover peers that are already connected. This pass does something
+        // only when records are already active; a model that loads later
+        // publishes itself when it loads. The registry rate-limits the pass.
         if let Ok(snapshot) = discovery.reachability_snapshot().await {
             for connection in snapshot.connections {
                 republisher.on_peer_connected(connection.peer_id).await;

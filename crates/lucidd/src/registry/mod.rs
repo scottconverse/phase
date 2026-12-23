@@ -152,7 +152,8 @@ pub const ADVERTISEMENT_TTL: Duration = Duration::from_secs(15 * 60);
 
 /// Minimum spacing between connection-triggered re-announcements. A burst of
 /// peers reconnecting at once (for example after a hub restart) produces one
-/// refresh pass, not one per peer.
+/// refresh pass at once and at most one trailing pass when the interval
+/// ends, not one per peer.
 pub const PEER_CONNECT_REPUBLISH_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Opaque provider-discovery key. Catalog records themselves are isolated by
@@ -1574,7 +1575,9 @@ type PublicTextPlacementProvider = Arc<dyn Fn(&str) -> PublicTextPlacement + Sen
 
 /// Bridges phase-net identify events to the registry's immediate
 /// re-announcement. Only an authorized peer (enrolled or operator-approved)
-/// triggers a pass; the registry performs the once-per-interval limiting.
+/// triggers a pass. The worker behind [`Self::callback`] spaces the passes;
+/// the direct [`Self::on_peer_connected`] path uses the registry's own
+/// limit in [`ModelRegistry::republish_advertisements`].
 ///
 /// Holds a [`std::sync::Weak`] reference to the registry so a callback
 /// installed on [`phase_net::discovery::Discovery`] cannot form a strong
@@ -1628,9 +1631,12 @@ impl PeerRepublisher {
             peer_republish_worker(weak_registry, interval, worker_pending, worker_notify).await;
         });
         Arc::new(move |peer| {
-            // Runs on the swarm driver thread only for the first Identify of
-            // a connected peer. `is_authorized_peer` reads local enrollment
-            // and policy state into a small in-memory set (no network I/O).
+            // Runs on the swarm driver thread once per new connection, after
+            // its first Identify. `is_authorized_peer` reads local enrollment
+            // and policy state from memory (no network I/O). It takes the
+            // enrollment ledger lock for a moment, so a ledger write that is
+            // in progress (an enrollment or a revocation, which syncs to
+            // disk) can delay this one call.
             if !is_authorized(peer) {
                 return;
             }
@@ -3024,9 +3030,11 @@ impl ModelRegistry {
     /// of this node does not have to wait for the next `TTL_REFRESH_INTERVAL`
     /// tick.
     ///
-    /// At most one pass runs per [`PEER_CONNECT_REPUBLISH_INTERVAL`] per node,
-    /// regardless of how many peers connect. Concurrent callers that arrive
-    /// inside the window return immediately.
+    /// Callers of this function get at most one pass per
+    /// [`PEER_CONNECT_REPUBLISH_INTERVAL`], regardless of how many peers
+    /// connect; callers that arrive inside the window return immediately.
+    /// (The [`PeerRepublisher::callback`] worker keeps its own spacing and
+    /// calls the pass directly.)
     pub async fn republish_advertisements(&self) {
         if !self.dht_publish_permitted() || !self.has_active_publications().await {
             return;
