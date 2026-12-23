@@ -4585,7 +4585,7 @@ mod tests {
     }
 
     #[test]
-    fn nvidia_plus_intel_listing_selects_nvidia_and_counts_one() {
+    fn nvidia_plus_intel_listing_selects_nvidia_and_counts_two() {
         let devices = vec![
             listed_with_uma("Vulkan", 0, "Intel(R) UHD Graphics 630", 128000, true),
             listed_with_uma("Vulkan", 1, "NVIDIA GeForce GTX 1660 Ti", 6144, false),
@@ -4597,7 +4597,7 @@ mod tests {
             summarize_llama_devices(&devices, &[], 32 * GIB).unwrap();
         assert_eq!(name.as_deref(), Some("NVIDIA GeForce GTX 1660 Ti"));
         assert_eq!(vram, Some(6144 * 1024 * 1024));
-        assert_eq!(count, 1);
+        assert_eq!(count, 2);
         assert!(!integrated);
     }
 
@@ -4653,12 +4653,54 @@ mod tests {
     }
 
     #[test]
+    fn two_discrete_vulkan_cards_report_count_two_and_select_the_larger() {
+        let devices = vec![
+            listed("Vulkan", 0, "NVIDIA GeForce RTX 4060", 8192),
+            listed("Vulkan", 1, "NVIDIA GeForce RTX 4090", 24564),
+        ];
+        let (backend, name, vram, count, integrated) =
+            summarize_llama_devices(&devices, &[], 64 * GIB).unwrap();
+        assert_eq!(backend, "vulkan");
+        assert_eq!(name.as_deref(), Some("NVIDIA GeForce RTX 4090"));
+        assert_eq!(vram, Some(24564 * MIB));
+        assert_eq!(
+            count, 2,
+            "sharded spawns are not pinned, so llama-server sees both cards"
+        );
+        assert!(!integrated);
+    }
+
+    #[test]
+    fn vulkan_igpu_plus_discrete_card_reports_count_two() {
+        let devices = vec![
+            listed_with_uma("Vulkan", 0, "Intel(R) UHD Graphics 630", 128000, true),
+            listed_with_uma("Vulkan", 1, "AMD Radeon RX 6700 XT", 12288, false),
+        ];
+        let (backend, name, vram, count, integrated) =
+            summarize_llama_devices(&devices, &[], 32 * GIB).unwrap();
+        assert_eq!(backend, "vulkan");
+        assert_eq!(name.as_deref(), Some("AMD Radeon RX 6700 XT"));
+        assert_eq!(vram, Some(12288 * MIB));
+        assert_eq!(count, 2, "upstream counts the iGPU too");
+        assert!(!integrated);
+    }
+
+    #[test]
     fn cuda_family_wins_when_a_build_lists_both_backends() {
         let devices = vec![
             listed("CUDA", 0, "NVIDIA GeForce RTX 4090", 24564),
             listed("Vulkan", 0, "NVIDIA GeForce RTX 4090", 24564),
         ];
         let (backend, _, _, count, _) = summarize_llama_devices(&devices, &[], 64 * GIB).unwrap();
+        assert_eq!(backend, "cuda");
+        assert_eq!(count, 1);
+        // NVIDIA + Intel: only the CUDA devices count.
+        let mixed = vec![
+            listed("CUDA", 0, "NVIDIA GeForce RTX 4090", 24564),
+            listed("Vulkan", 0, "Intel(R) UHD Graphics 630", 128000),
+            listed("Vulkan", 1, "NVIDIA GeForce RTX 4090", 24564),
+        ];
+        let (backend, _, _, count, _) = summarize_llama_devices(&mixed, &[], 64 * GIB).unwrap();
         assert_eq!(backend, "cuda");
         assert_eq!(count, 1);
     }
@@ -5023,7 +5065,7 @@ mod tests {
             summarize_llama_devices(&devices, &[], 32 * GIB).unwrap();
         assert_eq!(name.as_deref(), Some("NVIDIA GeForce RTX 4060"));
         assert_eq!(vram, Some(8192 * MIB));
-        assert_eq!(count, 1);
+        assert_eq!(count, 2);
         assert!(!integrated);
         assert_eq!(
             select_llama_gpu_device(&devices, &[], 32 * GIB)
@@ -5046,7 +5088,7 @@ mod tests {
             summarize_llama_devices(&plain, &adapters, 32 * GIB).unwrap();
         assert_eq!(name.as_deref(), Some("NVIDIA GeForce RTX 4060"));
         assert_eq!(vram, Some(8 * GIB));
-        assert_eq!(count, 1);
+        assert_eq!(count, 2);
         assert!(!integrated);
     }
 
