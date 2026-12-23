@@ -17,7 +17,7 @@ struct MockTransport {
     /// One-shot hook: during the next model advertisement put,
     /// store this value in the given fit-limit cell (simulates a fit limit
     /// that arrives while the first publish is in flight).
-    fit_limit_after_next_model_put: StdMutex<Option<(Arc<std::sync::atomic::AtomicU64>, u64)>>,
+    fit_limit_during_next_model_put: StdMutex<Option<(Arc<std::sync::atomic::AtomicU64>, u64)>>,
     catalog_providers: StdMutex<Option<Vec<PeerId>>>,
     catalog_queries: std::sync::atomic::AtomicUsize,
     /// Artificial delay applied to catalog publisher record reads so tests
@@ -81,7 +81,7 @@ impl DhtTransport for MockTransport {
         }
         drop(fail_provider_puts);
         if key.starts_with(MODEL_KEY_PREFIX) {
-            let hook = self.fit_limit_after_next_model_put.lock().unwrap().take();
+            let hook = self.fit_limit_during_next_model_put.lock().unwrap().take();
             if let Some((cell, limit)) = hook {
                 cell.store(limit, std::sync::atomic::Ordering::Release);
             }
@@ -2581,14 +2581,15 @@ async fn a_model_of_unknown_size_and_a_model_that_fits_are_offered_under_a_limit
     assert_eq!(transport.put_count_with_prefix(MODEL_KEY_PREFIX), 1);
 }
 
-/// The limit lands after the first advertisement put and before the refresh
-/// task is stored: the pause in `set_local_fit_limit` finds no task then, so
-/// `advertise_loaded` must check again and stop the task itself.
+/// The limit lands during the first advertisement put, before the refresh
+/// task is stored. `set_local_fit_limit` cannot pause the model then (it is
+/// not in the loaded set yet, or has no task yet), so `advertise_loaded`
+/// must check again and stop the task itself.
 #[tokio::test]
 async fn a_fit_limit_that_arrives_during_the_first_publish_stops_the_refresh() {
     let (registry, transport, caps) = fit_registry(40 * FIT_GIB).await;
     let cid = caps.model_cid;
-    *transport.fit_limit_after_next_model_put.lock().unwrap() =
+    *transport.fit_limit_during_next_model_put.lock().unwrap() =
         Some((registry.local_fit_limit_bytes.clone(), 16 * FIT_GIB));
 
     registry.advertise_loaded(caps).await.unwrap();
