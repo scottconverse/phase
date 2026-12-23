@@ -4180,16 +4180,17 @@ fn validate_remote_embedding_input(input: &[String]) -> Result<usize, String> {
     Ok(total_chars)
 }
 
+/// Relay refusal for a model file that this peer does not offer because it
+/// is larger than the peer's memory.
+const LOCAL_UNFIT_RELAY_REFUSAL: &str = "model is too large for this peer to run";
+
 /// Validate an inbound relay job and admit it to an execution slot.
 ///
 /// Admission order: decode + manifest verification → authorization →
-/// size/token/tool bounds → model check → policy → slot admission
+/// size/token/tool bounds → model check → policy → fit limit → slot admission
 /// (`admit_slot`) → replay-cache admission. Replay admission runs last so a
 /// request refused as busy never consumes its replay entry and can be
 /// retried, and so nothing that fails validation ever holds a slot.
-/// Relay refusal for a model file that is larger than this peer's memory.
-const LOCAL_UNFIT_RELAY_REFUSAL: &str = "model is too large for this peer to run";
-
 async fn prepare_inbound_relay<S>(
     delivering_peer: PeerId,
     bytes: Vec<u8>,

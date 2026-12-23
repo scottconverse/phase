@@ -2447,7 +2447,7 @@ async fn fit_registry(size_bytes: u64) -> (ModelRegistry, Arc<MockTransport>, Mo
 
 #[test]
 fn the_fit_limit_is_set_only_when_the_probe_knows_all_the_memory() {
-    // Unified memory (Apple): system memory, whatever the probe says of VRAM.
+    // Unified memory (Apple): system memory is the whole figure.
     assert_eq!(
         local_fit_limit_bytes(16 * FIT_GIB, "metal", None, 1),
         16 * FIT_GIB
@@ -2456,27 +2456,14 @@ fn the_fit_limit_is_set_only_when_the_probe_knows_all_the_memory() {
         local_fit_limit_bytes(16 * FIT_GIB, "metal", Some(16 * FIT_GIB), 1),
         16 * FIT_GIB
     );
-    // Adapter list (largest card, card count): every card plus system memory.
-    assert_eq!(
-        local_fit_limit_bytes(32 * FIT_GIB, "vulkan", Some(12 * FIT_GIB), 0),
-        44 * FIT_GIB
-    );
-    assert_eq!(
-        local_fit_limit_bytes(64 * FIT_GIB, "vulkan", Some(24 * FIT_GIB), 3),
-        136 * FIT_GIB
-    );
-    // One NVIDIA card: its memory plus system memory.
-    assert_eq!(
-        local_fit_limit_bytes(64 * FIT_GIB, "cuda", Some(24 * FIT_GIB), 1),
-        88 * FIT_GIB
-    );
     // Not known for certain: no limit.
     for (memory, backend, vram, count) in [
-        (0, "cuda", Some(24 * FIT_GIB), 1),
         (0, "metal", None, 1),
-        // Several NVIDIA cards: only the first card's memory is reported.
+        // `nvidia-smi` paths: first card's size only, other vendors unseen.
+        (64 * FIT_GIB, "cuda", Some(24 * FIT_GIB), 1),
         (64 * FIT_GIB, "cuda", Some(8 * FIT_GIB), 2),
-        (64 * FIT_GIB, "cuda", None, 1),
+        (16 * FIT_GIB, "vulkan", Some(8 * FIT_GIB), 3),
+        (16 * FIT_GIB, "vulkan", Some(8 * FIT_GIB), 1),
         (32 * FIT_GIB, "vulkan", None, 1),
         // "cpu" can hide a GPU the probe does not recognise.
         (16 * FIT_GIB, "cpu", None, 0),
