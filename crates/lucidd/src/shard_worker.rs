@@ -4194,7 +4194,10 @@ export PHASE_FAKE_GGML_RPC_BIND_DELAY_MS={bind_delay}
         }
 
         /// The zero-CLI provider starts the server while `cluster_enabled` is
-        /// on and stops it (kill and reap) when the manager is dropped.
+        /// on and stops it (kill and reap) when the manager is dropped. This
+        /// test checks the stop path as a whole. It does not need the job:
+        /// the job is checked by
+        /// `windows_managed_server_runs_directly_and_dies_with_its_job`.
         #[cfg(windows)]
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn windows_provider_starts_and_stops_the_managed_server() {
@@ -4283,6 +4286,28 @@ export PHASE_FAKE_GGML_RPC_BIND_DELAY_MS={bind_delay}
                 variable("TMP").as_deref(),
                 Some(tmp.as_str()),
                 "TMP is preserved for GPU/Vulkan shader caches"
+            );
+            // Nothing else from this process reaches the server. (Windows
+            // itself can add names that start with `=`.)
+            let allowed = ["SYSTEMROOT", "WINDIR", "PATH", "TEMP", "TMP"];
+            let is_allowed = |name: &str| {
+                let upper = name.to_ascii_uppercase();
+                name.starts_with('=')
+                    || allowed.contains(&upper.as_str())
+                    || upper.starts_with("PHASE_FAKE_GGML_RPC_")
+            };
+            let names = variable("ENV_NAMES").expect("the stand-in lists its variable names");
+            let extra: Vec<&str> = names
+                .split(';')
+                .filter(|name| !name.is_empty() && !is_allowed(name))
+                .collect();
+            assert!(
+                extra.is_empty(),
+                "the server got variables it must not get: {extra:?}"
+            );
+            assert!(
+                std::env::vars_os().any(|(key, _)| !is_allowed(&key.to_string_lossy())),
+                "control: this test process has other variables to keep out"
             );
             reap_managed_rpc_server(&mut server).await;
         }

@@ -47,6 +47,13 @@ fn main() {
                 dump.push_str(&format!("{key}={value}\n"));
             }
         }
+        // Every variable name this process got, so a test can see that
+        // nothing else came through.
+        let mut names: Vec<String> = std::env::vars_os()
+            .map(|(key, _)| key.to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        dump.push_str(&format!("ENV_NAMES={}\n", names.join(";")));
         let _ = std::fs::write(env_file, dump);
     }
     let silent = std::env::var_os("PHASE_FAKE_GGML_RPC_SILENT").is_some();
