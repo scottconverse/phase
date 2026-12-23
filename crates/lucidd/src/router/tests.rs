@@ -5149,7 +5149,7 @@ async fn make_router_with_large_local_model() -> (Router, Arc<ModelRegistry>, Mo
     let (router, registry) = make_router_with_local_model().await;
     let cid = ModelCid([1; 32]);
     registry
-        .register_installed_content("qwen3-mini", cid, "gguf", 40 * FIT_GIB)
+        .register_installed_content_for_tests("qwen3-mini", cid, 40 * FIT_GIB)
         .await
         .unwrap();
     (router, registry, cid)
@@ -5271,7 +5271,7 @@ async fn a_local_model_larger_than_this_computer_never_routes_to_the_public_pool
     // The same alias is installed and loaded here, with our own weights.
     let own = sample_caps("shared-name", 7);
     registry
-        .register_installed_content(&own.model_id, own.model_cid, "gguf", 40 * FIT_GIB)
+        .register_installed_content_for_tests(&own.model_id, own.model_cid, 40 * FIT_GIB)
         .await
         .unwrap();
     registry.advertise_loaded(own.clone()).await.unwrap();
@@ -5322,7 +5322,7 @@ async fn a_slice_plan_decides_alone_even_when_a_fit_limit_is_set() {
         Arc::new(MockDht::default()),
     ));
     registry
-        .register_installed_content(&caps.model_id, caps.model_cid, "gguf", 40 * FIT_GIB)
+        .register_installed_content_for_tests(&caps.model_id, caps.model_cid, 40 * FIT_GIB)
         .await
         .unwrap();
     registry.advertise_loaded(caps).await.unwrap();
@@ -5358,7 +5358,7 @@ async fn relay_refuses_a_model_larger_than_this_computer_without_dispatch() {
     let registry = registry_with_model("qwen3-mini").await;
     let cid = ModelCid([1; 32]);
     registry
-        .register_installed_content("qwen3-mini", cid, "gguf", 40 * FIT_GIB)
+        .register_installed_content_for_tests("qwen3-mini", cid, 40 * FIT_GIB)
         .await
         .unwrap();
     registry.set_local_fit_limit(16 * FIT_GIB).await;
