@@ -1711,7 +1711,8 @@ pub fn evaluate_contribution_profile(
 /// [`evaluate_contribution_profile`] with the option to treat the GPU as
 /// integrated (unified/shared memory). An integrated adapter has no dedicated
 /// VRAM pool, so its budgets follow physical RAM: the same 50% recommended /
-/// 75% maximum of RAM as Apple Silicon unified memory. Dedicated GPUs keep the
+/// 75% maximum of RAM as Apple Silicon unified memory. A dedicated figure
+/// (`gpu_vram_bytes`) always wins over the flag. Dedicated GPUs keep the
 /// 75% / 90% VRAM budget.
 fn evaluate_contribution_profile_for(
     gpu_backend: &str,
@@ -1723,7 +1724,8 @@ fn evaluate_contribution_profile_for(
     let disk_reserve = MIN_OS_DISK_RESERVE_BYTES.max(free_disk_bytes / 10);
     let max_disk_budget_bytes = round_down_gib(free_disk_bytes.saturating_sub(disk_reserve));
 
-    let unified = gpu_backend == "metal" || (integrated && gpu_backend != "cpu");
+    let unified =
+        gpu_backend == "metal" || (integrated && gpu_backend != "cpu" && gpu_vram_bytes.is_none());
     let (can_contribute, recommended_mem, max_mem) = if unified {
         if total_memory_bytes >= MIN_UNIFIED_CONTRIBUTE_BYTES {
             let max_m = round_down_gib((total_memory_bytes as f64 * 0.75) as u64).max(GIB);
@@ -1857,7 +1859,9 @@ fn probe_hardware_blocking(llama_server: Option<(&Path, Option<&str>)>) -> Hardw
 
     let recommended_max_model_bytes = match gpu_backend.as_str() {
         "metal" => (total_memory_bytes as f64 * 0.65) as u64,
-        "cuda" | "vulkan" if gpu_integrated => (total_memory_bytes as f64 * 0.65) as u64,
+        "cuda" | "vulkan" if gpu_integrated && gpu_vram_bytes.is_none() => {
+            (total_memory_bytes as f64 * 0.65) as u64
+        }
         "cuda" | "vulkan" => gpu_vram_bytes
             .map(|v| (v as f64 * 0.80) as u64)
             .unwrap_or_else(|| (total_memory_bytes as f64 * 0.50) as u64),
@@ -2169,52 +2173,42 @@ fn warn_probe_failure(reason: &str) {
     );
 }
 
-/// Run `<llama-server> [--rpc <rpc>] -v --list-devices` from the binary's own
-/// directory (ggml searches the current working directory for `ggml-*.dll`
-/// plugins on Windows) with a fixed minimal environment and a 5 s timeout.
-/// `-v` must precede `--list-devices`: the verbose `ggml_vulkan` lines carry
-/// each device's `uma` flag (Vulkan physical device type), and
-/// `--list-devices` exits during argument parsing.
-fn run_llama_list_devices(binary: &Path, rpc: Option<&str>) -> Result<Vec<LlamaDevice>, String> {
-    let directory = binary
-        .parent()
-        .ok_or_else(|| "llama-server --list-devices could not resolve its directory".to_string())?;
+/// Run `<llama-server> -v --list-devices` from the binary's own directory
+/// (ggml searches the current working directory for `ggml-*.dll` plugins on
+/// Windows) with a fixed minimal environment and a 5 s timeout. `-v` must
+/// precede `--list-devices`: the verbose `ggml_vulkan` lines carry each
+/// device's `uma` flag (Vulkan physical device type), and `--list-devices`
+/// exits during argument parsing.
+fn query_llama_devices(binary: &Path) -> Option<Vec<LlamaDevice>> {
+    let directory = match binary.parent() {
+        Some(directory) => directory,
+        None => {
+            warn_probe_failure("llama-server --list-devices could not resolve its directory");
+            return None;
+        }
+    };
     let mut cmd = std::process::Command::new(binary);
     hide_windows_console(&mut cmd);
     apply_minimal_tool_env(&mut cmd);
     cmd.current_dir(directory);
-    if let Some(rpc) = rpc {
-        cmd.arg("--rpc").arg(rpc);
-    }
     cmd.arg("-v").arg("--list-devices").stdin(Stdio::null());
-    let label = if rpc.is_some() {
-        "llama-server --rpc --list-devices"
-    } else {
-        "llama-server --list-devices"
+    let out = match run_command_with_timeout(&mut cmd, LLAMA_LIST_DEVICES_TIMEOUT) {
+        Ok(out) => out,
+        Err(failure) => {
+            warn_probe_failure(&format!("llama-server --list-devices {}", failure.reason()));
+            return None;
+        }
     };
-    let out = run_command_with_timeout(&mut cmd, LLAMA_LIST_DEVICES_TIMEOUT)
-        .map_err(|failure| format!("{label} {}", failure.reason()))?;
     let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
     // Some ggml builds print the device list to stderr.
     text.push('\n');
     text.push_str(&String::from_utf8_lossy(&out.stderr));
     let devices = parse_llama_list_devices(&text);
     if devices.is_empty() {
-        Err(format!("{label} listed no GPU devices"))
+        warn_probe_failure("llama-server --list-devices listed no GPU devices");
+        None
     } else {
-        Ok(devices)
-    }
-}
-
-/// `--list-devices` for a verified binary, with a failure logged through
-/// [`warn_probe_failure`].
-fn query_llama_devices(binary: &Path) -> Option<Vec<LlamaDevice>> {
-    match run_llama_list_devices(binary, None) {
-        Ok(devices) => Some(devices),
-        Err(reason) => {
-            warn_probe_failure(&reason);
-            None
-        }
+        Some(devices)
     }
 }
 
@@ -2269,59 +2263,6 @@ fn verified_llama_devices(
         }
     };
     llama_list_devices_cached(&canonical)
-}
-
-/// `--device` value for one `llama-server` spawn that has `--rpc` endpoints.
-/// The RPC device names are never guessed from the endpoint count (a helper
-/// can expose several GPUs, endpoints can repeat, and an unreachable helper
-/// registers nothing): the verified binary is asked with
-/// `--rpc <endpoints> -v --list-devices` (same verification, working
-/// directory, timeout and kill+wait helper as the startup probe), and every
-/// `RPC*` device it lists goes ahead of the pinned local device in listed
-/// order. `None` means the pin is skipped for this spawn (no `--device`,
-/// upstream's default selection) and one warning is logged: a guessed list
-/// would change which helper gets which tensor-split weight or make
-/// llama-server exit with "invalid device". Blocking: callers on async
-/// threads must call it from `tokio::task::spawn_blocking`.
-pub fn rpc_spawn_device_argument(
-    binary: &Path,
-    expected_sha256: Option<&str>,
-    rpc_servers: &[String],
-    local_device: &str,
-) -> Option<String> {
-    if rpc_servers.is_empty() {
-        return Some(local_device.to_string());
-    }
-    let skip = |reason: &str| -> Option<String> {
-        tracing::warn!(
-            reason,
-            "local GPU pin skipped for this spawn; llama-server runs with its default device selection"
-        );
-        None
-    };
-    let normalized: Vec<&str> = rpc_servers.iter().map(|server| server.trim()).collect();
-    let mut seen = std::collections::HashSet::with_capacity(normalized.len());
-    for endpoint in &normalized {
-        if endpoint.is_empty() || !seen.insert(*endpoint) {
-            return skip("the --rpc endpoint list has an empty or duplicate entry");
-        }
-    }
-    if crate::worker_llama::validate_loopback_rpc_servers(rpc_servers).is_err() {
-        return skip("the --rpc endpoint list is not a valid loopback list");
-    }
-    let canonical = match verify_llama_binary(binary, expected_sha256) {
-        Ok(canonical) => canonical,
-        Err(reason) => return skip(&reason),
-    };
-    let joined = normalized.join(",");
-    let listed = match run_llama_list_devices(&canonical, Some(&joined)) {
-        Ok(devices) => devices,
-        Err(reason) => return skip(&reason),
-    };
-    match rpc_pinned_device_list(rpc_servers, &listed, local_device) {
-        Some(device_list) => Some(device_list),
-        None => skip("the listed RPC devices do not match the --rpc endpoints one-to-one"),
-    }
 }
 
 /// `--list-devices` for a canonical `binary`, cached until the binary changes
@@ -2575,42 +2516,6 @@ fn vulkan_device_argument(
     }
     select_llama_gpu_device(&vulkan, adapters, total_ram_bytes)
         .map(|d| format!("Vulkan{}", d.index))
-}
-
-/// Build the `--device` value for a sharded spawn from the devices
-/// `llama-server --rpc <endpoints> -v --list-devices` actually lists: every
-/// `RPC*` device in listed order (helpers first, matching the
-/// `--tensor-split` weights), then the pinned local device.
-///
-/// `None` means the names cannot be derived safely (a helper exposing
-/// several GPUs, a duplicate endpoint, an unreachable helper): the caller
-/// must then omit `--device` and let llama.cpp pick its default device set.
-pub fn rpc_pinned_device_list(
-    endpoints: &[String],
-    listed: &[LlamaDevice],
-    local_device: &str,
-) -> Option<String> {
-    let mut unique: Vec<&str> = Vec::with_capacity(endpoints.len());
-    for endpoint in endpoints {
-        let trimmed = endpoint.trim();
-        if trimmed.is_empty() || unique.contains(&trimmed) {
-            return None;
-        }
-        unique.push(trimmed);
-    }
-    if unique.is_empty() {
-        return Some(local_device.to_string());
-    }
-    let mut names: Vec<String> = listed
-        .iter()
-        .filter(|device| device.backend.eq_ignore_ascii_case("rpc"))
-        .map(|device| format!("RPC{}", device.index))
-        .collect();
-    if names.len() != unique.len() {
-        return None;
-    }
-    names.push(local_device.to_string());
-    Some(names.join(","))
 }
 
 /// Summary `(backend, name, dedicated VRAM, device count, integrated)` from a
@@ -3157,16 +3062,16 @@ fn is_virtual_display_adapter(name: &str) -> bool {
 
 /// Keep real, present GPUs from AMD, Intel and NVIDIA (dropping disabled,
 /// stale, Microsoft basic, remote and other virtual display adapters) and
-/// report the adapter that wins the shared selection rule (discrete before
-/// integrated, then the most memory), its dedicated memory, the GPU count,
-/// and whether it is an integrated adapter. Two identical real cards stay
-/// two adapters; stale entries are excluded by their `Enum` instance link
-/// and driver-service present list, not by name.
+/// report the adapter with the largest registry dedicated-memory figure
+/// (upstream's rule), that figure as its dedicated VRAM, the GPU count, and
+/// whether it is an integrated adapter. Two identical real cards stay two
+/// adapters; stale entries are excluded by their `Enum` instance link and
+/// driver-service present list, not by name.
 fn summarize_windows_display_adapters(
     adapters: &[WindowsDisplayAdapter],
     total_ram_bytes: u64,
 ) -> Option<(String, Option<u64>, u32, bool)> {
-    let gpus: Vec<(&WindowsDisplayAdapter, bool)> = adapters
+    let gpus: Vec<&WindowsDisplayAdapter> = adapters
         .iter()
         .filter(|a| {
             if a.disabled || !a.present || is_virtual_display_adapter(&a.name) {
@@ -3177,35 +3082,30 @@ fn summarize_windows_display_adapters(
                 .iter()
                 .any(|vendor| lower.contains(vendor))
         })
-        .map(|a| {
-            let integrated = gpu_is_integrated(
-                &a.name,
-                a.dedicated_memory_bytes,
-                GpuMemoryFacts {
-                    vulkan_uma: None,
-                    registry_dedicated_bytes: a.dedicated_memory_bytes,
-                    total_ram_bytes,
-                },
-            );
-            (a, integrated)
-        })
         .collect();
-    let (primary, integrated) = gpus.iter().max_by_key(|(a, integrated)| {
-        gpu_selection_key(*integrated, a.dedicated_memory_bytes.unwrap_or(0))
-    })?;
     let devices = u32::try_from(gpus.len()).unwrap_or(u32::MAX);
-    // Integrated adapters share system RAM; a registry memory figure is not a
-    // dedicated VRAM pool.
-    let dedicated_memory_bytes = if *integrated {
-        None
-    } else {
-        primary.dedicated_memory_bytes
-    };
+    let primary = gpus
+        .into_iter()
+        .max_by_key(|a| a.dedicated_memory_bytes.unwrap_or(0))?;
+    // The registry figure is the budget, exactly as upstream does; the
+    // adapter name decides nothing about memory. With no figure the flag
+    // stays false so the budget is upstream's (none), not a RAM-based one.
+    let dedicated_memory_bytes = primary.dedicated_memory_bytes;
+    let integrated = dedicated_memory_bytes.is_some()
+        && gpu_is_integrated(
+            &primary.name,
+            dedicated_memory_bytes,
+            GpuMemoryFacts {
+                vulkan_uma: None,
+                registry_dedicated_bytes: dedicated_memory_bytes,
+                total_ram_bytes,
+            },
+        );
     Some((
         primary.name.clone(),
         dedicated_memory_bytes,
         devices,
-        *integrated,
+        integrated,
     ))
 }
 
@@ -5113,172 +5013,6 @@ mod tests {
     }
 
     #[test]
-    fn rpc_device_list_matches_listed_rpc_devices_one_to_one() {
-        let endpoints: Vec<String> = vec!["127.0.0.1:50052".into(), "[::1]:50053".into()];
-        let two = vec![
-            listed("Vulkan", 0, "NVIDIA GeForce RTX 5070 Ti", 15995),
-            listed("RPC", 0, "127.0.0.1:50052", 15995),
-            listed("RPC", 1, "[::1]:50053", 15995),
-        ];
-        assert_eq!(
-            rpc_pinned_device_list(&endpoints, &two, "Vulkan0").as_deref(),
-            Some("RPC0,RPC1,Vulkan0"),
-            "two endpoints with two listed RPC devices keep helpers first, local last"
-        );
-
-        // Three RPC devices for two endpoints: a helper exposes two GPUs.
-        // Guessing RPC0..RPC1 would silently drop the third device.
-        let three = vec![
-            listed("Vulkan", 0, "NVIDIA GeForce RTX 5070 Ti", 15995),
-            listed("RPC", 0, "127.0.0.1:50052", 15995),
-            listed("RPC", 1, "[::1]:50053", 15995),
-            listed("RPC", 2, "[::1]:50053", 15995),
-        ];
-        assert_eq!(
-            rpc_pinned_device_list(&endpoints, &three, "Vulkan0"),
-            None,
-            "more RPC devices than endpoints must not be guessed"
-        );
-
-        // One helper down at spawn: only one RPC device is registered.
-        let one = vec![
-            listed("Vulkan", 0, "NVIDIA GeForce RTX 5070 Ti", 15995),
-            listed("RPC", 0, "127.0.0.1:50052", 15995),
-        ];
-        assert_eq!(
-            rpc_pinned_device_list(&endpoints, &one, "Vulkan0"),
-            None,
-            "an unreachable helper must not produce a --device list with a missing name"
-        );
-
-        // Duplicate endpoint strings: llama.cpp registers one device for
-        // them, so the tensor-split weights no longer line up one-to-one.
-        let duplicate: Vec<String> = vec!["127.0.0.1:50052".into(), " 127.0.0.1:50052 ".into()];
-        assert_eq!(
-            rpc_pinned_device_list(&duplicate, &two, "Vulkan0"),
-            None,
-            "duplicate endpoints must not be pinned"
-        );
-
-        // No endpoints: the local device pin is passed unchanged.
-        assert_eq!(
-            rpc_pinned_device_list(&[], &[], "Vulkan1").as_deref(),
-            Some("Vulkan1")
-        );
-        assert_eq!(
-            rpc_pinned_device_list(&[], &two, "Vulkan1").as_deref(),
-            Some("Vulkan1")
-        );
-    }
-
-    #[test]
-    fn rpc_spawn_device_argument_uses_listed_devices_and_skips_when_mismatched() {
-        let dir = TempDir::new().unwrap();
-        let listing = "Available devices:\n  \
-             Vulkan0: NVIDIA GeForce RTX 5070 Ti (15995 MiB, 15227 MiB free)\n  \
-             RPC0: 127.0.0.1:51053 (15995 MiB, 15223 MiB free)\n  \
-             RPC1: 127.0.0.1:51054 (15995 MiB, 15223 MiB free)\n";
-        let binary = write_fake_llama_server(dir.path(), listing);
-        let sha = sha256_file_hex(&binary).unwrap();
-        let endpoints: Vec<String> = vec!["127.0.0.1:51053".into(), "127.0.0.1:51054".into()];
-        // Two endpoints, two listed RPC devices: helpers first, local last.
-        assert_eq!(
-            rpc_spawn_device_argument(&binary, Some(&sha), &endpoints, "Vulkan0").as_deref(),
-            Some("RPC0,RPC1,Vulkan0")
-        );
-
-        // More endpoints than listed RPC devices (a helper down at spawn):
-        // the pin is skipped, never guessed.
-        let one_more: Vec<String> = vec![
-            "127.0.0.1:51053".into(),
-            "127.0.0.1:51054".into(),
-            "127.0.0.1:51055".into(),
-        ];
-        assert_eq!(
-            rpc_spawn_device_argument(&binary, Some(&sha), &one_more, "Vulkan0"),
-            None
-        );
-
-        // Duplicate endpoint strings: skipped.
-        let duplicate: Vec<String> = vec!["127.0.0.1:51053".into(), " 127.0.0.1:51053 ".into()];
-        assert_eq!(
-            rpc_spawn_device_argument(&binary, Some(&sha), &duplicate, "Vulkan0"),
-            None
-        );
-
-        // No endpoints: the local pin is returned without a probe.
-        assert_eq!(
-            rpc_spawn_device_argument(Path::new("/nonexistent/llama-server"), None, &[], "Vulkan1")
-                .as_deref(),
-            Some("Vulkan1")
-        );
-
-        // A mismatching digest is rejected before the binary runs.
-        assert_eq!(
-            rpc_spawn_device_argument(&binary, Some(&"0".repeat(64)), &endpoints, "Vulkan0"),
-            None
-        );
-    }
-
-    #[test]
-    fn skipped_rpc_pin_logs_one_warning_without_paths() {
-        let _lock = PROBE_WARN_CALLSITE_LOCK
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        #[derive(Clone, Default)]
-        struct SharedBuffer(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-        impl std::io::Write for SharedBuffer {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(buf);
-                Ok(buf.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for SharedBuffer {
-            type Writer = SharedBuffer;
-            fn make_writer(&'a self) -> Self::Writer {
-                self.clone()
-            }
-        }
-        let dir = TempDir::new().unwrap();
-        let binary = write_failing_llama_server(dir.path(), 3);
-        let endpoints: Vec<String> = vec!["127.0.0.1:51053".into()];
-        // Warm the callsite once before installing the capture subscriber.
-        assert_eq!(
-            rpc_spawn_device_argument(&binary, None, &endpoints, "Vulkan0"),
-            None
-        );
-        let buffer = SharedBuffer::default();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(buffer.clone())
-            .with_max_level(tracing::Level::WARN)
-            .with_ansi(false)
-            .finish();
-        let guard = tracing::subscriber::set_default(subscriber);
-        tracing::callsite::rebuild_interest_cache();
-        assert_eq!(
-            rpc_spawn_device_argument(&binary, None, &endpoints, "Vulkan0"),
-            None
-        );
-        drop(guard);
-        let logs = String::from_utf8_lossy(&buffer.0.lock().unwrap()).into_owned();
-        assert_eq!(
-            logs.matches("local GPU pin skipped").count(),
-            1,
-            "exactly one warning for the skipped pin: {logs}"
-        );
-        assert!(logs.contains("WARN"), "{logs}");
-        assert!(logs.contains("exited with status 3"), "{logs}");
-        let dir_text = dir.path().to_string_lossy().to_string();
-        assert!(
-            !logs.contains(&dir_text),
-            "skip log must not leak a path: {logs}"
-        );
-    }
-
-    #[test]
     fn llama_selection_never_lets_a_shared_heap_beat_a_discrete_card() {
         // 18 GB integrated heap vs 8 GB RTX on the same 32 GB host.
         let devices = vec![
@@ -5387,13 +5121,8 @@ mod tests {
                 case.label
             );
             assert_eq!(devices, 1, "{}", case.label);
-            let profile = evaluate_contribution_profile_for(
-                "vulkan",
-                integrated,
-                case.ram,
-                vram,
-                1024 * GIB,
-            );
+            let profile =
+                evaluate_contribution_profile_for("vulkan", integrated, case.ram, vram, 1024 * GIB);
             assert_eq!(
                 profile.max_memory_budget_bytes, case.max_budget,
                 "{}: budget comes from the registry figure, not RAM",
@@ -5416,8 +5145,7 @@ mod tests {
             adapter("NVIDIA GeForce RTX 4060", Some(8 * GIB)),
             adapter("AMD Radeon(TM) 8060S Graphics", Some(96 * GIB)),
         ];
-        let (name, vram, devices, _) =
-            summarize_windows_display_adapters(&two, 128 * GIB).unwrap();
+        let (name, vram, devices, _) = summarize_windows_display_adapters(&two, 128 * GIB).unwrap();
         assert_eq!(name, "AMD Radeon(TM) 8060S Graphics");
         assert_eq!(vram, Some(96 * GIB));
         assert_eq!(devices, 2);
