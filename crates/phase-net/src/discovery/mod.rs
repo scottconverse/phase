@@ -3017,9 +3017,10 @@ impl Discovery {
     /// the first Identify on it is received and its permitted addresses are
     /// registered with Kademlia. Repeated Identifies on the same connection
     /// do not re-fire; every new connection fires once, also when an older
-    /// connection to the same peer is still open. The callback runs on the
-    /// swarm driver task, so it must return promptly; do real work on its own
-    /// task.
+    /// connection to the same peer is still open. Connections already
+    /// identified before the handler is installed are not reported. The
+    /// callback runs on the swarm driver task, so it must return promptly; do
+    /// real work on its own task.
     pub fn set_peer_connect_handler(&self, handler: Option<PeerConnectHandler>) -> Result<()> {
         let mut slot = self
             .peer_connect_handler
