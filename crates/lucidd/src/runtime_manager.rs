@@ -2503,15 +2503,19 @@ fn vulkan_device_argument(
 }
 
 /// Summary `(backend, name, dedicated VRAM, device count, integrated)` from a
-/// `--list-devices` listing: the devices llama.cpp uses, not the adapters
-/// Windows reports. An integrated GPU's Vulkan "total" sums shared system
-/// memory heaps, so it reports no dedicated VRAM here. A discrete GPU's
-/// dedicated VRAM never exceeds its Windows-registry dedicated figure.
+/// `--list-devices` listing.
+type LlamaGpuSummary = (String, Option<String>, Option<u64>, u32, bool);
+
+/// Build a [`LlamaGpuSummary`] from a `--list-devices` listing: the devices
+/// llama.cpp uses, not the adapters Windows reports. An integrated GPU's
+/// Vulkan "total" sums shared system memory heaps, so it reports no dedicated
+/// VRAM here. A discrete GPU's dedicated VRAM never exceeds its
+/// Windows-registry dedicated figure.
 fn summarize_llama_devices(
     devices: &[LlamaDevice],
     adapters: &[WindowsDisplayAdapter],
     total_ram_bytes: u64,
-) -> Option<(String, Option<String>, Option<u64>, u32, bool)> {
+) -> Option<LlamaGpuSummary> {
     let gpus: Vec<&LlamaDevice> = devices
         .iter()
         .filter(|d| is_gpu_backend(&d.backend))
@@ -5069,13 +5073,12 @@ mod tests {
         let enum_driver = format!(
             "{ENUM}\\VEN_10DE&DEV_2684&SUBSYS_A&REV_A1\\INST_0\r\n    Driver    REG_SZ    {{4d36e968-e325-11ce-bfc1-08002be10318}}\\0001\r\n"
         );
-        let service_instances = format!(
+        let service_instances =
             "HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\nvlddmkm\\Enum\r\n\
                  0    REG_SZ    PCI\\VEN_10DE&DEV_2684&SUBSYS_A&REV_A1\\INST_0\r\n\
-                 Count    REG_DWORD    0x1\r\n"
-        );
+                 Count    REG_DWORD    0x1\r\n";
         let adapters =
-            parse_windows_display_adapters(&names, &memory, "", &enum_driver, &service_instances);
+            parse_windows_display_adapters(&names, &memory, "", &enum_driver, service_instances);
         assert!(!adapters[0].present, "no Enum instance backs \\0000");
         assert!(adapters[1].present, "\\0001 is the live card");
         let (name, vram, devices, integrated) =
@@ -5101,14 +5104,13 @@ mod tests {
             "{ENUM}\\VEN_10DE&DEV_2684&SUBSYS_A&REV_A1\\INST_0\r\n    Driver    REG_SZ    {{4d36e968-e325-11ce-bfc1-08002be10318}}\\0000\r\n\r\n\
              {ENUM}\\VEN_10DE&DEV_2684&SUBSYS_A&REV_A1\\INST_1\r\n    Driver    REG_SZ    {{4d36e968-e325-11ce-bfc1-08002be10318}}\\0001\r\n"
         );
-        let service_instances = format!(
+        let service_instances =
             "HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\nvlddmkm\\Enum\r\n\
                  0    REG_SZ    PCI\\VEN_10DE&DEV_2684&SUBSYS_A&REV_A1\\INST_0\r\n\
                  1    REG_SZ    PCI\\VEN_10DE&DEV_2684&SUBSYS_A&REV_A1\\INST_1\r\n\
-                 Count    REG_DWORD    0x2\r\n"
-        );
+                 Count    REG_DWORD    0x2\r\n";
         let adapters =
-            parse_windows_display_adapters(&names, &memory, "", &enum_driver, &service_instances);
+            parse_windows_display_adapters(&names, &memory, "", &enum_driver, service_instances);
         let (_, vram, devices, integrated) =
             summarize_windows_display_adapters(&adapters, 64 * GIB).unwrap();
         assert_eq!(devices, 2, "two identical present cards stay two");
@@ -5145,17 +5147,16 @@ mod tests {
         );
         // `Services\nvlddmkm\Enum` lists only the present card; the AMD
         // service has no Enum key because that iGPU is not present.
-        let service_instances = format!(
+        let service_instances =
             "HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\nvlddmkm\\Enum\r\n\
                  0    REG_SZ    PCI\\VEN_10DE&DEV_2C05&SUBSYS_53101462&REV_A1\\E475067F962DB04800\r\n\
-                 Count    REG_DWORD    0x1\r\n"
-        );
+                 Count    REG_DWORD    0x1\r\n";
         let adapters = parse_windows_display_adapters(
             &names,
             &memory,
             &enum_flags,
             &enum_driver,
-            &service_instances,
+            service_instances,
         );
         assert!(!adapters[0].present);
         assert!(adapters[1].present);
