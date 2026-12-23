@@ -4074,9 +4074,10 @@ fn failover_offline_peer_is_not_relabelled_busy() {
 }
 
 /// A remote peer controls the `Rejected` reason text. A reason that merely
-/// contains relay-open wording must not be relabelled busy.
+/// contains relay-open wording must not be relabelled busy. (A peer that
+/// sends the real busy reason is busy, by design.)
 #[test]
-fn failover_rejected_reason_cannot_spoof_busy() {
+fn failover_relay_open_wording_in_a_refusal_is_not_busy() {
     for spoof in [
         "peer refused: open live relay please retry",
         "peer refused: read live relay frame length is 4",
@@ -4085,7 +4086,7 @@ fn failover_rejected_reason_cannot_spoof_busy() {
         let err = select_failover_error(vec![RouterError::Relay(spoof.into())]);
         assert!(
             !is_busy_dispatch_error(&err),
-            "a peer-controlled reason must not become busy: {err}"
+            "relay-open wording in a refusal must not become busy: {err}"
         );
         assert!(
             matches!(&err, RouterError::Relay(reason) if reason == spoof),
@@ -4106,14 +4107,14 @@ fn failover_rejected_reason_cannot_spoof_busy() {
     );
     assert!(
         !is_busy_dispatch_error(&err),
-        "a peer-controlled reason must not become busy: {err}"
+        "relay-open wording in a refusal must not become busy: {err}"
     );
 }
 
 /// Any explicit refusal from a peer that answered outranks an earlier (or
 /// later) offline peer's transport error. These are the real first-admission
-/// refusals the serving side sends in a `Rejected` frame; only the queued
-/// re-check adds the `policy: ` prefix.
+/// refusals the serving side sends in a `Rejected` frame; some carry a
+/// `policy: ` prefix.
 #[test]
 fn failover_peer_refusal_outranks_transport() {
     // `Rejected { reason }` carries the raw `prepare_inbound_relay` error:

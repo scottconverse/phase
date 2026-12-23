@@ -341,7 +341,7 @@ fn worker_dispatch_error(error: WorkerError) -> RouterError {
 }
 
 /// Dispatch failures that mean "no capacity right now", not "broken":
-/// a full local queue, a worker at capacity, or every peer refusing busy.
+/// a full local queue, a worker at capacity, or a peer refusing busy.
 pub(crate) fn is_busy_dispatch_error(error: &RouterError) -> bool {
     match error {
         RouterError::Worker(WorkerError::Capacity) => true,
@@ -350,9 +350,10 @@ pub(crate) fn is_busy_dispatch_error(error: &RouterError) -> bool {
     }
 }
 
-/// Relay failures that are explicit refusals from a peer that answered
-/// (`peer refused: ...`), not transport or local failures. A busy refusal is
-/// a retry signal and ranks separately. Ranked above transport failures
+/// Relay failures that a peer that answered reported back
+/// (`peer refused: ...`: a policy or authorization refusal, or a failure the
+/// peer hit while serving), not transport or local failures. A busy refusal
+/// is a retry signal and ranks separately. Ranked above transport failures
 /// during failover so an offline peer cannot hide them.
 fn is_peer_refusal(error: &RouterError) -> bool {
     matches!(error, RouterError::Relay(reason) if reason.starts_with("peer refused: "))
@@ -384,7 +385,7 @@ const FAILOVER_LOG_REASON_MAX_CHARS: usize = 120;
 
 /// One attempt's error reduced to a log-safe, bounded summary. A remote peer
 /// controls the `Rejected` reason text, so the failover log lines never
-/// print that text raw: known refusal categories become fixed labels, and
+/// print that text raw: every peer refusal becomes one fixed label, and
 /// any other error text has control characters removed, whitespace
 /// collapsed, and length capped. (The HTTP handlers still log the one
 /// surfaced error as they did before.)
