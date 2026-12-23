@@ -2162,37 +2162,87 @@ fn warn_probe_failure(reason: &str) {
     );
 }
 
-/// Run `<llama-server> -v --list-devices` from the binary's own directory
-/// (ggml searches the current working directory for `ggml-*.dll` plugins on
-/// Windows) with a fixed minimal environment and a 5 s timeout. `-v` must
-/// precede `--list-devices`: the verbose `ggml_vulkan` lines carry each
-/// device's `uma` flag (Vulkan physical device type), and `--list-devices`
-/// exits during argument parsing.
-fn query_llama_devices(binary: &Path) -> Option<Vec<LlamaDevice>> {
-    let directory = binary.parent()?;
+/// Run `<llama-server> [--rpc <rpc>] -v --list-devices` from the binary's own
+/// directory (ggml searches the current working directory for `ggml-*.dll`
+/// plugins on Windows) with a fixed minimal environment and a 5 s timeout.
+/// `-v` must precede `--list-devices`: the verbose `ggml_vulkan` lines carry
+/// each device's `uma` flag (Vulkan physical device type), and
+/// `--list-devices` exits during argument parsing.
+fn run_llama_list_devices(binary: &Path, rpc: Option<&str>) -> Result<Vec<LlamaDevice>, String> {
+    let directory = binary
+        .parent()
+        .ok_or_else(|| "llama-server --list-devices could not resolve its directory".to_string())?;
     let mut cmd = std::process::Command::new(binary);
     hide_windows_console(&mut cmd);
     apply_minimal_tool_env(&mut cmd);
     cmd.current_dir(directory);
+    if let Some(rpc) = rpc {
+        cmd.arg("--rpc").arg(rpc);
+    }
     cmd.arg("-v").arg("--list-devices").stdin(Stdio::null());
-    let out = match run_command_with_timeout(&mut cmd, LLAMA_LIST_DEVICES_TIMEOUT) {
-        Ok(out) => out,
-        Err(failure) => {
-            warn_probe_failure(&format!("llama-server --list-devices {}", failure.reason()));
-            return None;
-        }
+    let label = if rpc.is_some() {
+        "llama-server --rpc --list-devices"
+    } else {
+        "llama-server --list-devices"
     };
+    let out = run_command_with_timeout(&mut cmd, LLAMA_LIST_DEVICES_TIMEOUT)
+        .map_err(|failure| format!("{label} {}", failure.reason()))?;
     let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
     // Some ggml builds print the device list to stderr.
     text.push('\n');
     text.push_str(&String::from_utf8_lossy(&out.stderr));
     let devices = parse_llama_list_devices(&text);
     if devices.is_empty() {
-        warn_probe_failure("llama-server --list-devices listed no GPU devices");
-        None
+        Err(format!("{label} listed no GPU devices"))
     } else {
-        Some(devices)
+        Ok(devices)
     }
+}
+
+/// `--list-devices` for a verified binary, with a failure logged through
+/// [`warn_probe_failure`].
+fn query_llama_devices(binary: &Path) -> Option<Vec<LlamaDevice>> {
+    match run_llama_list_devices(binary, None) {
+        Ok(devices) => Some(devices),
+        Err(reason) => {
+            warn_probe_failure(&reason);
+            None
+        }
+    }
+}
+
+/// Verify the binary the way the startup probe does: regular file, parent
+/// directory not a symlink, canonical path, optional pinned digest. Returns
+/// the canonical path or a path-free reason.
+fn verify_llama_binary(binary: &Path, expected_sha256: Option<&str>) -> Result<PathBuf, String> {
+    let metadata = fs::symlink_metadata(binary)
+        .map_err(|error| format!("cannot inspect the llama-server binary ({})", error.kind()))?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err("llama-server binary is a symlink or not a regular file".to_string());
+    }
+    let parent = binary
+        .parent()
+        .ok_or_else(|| "llama-server directory is missing".to_string())?;
+    let parent_metadata = fs::symlink_metadata(parent).map_err(|error| {
+        format!(
+            "cannot inspect the llama-server directory ({})",
+            error.kind()
+        )
+    })?;
+    if parent_metadata.file_type().is_symlink() || !parent_metadata.is_dir() {
+        return Err("llama-server directory is a symlink or not a directory".to_string());
+    }
+    let canonical = binary
+        .canonicalize()
+        .map_err(|error| format!("cannot resolve the llama-server path ({})", error.kind()))?;
+    if let Some(expected) = expected_sha256 {
+        let actual = sha256_file_hex(&canonical)
+            .map_err(|_| "cannot hash the llama-server binary".to_string())?;
+        if !actual.eq_ignore_ascii_case(expected.trim()) {
+            return Err("llama-server SHA-256 does not match the pinned digest".to_string());
+        }
+    }
+    Ok(canonical)
 }
 
 /// The one verified path to `llama-server --list-devices`: canonicalize the
@@ -2204,59 +2254,67 @@ fn verified_llama_devices(
     binary: &Path,
     expected_sha256: Option<&str>,
 ) -> Option<Vec<LlamaDevice>> {
-    let metadata = match fs::symlink_metadata(binary) {
-        Ok(metadata) => metadata,
-        Err(error) => {
-            warn_probe_failure(&format!(
-                "cannot inspect the llama-server binary ({})",
-                error.kind()
-            ));
+    let canonical = match verify_llama_binary(binary, expected_sha256) {
+        Ok(canonical) => canonical,
+        Err(reason) => {
+            warn_probe_failure(&reason);
             return None;
         }
     };
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
-        warn_probe_failure("llama-server binary is a symlink or not a regular file");
-        return None;
-    }
-    let parent = binary.parent()?;
-    let parent_metadata = match fs::symlink_metadata(parent) {
-        Ok(metadata) => metadata,
-        Err(error) => {
-            warn_probe_failure(&format!(
-                "cannot inspect the llama-server directory ({})",
-                error.kind()
-            ));
-            return None;
-        }
-    };
-    if parent_metadata.file_type().is_symlink() || !parent_metadata.is_dir() {
-        warn_probe_failure("llama-server directory is a symlink or not a directory");
-        return None;
-    }
-    let canonical = match binary.canonicalize() {
-        Ok(path) => path,
-        Err(error) => {
-            warn_probe_failure(&format!(
-                "cannot resolve the llama-server path ({})",
-                error.kind()
-            ));
-            return None;
-        }
-    };
-    if let Some(expected) = expected_sha256 {
-        let actual = match sha256_file_hex(&canonical) {
-            Ok(actual) => actual,
-            Err(_) => {
-                warn_probe_failure("cannot hash the llama-server binary");
-                return None;
-            }
-        };
-        if !actual.eq_ignore_ascii_case(expected.trim()) {
-            warn_probe_failure("llama-server SHA-256 does not match the pinned digest");
-            return None;
-        }
-    }
     llama_list_devices_cached(&canonical)
+}
+
+/// `--device` value for one `llama-server` spawn that has `--rpc` endpoints.
+/// The RPC device names are never guessed from the endpoint count (a helper
+/// can expose several GPUs, endpoints can repeat, and an unreachable helper
+/// registers nothing): the verified binary is asked with
+/// `--rpc <endpoints> -v --list-devices` (same verification, working
+/// directory, timeout and kill+wait helper as the startup probe), and every
+/// `RPC*` device it lists goes ahead of the pinned local device in listed
+/// order. `None` means the pin is skipped for this spawn (no `--device`,
+/// upstream's default selection) and one warning is logged: a guessed list
+/// would change which helper gets which tensor-split weight or make
+/// llama-server exit with "invalid device". Blocking: callers on async
+/// threads must call it from `tokio::task::spawn_blocking`.
+pub fn rpc_spawn_device_argument(
+    binary: &Path,
+    expected_sha256: Option<&str>,
+    rpc_servers: &[String],
+    local_device: &str,
+) -> Option<String> {
+    if rpc_servers.is_empty() {
+        return Some(local_device.to_string());
+    }
+    let skip = |reason: &str| -> Option<String> {
+        tracing::warn!(
+            reason,
+            "local GPU pin skipped for this spawn; llama-server runs with its default device selection"
+        );
+        None
+    };
+    let normalized: Vec<&str> = rpc_servers.iter().map(|server| server.trim()).collect();
+    let mut seen = std::collections::HashSet::with_capacity(normalized.len());
+    for endpoint in &normalized {
+        if endpoint.is_empty() || !seen.insert(*endpoint) {
+            return skip("the --rpc endpoint list has an empty or duplicate entry");
+        }
+    }
+    if crate::worker_llama::validate_loopback_rpc_servers(rpc_servers).is_err() {
+        return skip("the --rpc endpoint list is not a valid loopback list");
+    }
+    let canonical = match verify_llama_binary(binary, expected_sha256) {
+        Ok(canonical) => canonical,
+        Err(reason) => return skip(&reason),
+    };
+    let joined = normalized.join(",");
+    let listed = match run_llama_list_devices(&canonical, Some(&joined)) {
+        Ok(devices) => devices,
+        Err(reason) => return skip(&reason),
+    };
+    match rpc_pinned_device_list(rpc_servers, &listed, local_device) {
+        Some(device_list) => Some(device_list),
+        None => skip("the listed RPC devices do not match the --rpc endpoints one-to-one"),
+    }
 }
 
 /// `--list-devices` for a canonical `binary`, cached until the binary changes
@@ -2522,12 +2580,28 @@ fn vulkan_device_argument(
 /// must then omit `--device` and let llama.cpp pick its default device set.
 pub fn rpc_pinned_device_list(
     endpoints: &[String],
-    _listed: &[LlamaDevice],
+    listed: &[LlamaDevice],
     local_device: &str,
 ) -> Option<String> {
-    let mut names: Vec<String> = (0..endpoints.len())
-        .map(|index| format!("RPC{index}"))
+    let mut unique: Vec<&str> = Vec::with_capacity(endpoints.len());
+    for endpoint in endpoints {
+        let trimmed = endpoint.trim();
+        if trimmed.is_empty() || unique.contains(&trimmed) {
+            return None;
+        }
+        unique.push(trimmed);
+    }
+    if unique.is_empty() {
+        return Some(local_device.to_string());
+    }
+    let mut names: Vec<String> = listed
+        .iter()
+        .filter(|device| device.backend.eq_ignore_ascii_case("rpc"))
+        .map(|device| format!("RPC{}", device.index))
         .collect();
+    if names.len() != unique.len() {
+        return None;
+    }
     names.push(local_device.to_string());
     Some(names.join(","))
 }
@@ -5062,10 +5136,7 @@ mod tests {
 
         // Duplicate endpoint strings: llama.cpp registers one device for
         // them, so the tensor-split weights no longer line up one-to-one.
-        let duplicate: Vec<String> = vec![
-            "127.0.0.1:50052".into(),
-            " 127.0.0.1:50052 ".into(),
-        ];
+        let duplicate: Vec<String> = vec!["127.0.0.1:50052".into(), " 127.0.0.1:50052 ".into()];
         assert_eq!(
             rpc_pinned_device_list(&duplicate, &two, "Vulkan0"),
             None,
@@ -5080,6 +5151,113 @@ mod tests {
         assert_eq!(
             rpc_pinned_device_list(&[], &two, "Vulkan1").as_deref(),
             Some("Vulkan1")
+        );
+    }
+
+    #[test]
+    fn rpc_spawn_device_argument_uses_listed_devices_and_skips_when_mismatched() {
+        let dir = TempDir::new().unwrap();
+        let listing = "Available devices:\n  \
+             Vulkan0: NVIDIA GeForce RTX 5070 Ti (15995 MiB, 15227 MiB free)\n  \
+             RPC0: 127.0.0.1:51053 (15995 MiB, 15223 MiB free)\n  \
+             RPC1: 127.0.0.1:51054 (15995 MiB, 15223 MiB free)\n";
+        let binary = write_fake_llama_server(dir.path(), listing);
+        let sha = sha256_file_hex(&binary).unwrap();
+        let endpoints: Vec<String> = vec!["127.0.0.1:51053".into(), "127.0.0.1:51054".into()];
+        // Two endpoints, two listed RPC devices: helpers first, local last.
+        assert_eq!(
+            rpc_spawn_device_argument(&binary, Some(&sha), &endpoints, "Vulkan0").as_deref(),
+            Some("RPC0,RPC1,Vulkan0")
+        );
+
+        // More endpoints than listed RPC devices (a helper down at spawn):
+        // the pin is skipped, never guessed.
+        let one_more: Vec<String> = vec![
+            "127.0.0.1:51053".into(),
+            "127.0.0.1:51054".into(),
+            "127.0.0.1:51055".into(),
+        ];
+        assert_eq!(
+            rpc_spawn_device_argument(&binary, Some(&sha), &one_more, "Vulkan0"),
+            None
+        );
+
+        // Duplicate endpoint strings: skipped.
+        let duplicate: Vec<String> = vec!["127.0.0.1:51053".into(), " 127.0.0.1:51053 ".into()];
+        assert_eq!(
+            rpc_spawn_device_argument(&binary, Some(&sha), &duplicate, "Vulkan0"),
+            None
+        );
+
+        // No endpoints: the local pin is returned without a probe.
+        assert_eq!(
+            rpc_spawn_device_argument(Path::new("/nonexistent/llama-server"), None, &[], "Vulkan1")
+                .as_deref(),
+            Some("Vulkan1")
+        );
+
+        // A mismatching digest is rejected before the binary runs.
+        assert_eq!(
+            rpc_spawn_device_argument(&binary, Some(&"0".repeat(64)), &endpoints, "Vulkan0"),
+            None
+        );
+    }
+
+    #[test]
+    fn skipped_rpc_pin_logs_one_warning_without_paths() {
+        let _lock = PROBE_WARN_CALLSITE_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        #[derive(Clone, Default)]
+        struct SharedBuffer(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for SharedBuffer {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for SharedBuffer {
+            type Writer = SharedBuffer;
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+        let dir = TempDir::new().unwrap();
+        let binary = write_failing_llama_server(dir.path(), 3);
+        let endpoints: Vec<String> = vec!["127.0.0.1:51053".into()];
+        // Warm the callsite once before installing the capture subscriber.
+        assert_eq!(
+            rpc_spawn_device_argument(&binary, None, &endpoints, "Vulkan0"),
+            None
+        );
+        let buffer = SharedBuffer::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(buffer.clone())
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .finish();
+        let guard = tracing::subscriber::set_default(subscriber);
+        tracing::callsite::rebuild_interest_cache();
+        assert_eq!(
+            rpc_spawn_device_argument(&binary, None, &endpoints, "Vulkan0"),
+            None
+        );
+        drop(guard);
+        let logs = String::from_utf8_lossy(&buffer.0.lock().unwrap()).into_owned();
+        assert_eq!(
+            logs.matches("local GPU pin skipped").count(),
+            1,
+            "exactly one warning for the skipped pin: {logs}"
+        );
+        assert!(logs.contains("WARN"), "{logs}");
+        assert!(logs.contains("exited with status 3"), "{logs}");
+        let dir_text = dir.path().to_string_lossy().to_string();
+        assert!(
+            !logs.contains(&dir_text),
+            "skip log must not leak a path: {logs}"
         );
     }
 

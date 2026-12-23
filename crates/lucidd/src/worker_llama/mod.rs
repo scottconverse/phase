@@ -1683,6 +1683,12 @@ impl LlamaCppWorker {
         let attach_failures = rpc_peer_proxies
             .as_ref()
             .map(rpc_peers::RpcPeerProxySet::attach_failures);
+        let device_argument = resolve_spawn_device(
+            &spawn_config.server_binary_path,
+            spawn_config.device.as_deref(),
+            &rpc_endpoints,
+        )
+        .await;
         let mut child = llama_server_command(
             &spawn_config.server_binary_path,
             &model_path,
@@ -1695,7 +1701,7 @@ impl LlamaCppWorker {
             &rpc_endpoints,
             spawn_config.tensor_split.as_deref(),
             spawn_config.kv_cache_q8,
-            spawn_config.device.as_deref(),
+            device_argument.as_deref(),
         )
         .and_then(spawn_llama_child)
         .map_err(|e| WorkerError::Other(format!("spawn llama-server: {e}")))?;
@@ -2803,6 +2809,49 @@ fn resolve_model_path(model_dir: &Path, model_id: &str) -> Result<PathBuf, Strin
     Ok(canon)
 }
 
+/// Final `--device` argument for one spawn. Without `--rpc` endpoints the
+/// pinned local device is passed unchanged. With endpoints the RPC device
+/// names are never assumed from the endpoint count: the verified binary is
+/// asked (`--rpc <list> -v --list-devices`) so a multi-GPU helper, a
+/// duplicate endpoint or a helper that is down at spawn cannot move a
+/// tensor-split weight to the wrong GPU or make llama-server exit with
+/// "invalid device". When the listing fails or does not match one-to-one the
+/// pin is skipped for this spawn (`None` = no `--device`, upstream's default
+/// device selection) with one warning. Blocking work runs on the blocking
+/// pool, never on an async thread.
+async fn resolve_spawn_device(
+    binary: &Path,
+    device: Option<&str>,
+    rpc_servers: &[String],
+) -> Option<String> {
+    let device = device?;
+    if rpc_servers.is_empty() {
+        return Some(device.to_string());
+    }
+    let binary = binary.to_path_buf();
+    let rpc_servers: Vec<String> = rpc_servers.to_vec();
+    let local_device = device.to_string();
+    match tokio::task::spawn_blocking(move || {
+        crate::runtime_manager::rpc_spawn_device_argument(
+            &binary,
+            None,
+            &rpc_servers,
+            &local_device,
+        )
+    })
+    .await
+    {
+        Ok(device) => device,
+        Err(error) => {
+            tracing::warn!(
+                reason = %error,
+                "local GPU pin skipped for this spawn; device listing task failed"
+            );
+            None
+        }
+    }
+}
+
 /// Build the fully configured `llama-server` command for one spawn. Kept
 /// separate from spawning so the exact argv/env contract is unit-testable.
 /// Callers spawn it immediately and wait on `/health` separately.
@@ -2923,29 +2972,15 @@ fn llama_server_command(
         }
     }
     if let Some(device) = device {
-        // Exact device name from `--list-devices` (`VulkanN`); the pinned
-        // `llama-server` rejects unknown names with exit status 1.
-        //
-        // `--device` replaces llama.cpp's default device set. That default
-        // set is where `--rpc` devices come from (RPC servers are registered
-        // as `RPC0..`, in `--rpc` endpoint order, ahead of the local GPUs),
-        // so a sharded spawn must name the RPC devices too, in the same
-        // order `--tensor-split` expects: helpers first, this host's device
-        // last. Each RPC endpoint is planned as one single-GPU helper (one
-        // tensor-split weight each; the managed `ggml-rpc-server` is pinned
-        // to one device too). `--device` also has to follow `--rpc`:
-        // llama.cpp parses arguments in order and validates names against
-        // the devices registered so far (b13526 `parse_device_list`).
-        let device_list = if rpc_servers.is_empty() {
-            device.to_string()
-        } else {
-            let mut names: Vec<String> = (0..rpc_servers.len())
-                .map(|index| format!("RPC{index}"))
-                .collect();
-            names.push(device.to_string());
-            names.join(",")
-        };
-        cmd.arg("--device").arg(device_list);
+        // Complete `--device` value resolved by [`resolve_spawn_device`]: the
+        // pinned local device alone (`VulkanN` from `--list-devices`), or for
+        // a sharded spawn every `RPC*` device the binary actually lists for
+        // the `--rpc` endpoints followed by the local device, in the order
+        // `--tensor-split` expects (helpers first). `--device` replaces
+        // llama.cpp's default device set and names are validated against the
+        // devices registered so far, so it must follow `--rpc` (b13526
+        // `parse_device_list`).
+        cmd.arg("--device").arg(device);
     }
     // Capture stdout/stderr so the supervisor can drain them (otherwise
     // a chatty child fills its pipe and blocks).
@@ -3496,6 +3531,12 @@ async fn supervise(
                 }
                 let attach_failures =
                     rpc_peer_proxies.map(rpc_peers::RpcPeerProxySet::attach_failures);
+                let device_argument = resolve_spawn_device(
+                    &config.server_binary_path,
+                    config.device.as_deref(),
+                    rpc_endpoints,
+                )
+                .await;
                 match llama_server_command(
                     &config.server_binary_path,
                     model_path,
@@ -3508,7 +3549,7 @@ async fn supervise(
                     rpc_endpoints,
                     config.tensor_split.as_deref(),
                     config.kv_cache_q8,
-                    config.device.as_deref(),
+                    device_argument.as_deref(),
                 )
                 .and_then(spawn_llama_child)
                 {
