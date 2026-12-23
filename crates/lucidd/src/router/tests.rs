@@ -4161,6 +4161,106 @@ fn failover_peer_refusal_outranks_transport() {
     );
 }
 
+/// When this node refused to dispatch to the first peer, a later peer's
+/// refusal does not replace that local refusal. Busy still wins.
+#[test]
+fn failover_first_attempt_local_refusal_is_not_replaced_by_a_peer_refusal() {
+    let local_reason = "peer trust tier changed before dispatch";
+    let local = || RouterError::Refused {
+        reason: local_reason.into(),
+    };
+    let peer_refusal = "peer refused: compute sharing is disabled on this node";
+
+    let err = select_failover_error(vec![local(), RouterError::Relay(peer_refusal.into())]);
+    assert!(
+        matches!(&err, RouterError::Refused { reason } if reason == local_reason),
+        "the local refusal of the first attempt must be kept: {err}"
+    );
+
+    let busy = format!("peer refused: {}", queue::QUEUE_FULL_REASON);
+    let err = select_failover_error(vec![local(), RouterError::Relay(busy)]);
+    assert!(is_busy_dispatch_error(&err), "busy still wins: {err}");
+}
+
+/// The ranking is applied by the real failover path, not only by the helper:
+/// the first peer has no relay handler (a transport failure), and the
+/// fallback peer answers with an authorization refusal. The caller gets the
+/// fallback's refusal, not the first peer's transport error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failover_through_the_router_surfaces_the_fallback_refusal() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = NodeIdentity::generate();
+    let client_net = discovery_for(&client);
+    let observer = *client_net.local_peer_id();
+    let runtime =
+        Arc::new(EvidenceRuntime::open(dir.path().join("evidence.log"), observer).unwrap());
+    let transport = Arc::new(MockDht::default());
+    let cid = loaded_test_model_cid();
+    // The fallback authorizes no submitter, so it refuses this client.
+    let refusing_policy = Arc::new(PolicyEngine::new_for_tests(
+        PolicyConfig::default(),
+        PolicyState::default(),
+    ));
+    let mut providers = Vec::new();
+    for answers in [false, true] {
+        let identity = NodeIdentity::generate();
+        let net = discovery_for(&identity);
+        if answers {
+            let registry = Arc::new(ModelRegistry::new(identity.clone(), transport.clone()));
+            registry
+                .advertise_loaded(sample_caps("qwen3-mini", 1))
+                .await
+                .unwrap();
+            net.set_job_relay_stream_handler(Some(make_inbound_relay_stream_handler(
+                Arc::new(SpyWorker::new()),
+                registry,
+                refusing_policy.clone(),
+            )))
+            .unwrap();
+        }
+        dial_loopback_fixture(&client_net, &net).await;
+        runtime
+            .set_operator_override(
+                *net.local_peer_id(),
+                OperatorOverride {
+                    pinned: true,
+                    blocked: false,
+                },
+            )
+            .unwrap();
+        providers.push(net);
+    }
+    let first = *providers[0].local_peer_id();
+    let fallback = *providers[1].local_peer_id();
+    let router = Router::new(
+        None,
+        Arc::new(ModelRegistry::new(client.clone(), transport)),
+        Arc::new(PolicyEngine::new_for_tests(
+            PolicyConfig::default(),
+            PolicyState::default(),
+        )),
+        client.clone(),
+        client_net,
+    )
+    .with_evidence_runtime(runtime);
+    let decision = RouteDecision {
+        local_only: false,
+        via: RouteVia::Peer { peer_id: first },
+        model_id: cid.clone(),
+        fallback_peers: vec![fallback],
+        explanation: "test providers".into(),
+    };
+    let job = deterministic_inference_manifest(&client, &cid);
+    let err = match router.execute(&decision, job).await {
+        Ok(_) => panic!("both peers must fail"),
+        Err(err) => err,
+    };
+    assert!(
+        is_peer_refusal(&err),
+        "the fallback's refusal must be surfaced, not the first peer's transport error: {err}"
+    );
+}
+
 /// Busy outranks any other peer refusal in either order.
 #[test]
 fn failover_busy_outranks_peer_refusal() {

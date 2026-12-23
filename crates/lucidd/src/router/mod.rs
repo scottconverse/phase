@@ -361,21 +361,29 @@ fn is_peer_refusal(error: &RouterError) -> bool {
 }
 
 /// Pick the error to surface after every peer attempt failed before any
-/// output. Rank: busy (the caller retries on `503`), then any explicit
-/// refusal from a peer that answered, then any other failure. Among equals
-/// the first attempt's error is kept.
+/// output. Rank: busy (the caller retries on `503`), then any refusal from a
+/// peer that answered, then any other failure. Among equals the first
+/// attempt's error is kept.
+///
+/// When this node itself refused to dispatch to the first peer (for example
+/// its trust tier changed after routing), that local refusal ranks with the
+/// peer refusals, so a later peer's refusal does not replace it.
 fn select_failover_error(errors: Vec<RouterError>) -> RouterError {
     errors
         .into_iter()
-        .min_by_key(|error| {
+        .enumerate()
+        .min_by_key(|(index, error)| {
+            let first_attempt_local_refusal =
+                *index == 0 && matches!(error, RouterError::Refused { .. });
             if is_busy_dispatch_error(error) {
                 0u8
-            } else if is_peer_refusal(error) {
+            } else if is_peer_refusal(error) || first_attempt_local_refusal {
                 1
             } else {
                 2
             }
         })
+        .map(|(_, error)| error)
         .expect("first error present")
 }
 
