@@ -801,8 +801,9 @@ fn relay_reservation_target(raw: &str) -> Result<(PeerId, String), String> {
 }
 
 /// Whether this node installs the connection-triggered DHT re-announcement
-/// hook. Tor Join-Only, ConsumeOnly and Infrastructure nodes do not publish
-/// model records, so they skip it entirely.
+/// hook. Tor Join-Only, ConsumeOnly and Infrastructure nodes run no local
+/// model worker for the network, so they skip it. (A content server in one
+/// of these modes keeps its normal refresh timer.)
 fn installs_peer_republisher(tor_socks5_active: bool, mode: NodeMode) -> bool {
     !tor_socks5_active && !matches!(mode, NodeMode::ConsumeOnly | NodeMode::Infrastructure)
 }
