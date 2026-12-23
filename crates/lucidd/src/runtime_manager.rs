@@ -2303,10 +2303,14 @@ struct GpuMemoryFacts {
 ///    dedicated card reports only its device-local heap, while an integrated
 ///    device's listing sums every heap (ggml-vulkan), so a claim far above
 ///    the registry figure includes shared memory;
-/// 3. a claim that is more than 3/5 of physical RAM is shared memory. This is
-///    never wrong in the dangerous direction (an over-sized budget): a rare
-///    discrete card with more VRAM than 3/5 of RAM is treated as shared and
-///    gets the smaller RAM-based budget;
+/// 3. a claim that is more than 3/5 of physical RAM is shared memory. This
+///    only applies to names that are not recognized discrete cards: on the
+///    registry path the claim IS the card's own registry dedicated memory, and
+///    a discrete card (RX 6800 16 GB on 24 GB RAM, RTX 5090 32 GB on 32 GB
+///    RAM) legitimately has more VRAM than 3/5 of RAM. For a recognized
+///    discrete card the claim is never treated as shared, so no rule can give
+///    it a budget above its own dedicated memory. It stays on for unknown and
+///    integrated-looking names (an APU with a large carve-out);
 /// 4. the adapter name, only as a last tie-break.
 fn gpu_is_integrated(
     name: &str,
@@ -2324,7 +2328,10 @@ fn gpu_is_integrated(
         }
     }
     if let Some(claim) = claimed_dedicated_bytes {
-        if facts.total_ram_bytes > 0 && claim > facts.total_ram_bytes.saturating_mul(3) / 5 {
+        if facts.total_ram_bytes > 0
+            && claim > facts.total_ram_bytes.saturating_mul(3) / 5
+            && !is_discrete_gpu_name(name)
+        {
             return true;
         }
     }
@@ -2347,9 +2354,9 @@ fn is_discrete_gpu_name(name: &str) -> bool {
     false
 }
 
-/// Intel UHD/Iris and Core Ultra "Arc(TM) Graphics" / "Arc(TM) 140V GPU"
-/// adapters are integrated; discrete Arc cards carry an A/B model number
-/// (`A770`, `B580`, `Pro A60`).
+/// Intel UHD/Iris and Core Ultra "Arc(TM) Graphics" / "Arc(TM) 140V GPU" /
+/// "Arc(TM) Pro 140T" adapters are integrated; discrete Arc cards carry an
+/// A/B model number (`A770`, `B580`, `Pro A60`), so "pro" alone is not enough.
 fn intel_name_is_discrete(lower: &str) -> bool {
     if lower.contains("uhd") || lower.contains("hd graphics") || lower.contains("iris") {
         return false;
@@ -2359,22 +2366,25 @@ fn intel_name_is_discrete(lower: &str) -> bool {
     };
     rest.split(|c: char| !c.is_ascii_alphanumeric())
         .any(|token| {
-            token == "pro"
-                || (matches!(token.len(), 3 | 4)
-                    && token.starts_with(|c: char| c.is_ascii_alphabetic())
-                    && token[1..].chars().all(|c| c.is_ascii_digit()))
+            matches!(token.len(), 3 | 4)
+                && token.starts_with(|c: char| c.is_ascii_alphabetic())
+                && token[1..].chars().all(|c| c.is_ascii_digit())
         })
 }
 
 /// AMD integrated graphics (Radeon(TM) Graphics, 780M, 8060S, Vega 8/11
-/// Graphics) return `false`; Radeon RX without "Graphics" (RX 7900 XTX,
-/// RX Vega 64), Radeon Pro / AI PRO, FirePro, Radeon VII and old R9/R7/HD
-/// cards return `true`.
+/// Graphics, Radeon Pro Graphics APU) return `false`; Radeon RX without
+/// "Graphics" (RX 7900 XTX, RX Vega 64), Radeon Pro / AI PRO with a model
+/// number, FirePro, Radeon VII and old R9/R7/HD cards return `true`.
 fn amd_name_is_discrete(lower: &str) -> bool {
     if lower.contains("vega") && lower.contains("graphics") {
         return false;
     }
-    if lower.contains("pro") || lower.contains("firepro") || lower.contains("radeon vii") {
+    let has_model_number = lower.chars().any(|c| c.is_ascii_digit());
+    if lower.contains("firepro") || lower.contains("radeon vii") {
+        return true;
+    }
+    if lower.contains("pro") && has_model_number {
         return true;
     }
     if lower.contains("rx") && !lower.contains("graphics") {
@@ -4860,7 +4870,7 @@ mod tests {
             Case {
                 label: "AMD Radeon Pro Graphics APU, registry only",
                 name: "AMD Radeon Pro Graphics",
-                mib: 2048,
+                mib: 512,
                 uma: None,
                 registry: Some(512 * MIB),
                 ram: 32 * GIB,
