@@ -2142,15 +2142,28 @@ fn query_windows_display_adapters() -> Option<Vec<WindowsDisplayAdapter>> {
     let query_value = |key: &str, value: &str| -> Option<String> {
         run(&["query", key, "/s", "/v", value]).map(|(_, out)| out)
     };
-    let names = query_value(WINDOWS_DISPLAY_CLASS_KEY, "DriverDesc")?;
-    let memory = query_value(
-        WINDOWS_DISPLAY_CLASS_KEY,
-        "HardwareInformation.qwMemorySize",
-    )
-    .unwrap_or_default();
-    let enum_flags = query_value(WINDOWS_DISPLAY_ENUM_KEY, "ConfigFlags").unwrap_or_default();
-    let enum_driver = query_value(WINDOWS_DISPLAY_ENUM_KEY, "Driver").unwrap_or_default();
-    let enum_service = query_value(WINDOWS_DISPLAY_ENUM_KEY, "Service").unwrap_or_default();
+    // The queries are independent, so they run at the same time: the probe
+    // must not take longer than the two sequential queries it replaced.
+    let (names, memory, enum_flags, enum_driver, enum_service) = std::thread::scope(|scope| {
+        let names = scope.spawn(|| query_value(WINDOWS_DISPLAY_CLASS_KEY, "DriverDesc"));
+        let memory = scope.spawn(|| {
+            query_value(
+                WINDOWS_DISPLAY_CLASS_KEY,
+                "HardwareInformation.qwMemorySize",
+            )
+        });
+        let flags = scope.spawn(|| query_value(WINDOWS_DISPLAY_ENUM_KEY, "ConfigFlags"));
+        let driver = scope.spawn(|| query_value(WINDOWS_DISPLAY_ENUM_KEY, "Driver"));
+        let service = scope.spawn(|| query_value(WINDOWS_DISPLAY_ENUM_KEY, "Service"));
+        (
+            names.join().ok().flatten(),
+            memory.join().ok().flatten().unwrap_or_default(),
+            flags.join().ok().flatten().unwrap_or_default(),
+            driver.join().ok().flatten().unwrap_or_default(),
+            service.join().ok().flatten().unwrap_or_default(),
+        )
+    });
+    let names = names?;
     // The service evidence combines the `Enum\PCI` `Service` mapping with,
     // for each driver service, either its present-instance `Enum` list or,
     // when that key is missing, the service key itself (which proves the
@@ -2158,29 +2171,39 @@ fn query_windows_display_adapters() -> Option<Vec<WindowsDisplayAdapter>> {
     // or time out contributes nothing and counts as unknown (present).
     let mut service_evidence = enum_service.clone();
     service_evidence.push('\n');
-    for service in display_driver_services(&names, &enum_driver, &enum_service) {
+    let services = display_driver_services(&names, &enum_driver, &enum_service);
+    let query_service = |service: &str| -> Option<String> {
         // The `Enum` key holds each present instance as a direct value
         // (`0    REG_SZ    PCI\...\<instance>`), so no `/s` is needed.
         let enum_key = format!("{WINDOWS_SERVICES_KEY}\\{service}\\Enum");
         match run(&["query", &enum_key]) {
-            Some((true, out)) => {
-                let has_instance = parse_reg_query_values(&out)
-                    .iter()
-                    .any(|(_, ty, data)| ty == "REG_SZ" && data.trim().contains('\\'));
-                if has_instance {
-                    service_evidence.push_str(&out);
-                    service_evidence.push('\n');
-                }
-            }
+            Some((true, out)) => parse_reg_query_values(&out)
+                .iter()
+                .any(|(_, ty, data)| ty == "REG_SZ" && data.trim().contains('\\'))
+                .then_some(out),
             Some((false, _)) => {
                 let service_key = format!("{WINDOWS_SERVICES_KEY}\\{service}");
-                if let Some((true, out)) = run(&["query", &service_key]) {
-                    service_evidence.push_str(&out);
-                    service_evidence.push('\n');
+                match run(&["query", &service_key]) {
+                    Some((true, out)) => Some(out),
+                    _ => None,
                 }
             }
-            None => {}
+            None => None,
         }
+    };
+    let service_outputs: Vec<Option<String>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = services
+            .iter()
+            .map(|service| scope.spawn(|| query_service(service)))
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().ok().flatten())
+            .collect()
+    });
+    for out in service_outputs.into_iter().flatten() {
+        service_evidence.push_str(&out);
+        service_evidence.push('\n');
     }
     Some(parse_windows_display_adapters(
         &names,
