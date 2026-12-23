@@ -2759,6 +2759,8 @@ async fn spawn_managed_rpc_server(config: &ManagedRpcServerConfig) -> Result<Man
     for (key, value) in &config.extra_env {
         cmd.env(key, value);
     }
+    // Only the Unix guard script reads this.
+    #[cfg(unix)]
     cmd.env("GUARD_PID_PREFIX", GUARD_PID_LINE_PREFIX);
     // ggml also searches the working directory for backend plugins; keep it
     // the verified binary directory rather than wherever lucidd started.
