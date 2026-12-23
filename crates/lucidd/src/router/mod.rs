@@ -4268,7 +4268,7 @@ fn validate_remote_embedding_input(input: &[String]) -> Result<usize, String> {
 
 /// Relay refusal for a model file that this peer does not offer because it
 /// is larger than the peer's memory.
-const LOCAL_UNFIT_RELAY_REFUSAL: &str = "model is too large for this peer to run";
+const LOCAL_UNFIT_RELAY_REFUSAL: &str = "this peer does not offer this model";
 
 /// Validate an inbound relay job and admit it to an execution slot.
 ///

@@ -1549,9 +1549,9 @@ pub struct ModelRegistry {
     dht_publish_locked_off: Arc<std::sync::atomic::AtomicBool>,
 
     /// All the memory this computer has for one model, in bytes. A model file
-    /// larger than this cannot run here. `0` (the default) means "not known"
-    /// or "not enforced": every model is treated as before. See
-    /// [`Self::set_local_fit_limit`].
+    /// larger than this is not offered to the network. `0` (the default)
+    /// means "not known" or "not enforced": every model is treated as before.
+    /// See [`Self::set_local_fit_limit`].
     local_fit_limit_bytes: Arc<std::sync::atomic::AtomicU64>,
     /// Optional allowlist of normalized model aliases permitted to be published
     /// to the Kademlia DHT when `dht_publish_enabled` is true. `None` permits
@@ -3275,13 +3275,18 @@ impl ModelRegistry {
         }
         let cid = caps.model_cid;
 
-        // A model that cannot run on this computer stays loaded (the catalog
+        // A model file larger than the fit limit stays loaded (the catalog
         // and the local API still show it) but is not offered to the network.
-        if !self.is_model_dht_publishable(&caps.model_id)
-            || self.local_unfit_reason(&cid).await.is_some()
-        {
+        let unfit_reason = self.local_unfit_reason(&cid).await;
+        if !self.is_model_dht_publishable(&caps.model_id) || unfit_reason.is_some() {
             let mut loaded = self.loaded.write().await;
-            loaded.insert(cid, caps);
+            let newly_loaded = loaded.insert(cid, caps).is_none();
+            drop(loaded);
+            // Say why once, when the model is first loaded, so the owner can
+            // see why a model is not shared.
+            if let (true, Some(reason)) = (newly_loaded, unfit_reason) {
+                tracing::info!(%reason, "not offering this model to the network");
+            }
             return Ok(());
         }
 
