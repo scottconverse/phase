@@ -14,15 +14,15 @@ struct MockTransport {
     /// Number of upcoming content-provider puts that should fail before
     /// recording a value.
     fail_provider_puts: StdMutex<usize>,
+    /// One-shot hook: during the next model advertisement put,
+    /// store this value in the given fit-limit cell (simulates a fit limit
+    /// that arrives while the first publish is in flight).
+    fit_limit_after_next_model_put: StdMutex<Option<(Arc<std::sync::atomic::AtomicU64>, u64)>>,
     catalog_providers: StdMutex<Option<Vec<PeerId>>>,
     catalog_queries: std::sync::atomic::AtomicUsize,
     /// Artificial delay applied to catalog publisher record reads so tests
     /// can simulate a catalog sweep that outlives the request wait bound.
     catalog_delay: StdMutex<Option<std::time::Duration>>,
-    /// One-shot hook: right after the next model advertisement put lands,
-    /// store this value in the given fit-limit cell (simulates a fit limit
-    /// that arrives while the first publish is in flight).
-    fit_limit_after_next_model_put: StdMutex<Option<(Arc<std::sync::atomic::AtomicU64>, u64)>>,
 }
 
 impl MockTransport {
@@ -80,6 +80,12 @@ impl DhtTransport for MockTransport {
             bail!("injected DHT put failure");
         }
         drop(fail_provider_puts);
+        if key.starts_with(MODEL_KEY_PREFIX) {
+            let hook = self.fit_limit_after_next_model_put.lock().unwrap().take();
+            if let Some((cell, limit)) = hook {
+                cell.store(limit, std::sync::atomic::Ordering::Release);
+            }
+        }
         // Also mirror into the store so a subsequent get_record can
         // see what was published (useful for round-trip tests).
         self.store
@@ -88,14 +94,7 @@ impl DhtTransport for MockTransport {
             .entry(key.clone())
             .or_default()
             .push(value.clone());
-        let is_model_put = key.starts_with(MODEL_KEY_PREFIX);
         self.puts.lock().unwrap().push((key, value));
-        if is_model_put {
-            let hook = self.fit_limit_after_next_model_put.lock().unwrap().take();
-            if let Some((cell, limit)) = hook {
-                cell.store(limit, std::sync::atomic::Ordering::Release);
-            }
-        }
         Ok(())
     }
     async fn get_record(&self, key: Vec<u8>) -> Result<Vec<Vec<u8>>> {
