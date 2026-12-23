@@ -899,6 +899,9 @@ async fn burst_of_authorized_connections_republishes_once() {
     );
 }
 
+// The "publishes nothing" tests below check the result of the whole path.
+// Several checks overlap on it (at the start of a pass and before each
+// record), so one of these tests fails only when all of them are gone.
 #[tokio::test]
 async fn tor_join_only_peer_connect_publishes_nothing() {
     let transport = Arc::new(MockTransport::default());
@@ -1289,6 +1292,14 @@ async fn peer_connect_callback_runs_trailing_pass_for_throttled_connection() {
     callback(second);
     // Let the worker see the signal inside the throttle window before advancing.
     tokio::time::sleep(Duration::from_millis(1)).await;
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        transport.put_count_with_prefix(ALIAS_KEY_PREFIX),
+        alias_before + 1,
+        "the worker must not run a second pass inside the throttle window"
+    );
     tokio::time::advance(PEER_CONNECT_REPUBLISH_INTERVAL + Duration::from_millis(1)).await;
     tokio::time::sleep(Duration::from_millis(1)).await;
     let trailing_pass = wait_for(
@@ -1312,11 +1323,23 @@ async fn peer_connect_callback_runs_trailing_pass_for_throttled_connection() {
 #[tokio::test]
 async fn republish_rechecks_publish_gate_before_each_record() {
     let (registry, transport, _cid) = republish_fixture().await;
+    // A loaded model starts the advertisement timer and the catalog timer,
+    // so the pass has an advertisement and a catalog to publish.
+    let mut loaded = sample_caps();
+    loaded.model_id = "announce-loaded".to_string();
+    loaded.model_cid = ModelCid([0x43; 32]);
+    let loaded_key = loaded.model_cid.dht_key();
+    registry.advertise_loaded(loaded).await.unwrap();
+    assert!(
+        registry.catalog_refresh_task.lock().await.is_some(),
+        "control: the catalog timer runs, so the pass would publish a catalog"
+    );
     transport.disable_publish_after_next_alias_put(&registry);
     let peer = PeerId::random();
     let republisher = republisher_for(&registry, vec![peer]);
     let alias_before = transport.put_count_with_prefix(ALIAS_KEY_PREFIX);
     let provider_before = transport.put_count_with_prefix(CONTENT_PROVIDER_KEY_PREFIX);
+    let loaded_before = transport.put_count_with_key(&loaded_key);
     let catalog_before = transport.put_count_with_prefix(CATALOG_KEY_PREFIX);
     let provider_calls_before = transport.provider_call_count();
 
@@ -1331,6 +1354,11 @@ async fn republish_rechecks_publish_gate_before_each_record() {
         transport.put_count_with_prefix(CONTENT_PROVIDER_KEY_PREFIX),
         provider_before,
         "provider record must not publish after publication is disabled"
+    );
+    assert_eq!(
+        transport.put_count_with_key(&loaded_key),
+        loaded_before,
+        "model advertisement must not publish after publication is disabled"
     );
     assert_eq!(
         transport.put_count_with_prefix(CATALOG_KEY_PREFIX),

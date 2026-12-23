@@ -762,8 +762,9 @@ async fn peer_connect_handler_fires_after_identify_registers_peer() {
         })))
         .expect("install handler");
     let listen_address: Multiaddr = "/ip4/8.8.8.8/tcp/443".parse().unwrap();
+    let expected_address = listen_address.clone();
 
-    inspect_kademlia(&discovery, move |driver| {
+    let kademlia_addresses = inspect_kademlia(&discovery, move |driver| {
         driver.handle_identify_event(identify::Event::Received {
             peer_id: peer,
             connection_id: ConnectionId::new_unchecked(1),
@@ -777,13 +778,20 @@ async fn peer_connect_handler_fires_after_identify_registers_peer() {
                 signed_peer_record: None,
             },
         });
+        kademlia_peer_addresses(driver, peer)
     })
     .await;
 
+    // This test checks the two results of one Identify: the address is in
+    // Kademlia and the handler fired. It does not observe their order.
+    assert!(
+        kademlia_addresses.contains(&expected_address),
+        "Identify must register the peer's address with Kademlia: {kademlia_addresses:?}"
+    );
     assert_eq!(
         *seen.lock().unwrap(),
         vec![peer],
-        "handler must fire after Identify registers the peer with Kademlia"
+        "handler must fire for the Identify that registers the peer with Kademlia"
     );
 }
 
