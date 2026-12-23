@@ -3320,6 +3320,18 @@ impl ModelRegistry {
             .await
     }
 
+    /// Test hook for sibling modules: record installed content of a given size.
+    #[cfg(test)]
+    pub(crate) async fn register_installed_content_for_tests(
+        &self,
+        alias: &str,
+        model_cid: ModelCid,
+        size_bytes: u64,
+    ) -> Result<InstalledModel> {
+        self.register_installed_content(alias, model_cid, "gguf", size_bytes)
+            .await
+    }
+
     /// Record verified local content, publish its signed alias, and return the
     /// local catalog entry. No inference or provider advertisement is emitted:
     /// only [`Self::advertise_loaded`] may publish under [`MODEL_KEY_PREFIX`],
