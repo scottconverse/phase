@@ -1380,29 +1380,6 @@ impl Router {
                     );
                 }
             }
-            // A node that runs every model by itself refuses a model file
-            // larger than its memory. The refusal ends the request here: a
-            // locally installed model never falls back to another peer or to
-            // the public pool. A slice plan, when there is one, decides alone.
-            if matches!(quorum_route, crate::cluster::quorum::RouteQuorum::Unmanaged) {
-                if let Some(reason) = self
-                    .registry
-                    .local_unfit_reason(&local_model.model_cid)
-                    .await
-                {
-                    return (
-                        RouteDecision {
-                            local_only,
-                            via: RouteVia::Refused { reason },
-                            model_id: model_id.to_string(),
-                            fallback_peers: Vec::new(),
-                            explanation: "the model file is larger than this computer's memory"
-                                .to_string(),
-                        },
-                        None,
-                    );
-                }
-            }
             if let crate::cluster::quorum::RouteQuorum::NotReady { reason } = quorum_route {
                 return (
                     RouteDecision {
@@ -4210,6 +4187,9 @@ fn validate_remote_embedding_input(input: &[String]) -> Result<usize, String> {
 /// (`admit_slot`) → replay-cache admission. Replay admission runs last so a
 /// request refused as busy never consumes its replay entry and can be
 /// retried, and so nothing that fails validation ever holds a slot.
+/// Relay refusal for a model file that is larger than this peer's memory.
+const LOCAL_UNFIT_RELAY_REFUSAL: &str = "model is too large for this peer to run";
+
 async fn prepare_inbound_relay<S>(
     delivering_peer: PeerId,
     bytes: Vec<u8>,
@@ -4293,9 +4273,6 @@ async fn prepare_inbound_relay<S>(
         .iter()
         .find(|caps| caps.model_cid == requested_cid)
         .ok_or_else(|| format!("model CID '{model_cid}' not loaded on this peer"))?;
-    if let Some(reason) = context.registry.local_unfit_reason(&requested_cid).await {
-        return Err(reason);
-    }
     if matches!(&job.payload, JobSpec::Inference(spec) if spec.uses_tools())
         && !tools::backend_supports_tool_calling(&local_model.backend)
     {
@@ -4322,6 +4299,16 @@ async fn prepare_inbound_relay<S>(
         return Err("model not approved for public donation".into());
     }
     inbound_policy_allows(context, tier, &local_model.model_id)?;
+    // Checked last, and with no detail: a caller that is not allowed to use
+    // this model learns nothing about it or about this computer.
+    if context
+        .registry
+        .local_unfit_reason(&requested_cid)
+        .await
+        .is_some()
+    {
+        return Err(LOCAL_UNFIT_RELAY_REFUSAL.to_string());
+    }
 
     let model_id = local_model.model_id.clone();
     let caller = match tier {

@@ -1566,10 +1566,15 @@ pub enum PublicTextPlacement {
 
 type PublicTextPlacementProvider = Arc<dyn Fn(&str) -> PublicTextPlacement + Send + Sync>;
 
-/// All the memory this computer has for one model: system memory, plus the
-/// memory of every graphics card when the cards have their own. A model file
-/// larger than this cannot run here even when llama.cpp spreads its layers
-/// over every card and the CPU. `0` when the memory size is not known.
+/// All the memory this computer has for one model, when the hardware probe
+/// knows it for certain: system memory, plus the graphics card's own memory.
+/// A model file larger than this cannot be held in memory here.
+///
+/// `0` means "not known" and turns the check off. That is the answer for
+/// every case the probe cannot see in full: an unknown memory size, a host
+/// reported as CPU-only (an operator-supplied runtime can still use a GPU
+/// the probe does not recognise), a card of unknown size, and several
+/// NVIDIA cards (the probe reports only the first card's memory).
 pub fn local_fit_limit_bytes(
     total_memory_bytes: u64,
     gpu_backend: &str,
@@ -1579,13 +1584,16 @@ pub fn local_fit_limit_bytes(
     if total_memory_bytes == 0 {
         return 0;
     }
-    let dedicated_vram = match gpu_backend {
-        "cuda" | "vulkan" => gpu_vram_bytes
-            .unwrap_or(0)
-            .saturating_mul(u64::from(gpu_count.max(1))),
+    match (gpu_backend, gpu_vram_bytes) {
+        // Unified memory: the GPU shares system memory.
+        ("metal", _) => total_memory_bytes,
+        // The adapter list reports the largest card and the card count.
+        ("vulkan", Some(vram)) => {
+            total_memory_bytes.saturating_add(vram.saturating_mul(u64::from(gpu_count.max(1))))
+        }
+        ("cuda", Some(vram)) if gpu_count <= 1 => total_memory_bytes.saturating_add(vram),
         _ => 0,
-    };
-    total_memory_bytes.saturating_add(dedicated_vram)
+    }
 }
 
 /// Refusal text for a model file that is larger than this computer's memory.
@@ -2750,12 +2758,15 @@ impl ModelRegistry {
             }
         }
 
+        // A model that does not fit this computer is never published, so it
+        // must not count as "published" below.
+        let unfit = self.local_unfit_cids().await;
         let loaded_snapshot: Vec<ModelCapabilities> = self
             .loaded
             .read()
             .await
             .values()
-            .filter(|caps| is_allowed(&caps.model_id))
+            .filter(|caps| is_allowed(&caps.model_id) && !unfit.contains(&caps.model_cid))
             .cloned()
             .collect();
         let mut published_any = false;
@@ -2896,10 +2907,11 @@ impl ModelRegistry {
     /// Tell the registry how much memory this computer has for one model.
     ///
     /// Only a node that runs every model by itself calls this: no slice
-    /// quorum and no manual RPC split. On those nodes a model file larger
-    /// than `limit_bytes` cannot run, so its network advertisement is paused
-    /// and the router refuses local jobs for it (see
-    /// [`Self::local_unfit_reason`]). The model stays in the loaded set.
+    /// quorum, no RPC offload and no manual split. On those nodes a model
+    /// file larger than `limit_bytes` is not offered to the network: its
+    /// advertisement is paused, the catalogs leave it out and inbound relay
+    /// jobs for it are refused. The model stays in the loaded set and the
+    /// owner's own local requests run exactly as before.
     /// `0` turns the check off and resumes the paused advertisements.
     pub async fn set_local_fit_limit(&self, limit_bytes: u64) {
         let before = self.local_unfit_cids().await;
@@ -2921,8 +2933,8 @@ impl ModelRegistry {
         }
     }
 
-    /// Why `model_cid` cannot run on this computer, or `None` when it can or
-    /// when the limit or the model's size is not known. The answer is
+    /// Why `model_cid` is not offered to the network, or `None` when it is
+    /// or when the limit or the model's size is not known. The answer is
     /// computed from the installed size each time, so it cannot go stale.
     pub async fn local_unfit_reason(&self, model_cid: &ModelCid) -> Option<String> {
         let limit = self

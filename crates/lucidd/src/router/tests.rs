@@ -5144,215 +5144,38 @@ async fn capability_public_bridge_only_catalog_and_receipt_round_trip() {
 
 const FIT_GIB: u64 = 1 << 30;
 
-/// A router whose local model `qwen3-mini` has a 40 GiB file on disk.
-async fn make_router_with_large_local_model() -> (Router, Arc<ModelRegistry>, ModelCid) {
+/// The fit limit is about what this node offers to the network. The owner's
+/// own requests route exactly as before.
+#[tokio::test]
+async fn a_local_request_still_routes_local_for_a_model_over_the_fit_limit() {
     let (router, registry) = make_router_with_local_model().await;
     let cid = ModelCid([1; 32]);
     registry
         .register_installed_content_for_tests("qwen3-mini", cid, 40 * FIT_GIB)
         .await
         .unwrap();
-    (router, registry, cid)
-}
-
-#[tokio::test]
-async fn a_local_model_larger_than_this_computer_is_refused_by_name_and_by_cid() {
-    let (router, registry, cid) = make_router_with_large_local_model().await;
-
-    // Hardware not known yet: local, as before.
-    for requested in ["qwen3-mini".to_string(), cid.to_hex()] {
-        let decision = router.route(&requested, false).await;
-        assert!(
-            matches!(decision.via, RouteVia::Local),
-            "{:?}",
-            decision.via
-        );
-    }
-
     registry.set_local_fit_limit(16 * FIT_GIB).await;
+    assert!(registry.local_unfit_reason(&cid).await.is_some());
+
     for requested in ["qwen3-mini".to_string(), cid.to_hex()] {
         for local_only in [false, true] {
             let (decision, routed_cid) = router.route_with_cid(&requested, local_only).await;
-            let RouteVia::Refused { reason } = &decision.via else {
-                panic!("expected a refusal, got {:?}", decision.via);
-            };
-            assert!(reason.contains("too large for this computer"), "{reason}");
-            assert!(decision.fallback_peers.is_empty());
-            assert_eq!(routed_cid, None);
+            assert!(
+                matches!(decision.via, RouteVia::Local),
+                "{:?}",
+                decision.via
+            );
+            assert_eq!(routed_cid, Some(cid));
         }
         assert!(router
             .ready_chat_model(&requested, false, false)
             .await
-            .is_none());
-    }
-
-    // A limit the file fits in: local again.
-    registry.set_local_fit_limit(64 * FIT_GIB).await;
-    let decision = router.route("qwen3-mini", false).await;
-    assert!(
-        matches!(decision.via, RouteVia::Local),
-        "{:?}",
-        decision.via
-    );
-}
-
-/// The public pool serves the same alias with other weights. A locally
-/// installed model that cannot run here must never be sent there.
-#[tokio::test]
-async fn a_local_model_larger_than_this_computer_never_routes_to_the_public_pool() {
-    use crate::node_config::{NodeConfig, NodeConfigStore};
-
-    let identity = NodeIdentity::generate();
-    let transport = Arc::new(MockDht::default());
-    let registry = Arc::new(ModelRegistry::new(identity.clone(), transport.clone()));
-    let public_identity = NodeIdentity::generate();
-    let public_peer = peer_id_of(&public_identity);
-    let public = ModelRegistry::new(public_identity, transport.clone());
-    public.set_dht_publish_enabled(false);
-    let public_copy = sample_caps("shared-name", 42);
-    public.advertise_loaded(public_copy.clone()).await.unwrap();
-    assert!(public
-        .publish_public_catalog(&NodeConfig {
-            public_donate_enabled: true,
-            approved_provide_models: vec![public_copy.model_id.clone()],
-            ..Default::default()
-        })
-        .await
-        .unwrap());
-    registry
-        .refresh_public_pool_peers(
-            PeerId::random(),
-            vec![phase_net::discovery::RendezvousPeer {
-                namespace: phase_net::discovery::PUBLIC_POOL_NAMESPACE.into(),
-                peer_id: public_peer,
-                addresses: vec!["/ip4/127.0.0.1/tcp/12345".parse().unwrap()],
-                ttl_seconds: 120,
-            }],
-        )
-        .await;
-    let temp = tempfile::tempdir().unwrap();
-    let evidence = Arc::new(
-        EvidenceRuntime::open(temp.path().join("evidence.log"), peer_id_of(&identity)).unwrap(),
-    );
-    let primary = discovery_for(&identity);
-    let controller = Arc::new(EphemeralPublicTransport::dedicated(
-        *primary.local_peer_id(),
-    ));
-    controller.reconcile(true).await.unwrap();
-    let config = NodeConfigStore::in_memory(NodeConfig {
-        public_consume_enabled: true,
-        ..Default::default()
-    });
-    let router_with = |worker: Option<Arc<dyn DynWorker>>| {
-        Router::new(
-            worker,
-            registry.clone(),
-            Arc::new(PolicyEngine::new_for_tests(
-                PolicyConfig::default(),
-                PolicyState::default(),
-            )),
-            identity.clone(),
-            primary.clone(),
-        )
-        .with_evidence_runtime(evidence.clone())
-        .with_public_config(config.clone())
-        .with_public_transport(controller.clone())
-    };
-
-    // Control: with no local copy, this setup does reach the public pool.
-    let consumer_only = router_with(None);
-    let (decision, _) = consumer_only.route_with_cid("shared-name", false).await;
-    assert!(
-        matches!(decision.via, RouteVia::PublicPool { peer_id } if peer_id == public_peer),
-        "control: {:?}",
-        decision.via
-    );
-
-    // The same alias is installed and loaded here, with our own weights.
-    let own = sample_caps("shared-name", 7);
-    registry
-        .register_installed_content_for_tests(&own.model_id, own.model_cid, 40 * FIT_GIB)
-        .await
-        .unwrap();
-    registry.advertise_loaded(own.clone()).await.unwrap();
-    let router = router_with(Some(Arc::new(EchoWorker::new())));
-    let (decision, routed_cid) = router.route_with_cid("shared-name", false).await;
-    assert!(
-        matches!(decision.via, RouteVia::Local),
-        "{:?}",
-        decision.via
-    );
-    assert_eq!(routed_cid, Some(own.model_cid));
-
-    registry.set_local_fit_limit(16 * FIT_GIB).await;
-    for requested in [
-        "shared-name".to_string(),
-        "shared-name:latest".to_string(),
-        own.model_cid.to_hex(),
-    ] {
-        let (decision, routed_cid) = router.route_with_cid(&requested, false).await;
-        assert!(
-            matches!(&decision.via, RouteVia::Refused { reason } if reason.contains("too large for this computer")),
-            "{requested}: {:?}",
-            decision.via
-        );
-        assert!(decision.fallback_peers.is_empty(), "{requested}");
-        assert_eq!(routed_cid, None, "{requested}");
-        assert!(
-            router
-                .ready_chat_model(&requested, false, false)
-                .await
-                .is_none(),
-            "{requested}"
-        );
+            .is_some());
     }
 }
 
-/// A slice plan decides alone: the fit limit is not consulted for a model
-/// the quorum manages.
 #[tokio::test]
-async fn a_slice_plan_decides_alone_even_when_a_fit_limit_is_set() {
-    use crate::cluster::quorum::test_support::cluster;
-
-    let caps = sample_caps("big-model", 0x51);
-    let cid = caps.model_cid.to_hex();
-    let identity = NodeIdentity::generate();
-    let registry = Arc::new(ModelRegistry::new(
-        identity.clone(),
-        Arc::new(MockDht::default()),
-    ));
-    registry
-        .register_installed_content_for_tests(&caps.model_id, caps.model_cid, 40 * FIT_GIB)
-        .await
-        .unwrap();
-    registry.advertise_loaded(caps).await.unwrap();
-    let sharded = cluster(&cid, 3, &[4, 4]);
-    let router = Router::new(
-        Some(Arc::new(EchoWorker::new())),
-        registry.clone(),
-        Arc::new(PolicyEngine::new_for_tests(
-            PolicyConfig::default(),
-            PolicyState::default(),
-        )),
-        identity,
-        build_test_discovery(),
-    )
-    .with_local_rpc_offload(true)
-    .with_cluster_quorum(sharded.handle.clone());
-    registry.set_local_fit_limit(16 * FIT_GIB).await;
-
-    sharded.poll().await;
-    sharded.poll().await;
-    let decision = router.route("big-model", false).await;
-    assert!(
-        matches!(decision.via, RouteVia::TrustedCircleSharded),
-        "{:?}",
-        decision.via
-    );
-}
-
-#[tokio::test]
-async fn relay_refuses_a_model_larger_than_this_computer_without_dispatch() {
+async fn relay_refuses_a_model_over_the_fit_limit_without_dispatch_or_detail() {
     let spy = SpyWorker::new();
     let worker: Arc<dyn DynWorker> = Arc::new(spy.clone());
     let registry = registry_with_model("qwen3-mini").await;
@@ -5361,7 +5184,6 @@ async fn relay_refuses_a_model_larger_than_this_computer_without_dispatch() {
         .register_installed_content_for_tests("qwen3-mini", cid, 40 * FIT_GIB)
         .await
         .unwrap();
-    registry.set_local_fit_limit(16 * FIT_GIB).await;
     let policy = Arc::new(PolicyEngine::new_for_tests(
         PolicyConfig {
             allow_unauthenticated_jobs: true,
@@ -5369,19 +5191,35 @@ async fn relay_refuses_a_model_larger_than_this_computer_without_dispatch() {
         },
         PolicyState::default(),
     ));
-    let handler = make_inbound_relay_handler(worker, registry, policy);
+    let handler = make_inbound_relay_handler(worker, registry.clone(), policy);
     let client = NodeIdentity::generate();
     let manifest = inference_manifest(&client, &cid.to_hex(), None);
-    let response = handler(PeerId::random(), serde_json::to_vec(&manifest).unwrap()).await;
-    match response {
+    let body = serde_json::to_vec(&manifest).unwrap();
+
+    registry.set_local_fit_limit(16 * FIT_GIB).await;
+    match handler(PeerId::random(), body).await {
         JobRelayResponse::Err { reason } => {
-            assert!(reason.contains("too large for this computer"), "{reason}")
+            assert_eq!(reason, "model is too large for this peer to run");
         }
         other => panic!("expected a fit refusal, got {other:?}"),
     }
     assert_eq!(
         spy.call_count(),
         0,
-        "a model that cannot run must not dispatch"
+        "a model that is not offered must not dispatch"
+    );
+
+    // Control: with no limit the same peer accepts the same model.
+    registry.set_local_fit_limit(0).await;
+    let manifest = inference_manifest(&NodeIdentity::generate(), &cid.to_hex(), None);
+    let response = handler(PeerId::random(), serde_json::to_vec(&manifest).unwrap()).await;
+    assert!(
+        !matches!(&response, JobRelayResponse::Err { reason } if reason.contains("too large")),
+        "{response:?}"
+    );
+    assert_eq!(
+        spy.call_count(),
+        1,
+        "control: the job is dispatched with no limit"
     );
 }
