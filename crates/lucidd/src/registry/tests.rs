@@ -2429,3 +2429,165 @@ async fn dht_publish_disabled_keeps_local_models_without_dht_writes() {
         "later unapproved imports must NOT publish to DHT while only model A is approved"
     );
 }
+
+// --- Models larger than this computer's memory -------------------------
+
+const FIT_GIB: u64 = 1 << 30;
+
+async fn fit_registry(size_bytes: u64) -> (ModelRegistry, Arc<MockTransport>, ModelCapabilities) {
+    let transport = Arc::new(MockTransport::default());
+    let registry = ModelRegistry::new(NodeIdentity::generate(), transport.clone() as _);
+    let caps = sample_caps();
+    registry
+        .register_installed_content(&caps.model_id, caps.model_cid, "gguf", size_bytes)
+        .await
+        .unwrap();
+    (registry, transport, caps)
+}
+
+#[test]
+fn the_fit_limit_is_set_only_when_the_probe_knows_all_the_memory() {
+    // Unified memory (Apple): system memory is the whole figure.
+    assert_eq!(
+        local_fit_limit_bytes(16 * FIT_GIB, "metal", None, 1),
+        16 * FIT_GIB
+    );
+    assert_eq!(
+        local_fit_limit_bytes(16 * FIT_GIB, "metal", Some(16 * FIT_GIB), 1),
+        16 * FIT_GIB
+    );
+    // Not known for certain: no limit.
+    for (memory, backend, vram, count) in [
+        (0, "metal", None, 1),
+        // `nvidia-smi` paths: first card's size only, other vendors unseen.
+        (64 * FIT_GIB, "cuda", Some(24 * FIT_GIB), 1),
+        (64 * FIT_GIB, "cuda", Some(8 * FIT_GIB), 2),
+        (16 * FIT_GIB, "vulkan", Some(8 * FIT_GIB), 3),
+        (16 * FIT_GIB, "vulkan", Some(8 * FIT_GIB), 1),
+        (32 * FIT_GIB, "vulkan", None, 1),
+        // "cpu" can hide a GPU the probe does not recognise.
+        (16 * FIT_GIB, "cpu", None, 0),
+        (16 * FIT_GIB, "cpu", Some(24 * FIT_GIB), 0),
+        (16 * FIT_GIB, "rocm", Some(24 * FIT_GIB), 1),
+    ] {
+        assert_eq!(
+            local_fit_limit_bytes(memory, backend, vram, count),
+            0,
+            "{backend} {vram:?} x{count}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_model_larger_than_the_fit_limit_stays_loaded_but_is_not_advertised() {
+    let (registry, transport, caps) = fit_registry(40 * FIT_GIB).await;
+    let cid = caps.model_cid;
+    let model_puts = || transport.put_count_with_prefix(MODEL_KEY_PREFIX);
+    registry.set_local_fit_limit(16 * FIT_GIB).await;
+
+    registry.advertise_loaded(caps).await.unwrap();
+
+    assert_eq!(model_puts(), 0, "a model that cannot run is not offered");
+    assert!(!registry.refresh_tasks.lock().await.contains_key(&cid));
+    assert!(
+        registry
+            .local_models_async()
+            .await
+            .iter()
+            .any(|loaded| loaded.model_cid == cid),
+        "the model stays in the loaded set"
+    );
+    let reason = registry.local_unfit_reason(&cid).await.unwrap();
+    assert!(reason.contains("too large for this computer"), "{reason}");
+    assert!(
+        reason.contains("40.0 GiB") && reason.contains("16.0 GiB"),
+        "{reason}"
+    );
+
+    // The file is exactly as large as the limit: it fits.
+    registry.set_local_fit_limit(40 * FIT_GIB).await;
+    assert_eq!(registry.local_unfit_reason(&cid).await, None);
+    assert_eq!(model_puts(), 1, "the model is offered when it fits");
+    assert!(registry.refresh_tasks.lock().await.contains_key(&cid));
+}
+
+#[tokio::test]
+async fn a_fit_limit_that_arrives_late_pauses_the_offer_and_zero_resumes_it() {
+    let (registry, transport, caps) = fit_registry(40 * FIT_GIB).await;
+    let cid = caps.model_cid;
+    let model_puts = || transport.put_count_with_prefix(MODEL_KEY_PREFIX);
+
+    // Hardware not known yet: the model is offered, as before.
+    assert_eq!(registry.local_unfit_reason(&cid).await, None);
+    registry.advertise_loaded(caps.clone()).await.unwrap();
+    assert_eq!(model_puts(), 1);
+    assert!(registry.refresh_tasks.lock().await.contains_key(&cid));
+
+    // The hardware probe ends and the model does not fit.
+    registry.set_local_fit_limit(16 * FIT_GIB).await;
+    assert!(!registry.refresh_tasks.lock().await.contains_key(&cid));
+    assert!(registry.local_unfit_reason(&cid).await.is_some());
+    assert!(registry
+        .local_models_async()
+        .await
+        .iter()
+        .any(|loaded| loaded.model_cid == cid));
+    // Nothing can resume it while the limit stands.
+    registry
+        .set_network_advertisement(&cid, true)
+        .await
+        .unwrap();
+    registry.advertise_loaded(caps).await.unwrap();
+    assert_eq!(model_puts(), 1);
+    assert!(!registry.refresh_tasks.lock().await.contains_key(&cid));
+
+    // The check is turned off: offered again at once.
+    registry.set_local_fit_limit(0).await;
+    assert_eq!(registry.local_unfit_reason(&cid).await, None);
+    assert_eq!(model_puts(), 2);
+    assert!(registry.refresh_tasks.lock().await.contains_key(&cid));
+}
+
+#[tokio::test]
+async fn a_model_of_unknown_size_and_a_model_that_fits_are_offered_under_a_limit() {
+    let transport = Arc::new(MockTransport::default());
+    let registry = ModelRegistry::new(NodeIdentity::generate(), transport.clone() as _);
+    registry.set_local_fit_limit(16 * FIT_GIB).await;
+
+    // No installed record, so no size: treated as before.
+    let unknown = sample_caps();
+    registry.advertise_loaded(unknown.clone()).await.unwrap();
+    assert_eq!(registry.local_unfit_reason(&unknown.model_cid).await, None);
+    assert!(registry
+        .refresh_tasks
+        .lock()
+        .await
+        .contains_key(&unknown.model_cid));
+
+    let (registry, transport, caps) = fit_registry(8 * FIT_GIB).await;
+    registry.set_local_fit_limit(16 * FIT_GIB).await;
+    registry.advertise_loaded(caps.clone()).await.unwrap();
+    assert_eq!(registry.local_unfit_reason(&caps.model_cid).await, None);
+    assert_eq!(transport.put_count_with_prefix(MODEL_KEY_PREFIX), 1);
+}
+
+#[tokio::test]
+async fn the_public_catalog_leaves_out_a_model_larger_than_the_fit_limit() {
+    let (registry, _transport, caps) = fit_registry(40 * FIT_GIB).await;
+    let config = crate::node_config::NodeConfig {
+        public_donate_enabled: true,
+        approved_provide_models: vec![caps.model_id.clone()],
+        ..Default::default()
+    };
+    registry.advertise_loaded(caps).await.unwrap();
+    assert!(
+        registry.publish_public_catalog(&config).await.unwrap(),
+        "control: offered to the public pool while the limit is unknown"
+    );
+
+    registry.set_local_fit_limit(16 * FIT_GIB).await;
+    assert!(!registry.publish_public_catalog(&config).await.unwrap());
+
+    registry.set_local_fit_limit(0).await;
+    assert!(registry.publish_public_catalog(&config).await.unwrap());
+}
