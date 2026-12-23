@@ -1179,7 +1179,7 @@ const NVIDIA_SMI_TIMEOUT: Duration = Duration::from_secs(30);
 /// Wall-clock budget for one `reg.exe` query child.
 const REG_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Run a prepared child with stdout captured and a hard wall-clock timeout.
+/// Run a prepared child with stdout captured and a wall-clock timeout.
 /// On timeout the child is killed and reaped and its pipe reader joined.
 /// Returns `None` when the child cannot start or does not finish in time; a
 /// non-zero exit status is returned so each caller can decide what it means.
@@ -2477,7 +2477,8 @@ fn is_virtual_display_adapter(name: &str) -> bool {
 /// report the adapter with the most dedicated memory, that memory, and the GPU
 /// count. Stale entries are excluded by their `Enum` instance and
 /// driver-service present list, not by name, so two identical real cards stay
-/// two and a stale subkey never hides a live card's memory figure.
+/// two and a stale subkey never hides a live card's memory figure. If that
+/// evidence would leave no GPU at all, it is ignored.
 fn summarize_windows_display_adapters(
     adapters: &[WindowsDisplayAdapter],
 ) -> Option<(String, Option<u64>, u32)> {
@@ -2499,8 +2500,9 @@ fn summarize_windows_display_adapters(
             .collect()
     };
     // The present-instance evidence can only remove some adapters. If it
-    // would remove every real GPU, the evidence is wrong (a registry read
-    // error looks like "no instance"), so it is ignored.
+    // would remove every real GPU, the evidence may be wrong (a registry
+    // read error looks like "no instance"), so it is ignored and the count
+    // falls back to every enabled real adapter, as before this check existed.
     let mut gpus = real_gpus(true);
     if gpus.is_empty() {
         gpus = real_gpus(false);
@@ -3788,7 +3790,7 @@ mod tests {
         assert_eq!(unknown.1, None);
         assert_eq!(unknown.2, 1);
 
-        // Empty output (the env_clear regression on Windows) reports no GPU.
+        // Empty output reports no GPU.
         assert!(parse_nvidia_smi_gpu_list("").is_none());
         assert!(parse_nvidia_smi_gpu_list("\r\n  \r\n").is_none());
 
