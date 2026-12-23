@@ -2685,7 +2685,7 @@ async fn assign_spawned_rpc_child_to_job(
                 port,
                 "ggml-rpc-server did not exit after a failed job assignment"
             );
-            // `kill_on_drop` terminates it when `child` drops on return.
+            // Termination was already requested by `start_kill` above.
         }
         return Err(error);
     }
