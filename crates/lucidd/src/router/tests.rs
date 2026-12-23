@@ -5199,7 +5199,7 @@ async fn relay_refuses_a_model_over_the_fit_limit_without_dispatch_or_detail() {
     registry.set_local_fit_limit(16 * FIT_GIB).await;
     match handler(PeerId::random(), body).await {
         JobRelayResponse::Err { reason } => {
-            assert_eq!(reason, "model is too large for this peer to run");
+            assert_eq!(reason, "this peer does not offer this model");
         }
         other => panic!("expected a fit refusal, got {other:?}"),
     }
