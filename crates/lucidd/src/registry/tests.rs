@@ -2612,8 +2612,9 @@ async fn a_fit_limit_that_arrives_during_the_first_publish_stops_the_refresh() {
 }
 
 /// Turning sharing back on must not offer a model over the fit limit.
-/// Two checks cover this path (the filter in the sync and the check in
-/// `advertise_loaded`), so this test fails only when both are gone.
+/// This test checks the result of the path. The check in `advertise_loaded`
+/// gives this result by itself; the filter in the sync is a second guard
+/// that this test cannot show.
 #[tokio::test]
 async fn turning_sharing_on_does_not_offer_a_model_over_the_fit_limit() {
     let (registry, transport, caps) = fit_registry(40 * FIT_GIB).await;
@@ -2638,7 +2639,9 @@ async fn turning_sharing_on_does_not_offer_a_model_over_the_fit_limit() {
 }
 
 /// The signed catalog that peers read lists the model that fits and leaves
-/// out the model over the fit limit.
+/// out the model over the fit limit. Two checks in `advertise_loaded` give
+/// this result (before the first put and after it), so this test fails only
+/// when both are gone.
 #[tokio::test]
 async fn the_signed_catalog_leaves_out_a_model_larger_than_the_fit_limit() {
     let (registry, transport, large) = fit_registry(40 * FIT_GIB).await;
