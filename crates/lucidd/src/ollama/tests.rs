@@ -6439,6 +6439,29 @@ async fn models_api_hides_a_withheld_model_with_no_plan_and_no_peer() {
     let node_config =
         crate::node_config::NodeConfigStore::load_or_default(Some(temp.path().join("node.toml")))
             .unwrap();
+    let hardware = test_hardware(1);
+    let probe: crate::runtime_manager::SystemProbe = serde_json::from_value(serde_json::json!({
+        "hardware": hardware,
+        "existing_inference": {
+            "ollama_running": false,
+            "ollama_version": null,
+            "ollama_store_found": false,
+            "lmstudio_store_found": false
+        },
+        "runtime": {
+            "status": "not_installed",
+            "pinned_path": null,
+            "pinned_sha256": null,
+            "detected_path": null,
+            "downloadable_tag": null,
+            "downloadable_backend": null,
+            "downloadable_size_bytes": null
+        },
+        "discovered_models": [],
+        "onboarding_completed": false,
+        "providing_enabled": false
+    }))
+    .unwrap();
     let state = AppState {
         router: Arc::new(LucidRouter::new(
             None,
@@ -6457,8 +6480,8 @@ async fn models_api_hides_a_withheld_model_with_no_plan_and_no_peer() {
         discovery,
         policy,
         node_config,
-        cached_probe: Default::default(),
-        fit_hardware: Default::default(),
+        cached_probe: Arc::new(tokio::sync::RwLock::new(Some(probe))),
+        fit_hardware: Arc::new(std::sync::RwLock::new(Some(test_hardware(1)))),
         runtime_lock: Default::default(),
         started_at: tokio::time::Instant::now(),
         shard_stage_bridge_port: None,
