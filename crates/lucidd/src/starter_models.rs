@@ -1769,6 +1769,25 @@ mod tests {
                 _ => (memory as f64 * 0.50) as u64,
             };
             let limit = crate::registry::local_fit_limit_bytes(memory, backend, vram, gpu_count);
+            // Control: the check is on for every Mac profile, so the loop
+            // below does test the limit there.
+            assert_eq!(limit > 0, backend == "metal", "{name}");
+            if limit > 0 {
+                let registry = crate::registry::ModelRegistry::new(
+                    phase_identity::NodeIdentity::generate(),
+                    std::sync::Arc::new(NullDht),
+                );
+                registry.set_local_fit_limit(limit).await;
+                let cid = crate::registry::ModelCid([0xEE; 32]);
+                registry
+                    .register_installed_content_for_tests("one-byte-over", cid, limit + 1)
+                    .await
+                    .unwrap();
+                assert!(
+                    registry.local_unfit_reason(&cid).await.is_some(),
+                    "{name}: control: a file one byte over the limit is withheld"
+                );
+            }
             for (disk_index, free_disk_bytes) in [0, 500 * GIB].into_iter().enumerate() {
                 let pick = recommend(DeviceCapacity {
                     local_model_bytes: recommended_max,

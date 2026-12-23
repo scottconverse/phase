@@ -19,6 +19,10 @@ struct MockTransport {
     /// Artificial delay applied to catalog publisher record reads so tests
     /// can simulate a catalog sweep that outlives the request wait bound.
     catalog_delay: StdMutex<Option<std::time::Duration>>,
+    /// One-shot hook: right after the next model advertisement put lands,
+    /// store this value in the given fit-limit cell (simulates a fit limit
+    /// that arrives while the first publish is in flight).
+    fit_limit_after_next_model_put: StdMutex<Option<(Arc<std::sync::atomic::AtomicU64>, u64)>>,
 }
 
 impl MockTransport {
@@ -84,7 +88,14 @@ impl DhtTransport for MockTransport {
             .entry(key.clone())
             .or_default()
             .push(value.clone());
+        let is_model_put = key.starts_with(MODEL_KEY_PREFIX);
         self.puts.lock().unwrap().push((key, value));
+        if is_model_put {
+            let hook = self.fit_limit_after_next_model_put.lock().unwrap().take();
+            if let Some((cell, limit)) = hook {
+                cell.store(limit, std::sync::atomic::Ordering::Release);
+            }
+        }
         Ok(())
     }
     async fn get_record(&self, key: Vec<u8>) -> Result<Vec<Vec<u8>>> {
@@ -2487,7 +2498,7 @@ async fn a_model_larger_than_the_fit_limit_stays_loaded_but_is_not_advertised() 
 
     registry.advertise_loaded(caps).await.unwrap();
 
-    assert_eq!(model_puts(), 0, "a model that cannot run is not offered");
+    assert_eq!(model_puts(), 0, "a model over the fit limit is not offered");
     assert!(!registry.refresh_tasks.lock().await.contains_key(&cid));
     assert!(
         registry
@@ -2569,6 +2580,98 @@ async fn a_model_of_unknown_size_and_a_model_that_fits_are_offered_under_a_limit
     registry.advertise_loaded(caps.clone()).await.unwrap();
     assert_eq!(registry.local_unfit_reason(&caps.model_cid).await, None);
     assert_eq!(transport.put_count_with_prefix(MODEL_KEY_PREFIX), 1);
+}
+
+/// The limit lands after the first advertisement put and before the refresh
+/// task is stored: the pause in `set_local_fit_limit` finds no task then, so
+/// `advertise_loaded` must check again and stop the task itself.
+#[tokio::test]
+async fn a_fit_limit_that_arrives_during_the_first_publish_stops_the_refresh() {
+    let (registry, transport, caps) = fit_registry(40 * FIT_GIB).await;
+    let cid = caps.model_cid;
+    *transport.fit_limit_after_next_model_put.lock().unwrap() =
+        Some((registry.local_fit_limit_bytes.clone(), 16 * FIT_GIB));
+
+    registry.advertise_loaded(caps).await.unwrap();
+
+    assert_eq!(
+        transport.put_count_with_prefix(MODEL_KEY_PREFIX),
+        1,
+        "control: the first put was already in flight"
+    );
+    assert!(registry.local_unfit_reason(&cid).await.is_some());
+    assert!(
+        !registry.refresh_tasks.lock().await.contains_key(&cid),
+        "no refresh task may stay for a model over the fit limit"
+    );
+    assert!(registry
+        .local_models_async()
+        .await
+        .iter()
+        .any(|loaded| loaded.model_cid == cid));
+}
+
+/// Turning sharing back on must not offer a model over the fit limit.
+/// Two checks cover this path (the filter in the sync and the check in
+/// `advertise_loaded`), so this test fails only when both are gone.
+#[tokio::test]
+async fn turning_sharing_on_does_not_offer_a_model_over_the_fit_limit() {
+    let (registry, transport, caps) = fit_registry(40 * FIT_GIB).await;
+    let cid = caps.model_cid;
+    let model_puts = || transport.put_count_with_prefix(MODEL_KEY_PREFIX);
+    registry.set_local_fit_limit(16 * FIT_GIB).await;
+    registry.advertise_loaded(caps).await.unwrap();
+
+    registry.sync_network_publication(false).await.unwrap();
+    registry.sync_network_publication(true).await.unwrap();
+
+    assert_eq!(model_puts(), 0);
+    assert!(!registry.refresh_tasks.lock().await.contains_key(&cid));
+
+    // Control: with the check off, the same call offers the model.
+    registry.sync_network_publication(false).await.unwrap();
+    registry
+        .local_fit_limit_bytes
+        .store(0, std::sync::atomic::Ordering::Release);
+    registry.sync_network_publication(true).await.unwrap();
+    assert_eq!(model_puts(), 1);
+}
+
+/// The signed catalog that peers read lists the model that fits and leaves
+/// out the model over the fit limit.
+#[tokio::test]
+async fn the_signed_catalog_leaves_out_a_model_larger_than_the_fit_limit() {
+    let (registry, transport, large) = fit_registry(40 * FIT_GIB).await;
+    *transport.catalog_providers.lock().unwrap() = Some(Vec::new());
+    let mut small = sample_caps();
+    small.model_id = "fit-small".to_string();
+    small.model_cid = ModelCid([8u8; 32]);
+    registry
+        .register_installed_content(&small.model_id, small.model_cid, "gguf", 8 * FIT_GIB)
+        .await
+        .unwrap();
+    let publisher =
+        peer_id_from_ed25519_pubkey(&registry.identity.verifying_key().to_bytes()).unwrap();
+    let listed = || {
+        let values = transport.values_with_prefix(CATALOG_KEY_PREFIX);
+        let catalog =
+            SignedCatalog::decode(values.last().unwrap(), publisher, unix_ms_now()).unwrap();
+        catalog
+            .models
+            .iter()
+            .map(|model| model.caps.model_cid)
+            .collect::<Vec<_>>()
+    };
+
+    registry.set_local_fit_limit(16 * FIT_GIB).await;
+    registry.advertise_loaded(large.clone()).await.unwrap();
+    registry.advertise_loaded(small.clone()).await.unwrap();
+    assert_eq!(listed(), vec![small.model_cid]);
+
+    // Control: with the check off, the catalog lists both models.
+    registry.set_local_fit_limit(0).await;
+    let both = listed();
+    assert!(both.contains(&small.model_cid) && both.contains(&large.model_cid));
 }
 
 #[tokio::test]
