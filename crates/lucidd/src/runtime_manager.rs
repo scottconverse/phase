@@ -5168,8 +5168,15 @@ mod tests {
         assert!(!integrated);
     }
 
+    /// Serializes the tests that reach the `warn_probe_failure` callsite so
+    /// its once-only tracing registration cannot race across test threads.
+    static PROBE_WARN_CALLSITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn failed_probe_logs_a_warning_without_paths() {
+        let _lock = PROBE_WARN_CALLSITE_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         #[derive(Clone, Default)]
         struct SharedBuffer(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
         impl std::io::Write for SharedBuffer {
@@ -5189,6 +5196,9 @@ mod tests {
         }
         let dir = TempDir::new().unwrap();
         let binary = write_failing_llama_server(dir.path(), 3);
+        // Register the callsite once before installing the capture subscriber;
+        // `set_default` then rebuilds interest with this thread's subscriber.
+        warn_probe_failure("warmup");
         let buffer = SharedBuffer::default();
         let subscriber = tracing_subscriber::fmt()
             .with_writer(buffer.clone())
@@ -5196,8 +5206,6 @@ mod tests {
             .with_ansi(false)
             .finish();
         let guard = tracing::subscriber::set_default(subscriber);
-        // Other tests hit this callsite first with no subscriber, which
-        // caches it as disabled; rebuild so this thread's subscriber sees it.
         tracing::callsite::rebuild_interest_cache();
         assert!(verified_llama_devices(&binary, None).is_none());
         drop(guard);
@@ -5376,6 +5384,9 @@ mod tests {
 
     #[test]
     fn verified_llama_devices_verifies_sha_before_running() {
+        let _lock = PROBE_WARN_CALLSITE_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let dir = TempDir::new().unwrap();
         let binary = write_fake_llama_server(
             dir.path(),
@@ -5407,6 +5418,9 @@ mod tests {
 
     #[test]
     fn verified_llama_devices_rejects_symlinked_binary() {
+        let _lock = PROBE_WARN_CALLSITE_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let dir = TempDir::new().unwrap();
         let real_dir = dir.path().join("real");
         fs::create_dir_all(&real_dir).unwrap();
