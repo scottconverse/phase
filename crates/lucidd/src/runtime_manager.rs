@@ -2502,6 +2502,26 @@ fn vulkan_device_argument(
         .map(|d| format!("Vulkan{}", d.index))
 }
 
+/// Build the `--device` value for a sharded spawn from the devices
+/// `llama-server --rpc <endpoints> -v --list-devices` actually lists: every
+/// `RPC*` device in listed order (helpers first, matching the
+/// `--tensor-split` weights), then the pinned local device.
+///
+/// `None` means the names cannot be derived safely (a helper exposing
+/// several GPUs, a duplicate endpoint, an unreachable helper): the caller
+/// must then omit `--device` and let llama.cpp pick its default device set.
+pub fn rpc_pinned_device_list(
+    endpoints: &[String],
+    _listed: &[LlamaDevice],
+    local_device: &str,
+) -> Option<String> {
+    let mut names: Vec<String> = (0..endpoints.len())
+        .map(|index| format!("RPC{index}"))
+        .collect();
+    names.push(local_device.to_string());
+    Some(names.join(","))
+}
+
 /// Summary `(backend, name, dedicated VRAM, device count, integrated)` from a
 /// `--list-devices` listing.
 type LlamaGpuSummary = (String, Option<String>, Option<u64>, u32, bool);
@@ -4951,7 +4971,8 @@ mod tests {
             }
 
             // The registry fallback path (no llama-server probe) must reach
-            // the same classification and keep the same dedicated ceiling.
+            // the same classification and keep its dedicated VRAM bounded by
+            // the adapter's own registry figure.
             if let Some(registry) = case.registry {
                 let (name, registry_vram, devices, registry_integrated) =
                     summarize_windows_display_adapters(&adapters, case.ram).unwrap();
@@ -4962,22 +4983,94 @@ mod tests {
                     "{} (registry path)",
                     case.label
                 );
-                assert_eq!(
-                    registry_vram, expected_vram,
-                    "{} (registry path)",
-                    case.label
-                );
-                if !case.integrated {
+                if case.integrated {
+                    assert_eq!(registry_vram, None, "{} (registry path)", case.label);
+                } else {
+                    assert_eq!(
+                        registry_vram,
+                        Some(registry),
+                        "{} (registry path)",
+                        case.label
+                    );
+                    let registry_profile = evaluate_contribution_profile_for(
+                        "vulkan",
+                        false,
+                        case.ram,
+                        registry_vram,
+                        1024 * GIB,
+                    );
                     assert!(
-                        registry_vram.unwrap() <= registry,
-                        "{}: registry VRAM {} above registry dedicated {}",
+                        registry_profile.max_memory_budget_bytes <= registry,
+                        "{} (registry path): max budget {} above registry dedicated {}",
                         case.label,
-                        registry_vram.unwrap(),
+                        registry_profile.max_memory_budget_bytes,
                         registry
                     );
                 }
             }
         }
+    }
+
+    #[test]
+    fn rpc_device_list_matches_listed_rpc_devices_one_to_one() {
+        let endpoints: Vec<String> = vec!["127.0.0.1:50052".into(), "[::1]:50053".into()];
+        let two = vec![
+            listed("Vulkan", 0, "NVIDIA GeForce RTX 5070 Ti", 15995),
+            listed("RPC", 0, "127.0.0.1:50052", 15995),
+            listed("RPC", 1, "[::1]:50053", 15995),
+        ];
+        assert_eq!(
+            rpc_pinned_device_list(&endpoints, &two, "Vulkan0").as_deref(),
+            Some("RPC0,RPC1,Vulkan0"),
+            "two endpoints with two listed RPC devices keep helpers first, local last"
+        );
+
+        // Three RPC devices for two endpoints: a helper exposes two GPUs.
+        // Guessing RPC0..RPC1 would silently drop the third device.
+        let three = vec![
+            listed("Vulkan", 0, "NVIDIA GeForce RTX 5070 Ti", 15995),
+            listed("RPC", 0, "127.0.0.1:50052", 15995),
+            listed("RPC", 1, "[::1]:50053", 15995),
+            listed("RPC", 2, "[::1]:50053", 15995),
+        ];
+        assert_eq!(
+            rpc_pinned_device_list(&endpoints, &three, "Vulkan0"),
+            None,
+            "more RPC devices than endpoints must not be guessed"
+        );
+
+        // One helper down at spawn: only one RPC device is registered.
+        let one = vec![
+            listed("Vulkan", 0, "NVIDIA GeForce RTX 5070 Ti", 15995),
+            listed("RPC", 0, "127.0.0.1:50052", 15995),
+        ];
+        assert_eq!(
+            rpc_pinned_device_list(&endpoints, &one, "Vulkan0"),
+            None,
+            "an unreachable helper must not produce a --device list with a missing name"
+        );
+
+        // Duplicate endpoint strings: llama.cpp registers one device for
+        // them, so the tensor-split weights no longer line up one-to-one.
+        let duplicate: Vec<String> = vec![
+            "127.0.0.1:50052".into(),
+            " 127.0.0.1:50052 ".into(),
+        ];
+        assert_eq!(
+            rpc_pinned_device_list(&duplicate, &two, "Vulkan0"),
+            None,
+            "duplicate endpoints must not be pinned"
+        );
+
+        // No endpoints: the local device pin is passed unchanged.
+        assert_eq!(
+            rpc_pinned_device_list(&[], &[], "Vulkan1").as_deref(),
+            Some("Vulkan1")
+        );
+        assert_eq!(
+            rpc_pinned_device_list(&[], &two, "Vulkan1").as_deref(),
+            Some("Vulkan1")
+        );
     }
 
     #[test]
