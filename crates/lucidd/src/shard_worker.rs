@@ -4298,7 +4298,9 @@ export PHASE_FAKE_GGML_RPC_BIND_DELAY_MS={bind_delay}
                     || allowed.contains(&upper.as_str())
                     || upper.starts_with("PHASE_FAKE_GGML_RPC_")
             };
-            let names = variable("ENV_NAMES").expect("the stand-in lists its variable names");
+            let names = variable("ENV_NAMES").expect(
+                "the stand-in lists its variable names (an old stand-in build does not: rebuild it with `cargo test -p lucidd --test fake_ggml_rpc_server --no-run`)",
+            );
             let extra: Vec<&str> = names
                 .split(';')
                 .filter(|name| !name.is_empty() && !is_allowed(name))
