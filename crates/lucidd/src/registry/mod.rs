@@ -1553,9 +1553,12 @@ pub struct ModelRegistry {
     /// means "not known" or "not enforced": every model is treated as before.
     /// See [`Self::set_local_fit_limit`].
     local_fit_limit_bytes: Arc<std::sync::atomic::AtomicU64>,
-    /// Says which installed models over the limit fit after all. See
-    /// [`Self::set_local_fit_exemption`].
-    local_fit_exemption: std::sync::RwLock<Option<LocalFitExemption>>,
+    /// The full fit check of a llama.cpp node. When set it decides instead of
+    /// the byte limit. See [`Self::set_local_fit_check`].
+    local_fit_check: std::sync::RwLock<Option<LocalFitCheck>>,
+    /// Models that helpers can run split right now. See
+    /// [`Self::set_pooled_check`].
+    pooled_check: std::sync::RwLock<Option<PooledCheck>>,
     /// Optional allowlist of normalized model aliases permitted to be published
     /// to the Kademlia DHT when `dht_publish_enabled` is true. `None` permits
     /// all loaded/installed models (headless CLI `--worker` mode); `Some(set)`
@@ -1866,9 +1869,12 @@ pub fn local_fit_limit_bytes(
     }
 }
 
-/// `true` when an installed model larger than the fit limit fits anyway, for
-/// example because its launch profile keeps the expert weights off the GPU.
-pub type LocalFitExemption = Arc<dyn Fn(&InstalledModel) -> bool + Send + Sync>;
+/// Why this computer alone cannot run an installed model, or `None` when it
+/// can.
+pub type LocalFitCheck = Arc<dyn Fn(&InstalledModel) -> Option<String> + Send + Sync>;
+
+/// `true` while helpers are ready to run this model split with this computer.
+pub type PooledCheck = Arc<dyn Fn(&ModelCid) -> bool + Send + Sync>;
 
 /// Refusal text for a model file that is larger than this computer's memory.
 fn local_unfit_message(model_id: &str, size_bytes: u64, limit_bytes: u64) -> String {
@@ -2744,7 +2750,8 @@ impl ModelRegistry {
             dht_publish_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             dht_publish_locked_off: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             local_fit_limit_bytes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            local_fit_exemption: std::sync::RwLock::new(None),
+            local_fit_check: std::sync::RwLock::new(None),
+            pooled_check: std::sync::RwLock::new(None),
             dht_allowed_models: Arc::new(std::sync::RwLock::new(None)),
             dht_publish_gate: Arc::new(Mutex::new(())),
         }
@@ -2837,7 +2844,8 @@ impl ModelRegistry {
             dht_publish_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             dht_publish_locked_off: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             local_fit_limit_bytes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            local_fit_exemption: std::sync::RwLock::new(None),
+            local_fit_check: std::sync::RwLock::new(None),
+            pooled_check: std::sync::RwLock::new(None),
             dht_allowed_models: Arc::new(std::sync::RwLock::new(None)),
             dht_publish_gate: Arc::new(Mutex::new(())),
         }
@@ -3377,6 +3385,31 @@ impl ModelRegistry {
         let before = self.local_unfit_cids().await;
         self.local_fit_limit_bytes
             .store(limit_bytes, std::sync::atomic::Ordering::Release);
+        self.apply_fit_change(before).await;
+    }
+
+    /// Install the full fit check. A model it rejects is not offered to the
+    /// network and is never a plain local route, on any backend. Advertisements
+    /// of models already loaded are paused or resumed to match.
+    pub async fn set_local_fit_check(&self, check: LocalFitCheck) {
+        let before = self.local_unfit_cids().await;
+        *self
+            .local_fit_check
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(check);
+        self.apply_fit_change(before).await;
+    }
+
+    /// Install the slice-plan view: a model that does not fit this computer
+    /// alone is still offered while helpers are ready to run it split.
+    pub fn set_pooled_check(&self, check: PooledCheck) {
+        *self
+            .pooled_check
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(check);
+    }
+
+    async fn apply_fit_change(&self, before: std::collections::HashSet<ModelCid>) {
         let after = self.local_unfit_cids().await;
         for cid in after.difference(&before) {
             if let Some(reason) = self.local_unfit_reason(cid).await {
@@ -3402,45 +3435,66 @@ impl ModelRegistry {
         }
     }
 
-    /// Install the check that can exempt a model from the fit limit. It can
-    /// only turn "too large" into "fits", never the reverse. Set it before
-    /// [`Self::set_local_fit_limit`].
-    pub fn set_local_fit_exemption(&self, exemption: LocalFitExemption) {
-        *self
-            .local_fit_exemption
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(exemption);
+    fn fit_check(&self) -> Option<LocalFitCheck> {
+        self.local_fit_check
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
-    /// The one place that decides whether an installed model is over `limit`.
-    fn over_fit_limit(&self, model: &InstalledModel, limit: u64) -> bool {
-        model.size_bytes > limit
-            && !self
-                .local_fit_exemption
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .as_ref()
-                .is_some_and(|exempt| exempt(model))
+    fn pooled(&self, model_cid: &ModelCid) -> bool {
+        let check = self
+            .pooled_check
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        check.is_some_and(|pooled| pooled(model_cid))
     }
 
-    /// Why the fit limit keeps `model_cid` off the network, or `None` when
-    /// the limit does not apply to it: the model fits, or the limit or the
-    /// model's size is not known. (`None` does not mean the model is offered;
-    /// sharing can be off for other reasons.) The answer is computed from the
-    /// installed size each time, so it cannot go stale.
+    /// The one place that decides whether an installed model fits this
+    /// computer alone: the full check when there is one, else the byte limit.
+    fn over_fit_limit(&self, model: &InstalledModel, limit: u64) -> Option<String> {
+        if let Some(check) = self.fit_check() {
+            return check(model);
+        }
+        (limit != 0 && model.size_bytes > limit)
+            .then(|| local_unfit_message(&model.model_id, model.size_bytes, limit))
+    }
+
+    async fn installed_by_cid(&self, model_cid: &ModelCid) -> Option<InstalledModel> {
+        self.installed
+            .read()
+            .await
+            .values()
+            .find(|model| model.model_cid == *model_cid)
+            .cloned()
+    }
+
+    /// Why this computer must not run `model_cid` by itself, or `None` when it
+    /// may, the model is not installed, or there is no full fit check.
+    pub async fn alone_unfit_reason(&self, model_cid: &ModelCid) -> Option<String> {
+        self.fit_check()?(&self.installed_by_cid(model_cid).await?)
+    }
+
+    /// The full check's verdict for an installed model, or `None` when this
+    /// node has no full check.
+    pub async fn fits_alone(&self, model_cid: &ModelCid) -> Option<bool> {
+        let check = self.fit_check()?;
+        Some(check(&self.installed_by_cid(model_cid).await?).is_none())
+    }
+
+    /// Why `model_cid` is kept off the network, or `None` when the fit rules do
+    /// not apply to it: the model fits, helpers can run it split, or nothing is
+    /// known about its fit. (`None` does not mean the model is offered;
+    /// sharing can be off for other reasons.) The answer is computed each
+    /// time, so it cannot go stale.
     pub async fn local_unfit_reason(&self, model_cid: &ModelCid) -> Option<String> {
         let limit = self
             .local_fit_limit_bytes
             .load(std::sync::atomic::Ordering::Acquire);
-        if limit == 0 {
-            return None;
-        }
-        let installed = self.installed.read().await;
-        let model = installed
-            .values()
-            .find(|model| model.model_cid == *model_cid)?;
-        self.over_fit_limit(model, limit)
-            .then(|| local_unfit_message(&model.model_id, model.size_bytes, limit))
+        let model = self.installed_by_cid(model_cid).await?;
+        self.over_fit_limit(&model, limit)
+            .filter(|_| !self.pooled(model_cid))
     }
 
     /// The loaded models that [`Self::local_unfit_reason`] refuses.
@@ -3448,18 +3502,37 @@ impl ModelRegistry {
         let limit = self
             .local_fit_limit_bytes
             .load(std::sync::atomic::Ordering::Acquire);
-        if limit == 0 {
+        if limit == 0 && self.fit_check().is_none() {
             return std::collections::HashSet::new();
         }
         let loaded: std::collections::HashSet<ModelCid> =
             self.loaded.read().await.keys().copied().collect();
-        self.installed
-            .read()
-            .await
-            .values()
-            .filter(|model| loaded.contains(&model.model_cid) && self.over_fit_limit(model, limit))
+        let installed: Vec<InstalledModel> =
+            self.installed.read().await.values().cloned().collect();
+        installed
+            .iter()
+            .filter(|model| {
+                loaded.contains(&model.model_cid)
+                    && self.over_fit_limit(model, limit).is_some()
+                    && !self.pooled(&model.model_cid)
+            })
             .map(|model| model.model_cid)
             .collect()
+    }
+
+    /// Drop the `(alias, cid)` pairs this computer must not load: models that
+    /// do not fit and that no ready helper plan covers.
+    pub async fn retain_offerable(&self, models: Vec<(String, String)>) -> Vec<(String, String)> {
+        let mut kept = Vec::with_capacity(models.len());
+        for (alias, cid) in models {
+            if let Ok(model_cid) = ModelCid::from_hex(&cid) {
+                if self.local_unfit_reason(&model_cid).await.is_some() {
+                    continue;
+                }
+            }
+            kept.push((alias, cid));
+        }
+        kept
     }
 
     /// Pause or resume the network advertisement of a loaded model while

@@ -1447,6 +1447,85 @@ impl Router {
                 .as_deref()
                 .and_then(|alias| find_local_model_by_alias(local_models, alias)),
         };
+        // A model this computer cannot run alone is never a plain local route.
+        // With a ready slice plan it runs split across helpers; otherwise it
+        // is treated as not loaded here, so a serving peer can take it.
+        let mut unfit_refusal: Option<(String, String)> = None;
+        let unfit = match local_model {
+            Some(caps) if has_local_worker => self
+                .registry
+                .alone_unfit_reason(&caps.model_cid)
+                .await
+                .map(|reason| (caps, reason)),
+            _ => None,
+        };
+        let local_model = match unfit {
+            None => local_model,
+            Some((caps, shortfall)) => {
+                let refuse = |reason: String, explanation: &str| {
+                    (
+                        RouteDecision {
+                            local_only,
+                            via: RouteVia::Refused { reason },
+                            model_id: model_id.to_string(),
+                            fallback_peers: Vec::new(),
+                            explanation: explanation.to_string(),
+                        },
+                        None,
+                    )
+                };
+                if local_only {
+                    return refuse(
+                        local_only_offload_refusal(model_id),
+                        "local-only privacy policy refused trusted-circle sharded routing",
+                    );
+                }
+                unfit_refusal = Some((
+                    format!(
+                        "no computer in the circle can run model '{model_id}': {shortfall}, and no peer serves it"
+                    ),
+                    "the model does not fit this computer alone".to_string(),
+                ));
+                let supports_request = (!requires_tools
+                    || tools::backend_supports_tool_calling(&caps.backend))
+                    && (!requires_vision || caps.supports_vision());
+                if let Some(quorum) = &self.cluster_quorum {
+                    match quorum.route_quorum(&caps.model_cid.to_hex()) {
+                        crate::cluster::quorum::RouteQuorum::Ready {
+                            uses_helpers: true, ..
+                        } if supports_request => {
+                            if let PolicyDecision::Pause { reason } =
+                                self.policy.should_serve_self(&caps.model_id)
+                            {
+                                return refuse(
+                                    pause_reason_string(&reason),
+                                    "operator policy refused local execution while paused",
+                                );
+                            }
+                            return (
+                                RouteDecision {
+                                    local_only,
+                                    via: RouteVia::TrustedCircleSharded,
+                                    model_id: model_id.to_string(),
+                                    fallback_peers: Vec::new(),
+                                    explanation: "this model does not fit this computer alone; the local coordinator offloads layers to trusted-circle RPC peers"
+                                        .to_string(),
+                                },
+                                Some(caps.model_cid),
+                            );
+                        }
+                        crate::cluster::quorum::RouteQuorum::NotReady { reason } => {
+                            unfit_refusal = Some((
+                                reason,
+                                "the model's trusted-circle slices are not all online".to_string(),
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+                None
+            }
+        };
         let local_has_model = local_model.is_some();
         let local_vision_filtered =
             requires_vision && local_model.is_some_and(|caps| !caps.supports_vision());
@@ -1823,6 +1902,19 @@ impl Router {
                 );
             }
         }
+        // A model that does not fit here and that no peer serves says why.
+        if let Some((reason, explanation)) = unfit_refusal {
+            return (
+                RouteDecision {
+                    local_only,
+                    via: RouteVia::Refused { reason },
+                    model_id: model_id.to_string(),
+                    fallback_peers: Vec::new(),
+                    explanation,
+                },
+                None,
+            );
+        }
         (
             RouteDecision {
                 local_only,
@@ -2121,7 +2213,19 @@ impl Router {
                             .map_err(worker_dispatch_error)?;
                     return Ok(((handle, stream, ReceiptVerification::Local), None));
                 };
-                let execution = match queue.admit_model(QueueCaller::Local, &decision.model_id) {
+                // Slots are counted under the model's own name, so a request
+                // by content ID shares the same ones.
+                let slot_name = match ModelCid::from_hex(&decision.model_id) {
+                    Ok(cid) => self
+                        .registry
+                        .local_models_async()
+                        .await
+                        .into_iter()
+                        .find(|caps| caps.model_cid == cid)
+                        .map_or_else(|| decision.model_id.clone(), |caps| caps.model_id),
+                    Err(_) => decision.model_id.clone(),
+                };
+                let execution = match queue.admit_model(QueueCaller::Local, &slot_name) {
                     Err(_) => return Err(RouterError::Worker(WorkerError::Capacity)),
                     Ok(Admission::Ready(permit)) => {
                         let (handle, stream) =

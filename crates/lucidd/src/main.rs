@@ -2730,6 +2730,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         local.push((caps.model_id, caps.model_cid.to_hex()));
                                     }
                                 }
+                                let local = registry.retain_offerable(local).await;
                                 resolve_keep_warm_targets(&config, local, paused, tor_socks5_active)
                             })
                         })
@@ -3197,31 +3198,54 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tracing::info!("verified model-content serving enabled");
     }
 
+    // Sent once the fit rules are in place; local models load after that.
+    let fit_ready;
     let cached_probe = Arc::new(tokio::sync::RwLock::new(None));
     {
         let probe_cache = cached_probe.clone();
         let probe_store = node_config_store.clone();
         // Only a node that runs every model by itself gets a fit limit. With
         // a slice quorum, RPC offload or a manual split, those decide.
+        // A llama.cpp node also gets the full fit check, with or without a
+        // slice quorum; a manual offload or split leaves it to the operator.
+        let check_registry = (keep_warm_worker.is_some()
+            && (cluster_quorum.is_some() || !local_worker_uses_rpc_offload)
+            && effective_tensor_split.is_none())
+        .then(|| (registry.clone(), cluster_quorum.clone()));
         let fit_registry = (cluster_quorum.is_none()
             && !local_worker_uses_rpc_offload
             && effective_tensor_split.is_none())
         .then(|| registry.clone());
+        let (fit_ready_tx, fit_ready_rx) = tokio::sync::oneshot::channel::<()>();
+        fit_ready = Some(fit_ready_rx);
         let fit_verified_dir = content_storage.as_ref().map(|(dir, _)| dir.clone());
         tokio::spawn(async move {
             let cfg = probe_store.snapshot();
             let result = lucidd::runtime_manager::probe_system(&cfg).await;
             let hardware = result.hardware.clone();
             *probe_cache.write().await = Some(result);
-            if let Some(registry) = fit_registry {
-                let hardware = &hardware;
-                if let Some(dir) = fit_verified_dir {
-                    registry.set_local_fit_exemption(lucidd::ollama::profiled_moe_fit_exemption(
+            if let (Some((registry, quorum)), Some(dir)) = (check_registry, fit_verified_dir) {
+                if let Some(quorum) = quorum {
+                    registry.set_pooled_check(Arc::new(move |cid| {
+                        matches!(
+                            quorum.route_quorum(&cid.to_hex()),
+                            lucidd::cluster::quorum::RouteQuorum::Ready {
+                                uses_helpers: true,
+                                ..
+                            }
+                        )
+                    }));
+                }
+                registry
+                    .set_local_fit_check(lucidd::ollama::local_fit_check(
                         hardware.clone(),
                         cfg,
                         dir,
-                    ));
-                }
+                    ))
+                    .await;
+            }
+            if let Some(registry) = fit_registry {
+                let hardware = &hardware;
                 registry
                     .set_local_fit_limit(lucidd::registry::local_fit_limit_bytes(
                         hardware.total_memory_bytes,
@@ -3231,6 +3255,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     ))
                     .await;
             }
+            let _ = fit_ready_tx.send(());
         });
     }
 
@@ -3521,6 +3546,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if deferred_llama_hydration.is_some() || content_plane_for_hydration.is_some() {
         let node_config_for_hydration = node_config_store.clone();
         tokio::spawn(async move {
+            // No model is loaded before it can be judged. Requests made
+            // meanwhile see it the same way as one still being verified.
+            if let Some(ready) = fit_ready {
+                let _ = ready.await;
+            }
             if let Some(DeferredLlamaHydration {
                 model_dir,
                 verified_model_dir,

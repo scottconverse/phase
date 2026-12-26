@@ -3504,7 +3504,7 @@ fn write_profiled_gguf(path: &std::path::Path) {
 
 const PROFILED_NAME: &str = "Qwen4-35B-A3B-UD-Q3_K_XL";
 
-fn profiled_exemption(verified_dir: &std::path::Path) -> LocalFitExemption {
+fn profiled_check(verified_dir: &std::path::Path) -> LocalFitCheck {
     let hardware = serde_json::from_value(serde_json::json!({
         "os": "macos", "arch": "aarch64", "cpu_cores": 8,
         "total_memory_bytes": 32 * FIT_GIB, "available_memory_bytes": 16 * FIT_GIB,
@@ -3517,10 +3517,10 @@ fn profiled_exemption(verified_dir: &std::path::Path) -> LocalFitExemption {
         "schema = 1\n[[model_profiles]]\nmodel = \"{PROFILED_NAME}\"\nparallel_slots = 8\nctx_per_slot = 8192\nn_cpu_moe = 99\nlazy_table = true\n"
     ))
     .unwrap();
-    crate::ollama::profiled_moe_fit_exemption(hardware, cfg, verified_dir.to_path_buf())
+    crate::ollama::local_fit_check(hardware, cfg, verified_dir.to_path_buf())
 }
 
-/// Every place that applies the fit limit must honour the exemption: the
+/// Every place that applies the fit rules must honour a profiled fit: the
 /// advertisement, the pause, the reason (relay admission) and both catalogs.
 async fn assert_profiled_model_is_offered(
     registry: &ModelRegistry,
@@ -3538,11 +3538,13 @@ async fn assert_profiled_model_is_offered(
     registry.set_local_fit_limit(1).await;
     assert!(
         registry.local_unfit_reason(&cid).await.is_some(),
-        "control: over the limit without the exemption"
+        "control: over the limit without the fit check"
     );
     registry.set_local_fit_limit(0).await;
 
-    registry.set_local_fit_exemption(profiled_exemption(verified_dir));
+    registry
+        .set_local_fit_check(profiled_check(verified_dir))
+        .await;
     registry.set_local_fit_limit(1).await;
     registry.advertise_loaded(caps).await.unwrap();
 
@@ -3635,7 +3637,7 @@ async fn a_profiled_model_from_the_installed_catalog_is_offered() {
 /// On a CUDA hub the fit limit is off, so the profiled model is offered
 /// whatever its size.
 #[tokio::test]
-async fn a_cuda_hub_offers_the_profiled_model_without_an_exemption() {
+async fn a_cuda_hub_offers_the_profiled_model_without_a_fit_check() {
     let mut caps = sample_caps();
     caps.model_id = PROFILED_NAME.to_ascii_lowercase();
     let transport = Arc::new(MockTransport::default());
@@ -3659,4 +3661,80 @@ async fn a_cuda_hub_offers_the_profiled_model_without_an_exemption() {
         .lock()
         .await
         .contains_key(&caps.model_cid));
+}
+
+/// The hardware probe can land after a model is already loaded.
+#[tokio::test]
+async fn a_fit_check_that_arrives_late_pauses_the_offer_and_a_pass_resumes_it() {
+    let (registry, transport, caps) = fit_registry(40 * FIT_GIB).await;
+    let cid = caps.model_cid;
+    let model_puts = || transport.put_count_with_prefix(MODEL_KEY_PREFIX);
+    registry.advertise_loaded(caps).await.unwrap();
+    assert!(registry.refresh_tasks.lock().await.contains_key(&cid));
+
+    registry
+        .set_local_fit_check(Arc::new(|_| Some("short by 1 GiB".to_string())))
+        .await;
+    assert!(!registry.refresh_tasks.lock().await.contains_key(&cid));
+    let puts = model_puts();
+
+    registry.set_local_fit_check(Arc::new(|_| None)).await;
+    assert_eq!(model_puts(), puts + 1);
+    assert!(registry.refresh_tasks.lock().await.contains_key(&cid));
+}
+
+#[tokio::test]
+async fn unoffered_gguf_is_imported_and_listed_but_not_advertised() {
+    let (registry, transport, caps) = fit_registry(FIT_GIB).await;
+    let cid = caps.model_cid;
+    registry
+        .set_local_fit_check(Arc::new(|_| Some("short by 1 GiB".to_string())))
+        .await;
+    registry.advertise_loaded(caps).await.unwrap();
+
+    assert_eq!(transport.put_count_with_prefix(MODEL_KEY_PREFIX), 0);
+    assert_eq!(registry.local_installed_async().await.len(), 1);
+    assert_eq!(registry.local_models_async().await.len(), 1);
+    assert_eq!(
+        registry.alone_unfit_reason(&cid).await.as_deref(),
+        Some("short by 1 GiB")
+    );
+}
+
+#[tokio::test]
+async fn a_model_helpers_can_run_split_is_offered_although_it_does_not_fit_alone() {
+    let (registry, transport, caps) = fit_registry(FIT_GIB).await;
+    let cid = caps.model_cid;
+    let pins = vec![(caps.model_id.clone(), cid.to_hex())];
+    registry
+        .set_local_fit_check(Arc::new(|_| Some("short by 1 GiB".to_string())))
+        .await;
+    assert!(registry.retain_offerable(pins.clone()).await.is_empty());
+
+    registry.set_pooled_check(Arc::new(|_| true));
+    registry.advertise_loaded(caps).await.unwrap();
+    assert_eq!(transport.put_count_with_prefix(MODEL_KEY_PREFIX), 1);
+    assert_eq!(registry.local_unfit_reason(&cid).await, None);
+    assert!(registry.alone_unfit_reason(&cid).await.is_some());
+    assert_eq!(registry.retain_offerable(pins.clone()).await, pins);
+}
+
+/// A tensor table that could not be read is not remembered as an answer.
+#[tokio::test]
+async fn an_unreadable_profiled_table_is_read_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let check = profiled_check(dir.path());
+    let model = InstalledModel {
+        model_id: PROFILED_NAME.to_string(),
+        model_cid: sample_caps().model_cid,
+        format: "gguf".to_string(),
+        size_bytes: 30 * FIT_GIB,
+        installed_at: 0,
+    };
+    assert!(check(&model).unwrap().contains("could not be read"));
+    write_profiled_gguf(
+        &dir.path()
+            .join(format!("{}.gguf", model.model_cid.to_hex())),
+    );
+    assert_eq!(check(&model), None);
 }

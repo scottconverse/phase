@@ -3596,17 +3596,62 @@ pub fn evaluate_profiled_moe_fit(
     }
 }
 
-/// The registry's fit-limit exemption: a model launched from a
-/// `[[model_profiles]]` entry with `n_cpu_moe` fits when its GGUF tensor table
-/// passes [`evaluate_profiled_moe_fit`]. The profile may name the model or its
-/// content id. Answers are kept per model, so the file is read once.
-pub fn profiled_moe_fit_exemption(
+/// Why this computer alone cannot run a `size_bytes` model that has no
+/// expert-offload profile: the same rule `/api/lucid/models` reports.
+fn formula_unfit_reason(
+    hardware: &crate::runtime_manager::HardwareCapability,
+    node_cfg: &crate::node_config::NodeConfig,
+    size_bytes: u64,
+) -> Option<String> {
+    let local_usable_bytes = crate::cluster::offer::effective_helper_budget_with_ceiling(
+        node_cfg.cluster_helper_budget_bytes,
+        hardware.recommended_max_model_bytes,
+        hardware.max_memory_budget_bytes,
+    );
+    let fallback_fits_local = hardware.recommended_max_model_bytes == 0
+        || size_bytes <= hardware.recommended_max_model_bytes;
+    let fit = evaluate_model_pool_fit(
+        size_bytes,
+        true,
+        fallback_fits_local,
+        None,
+        local_usable_bytes,
+        local_usable_bytes,
+        node_cfg.cluster_spread_mode,
+        false,
+    );
+    let offer = fit.fits_local || (node_cfg.cluster_enabled && fit.fits_pool);
+    // The same runtime and KV overhead `evaluate_model_pool_fit` allows for.
+    let needed = size_bytes
+        .saturating_add(size_bytes / 4)
+        .saturating_add(2 * 1024 * 1024 * 1024);
+    (!offer).then(|| unfit_text(needed, fit.shortfall_bytes))
+}
+
+fn unfit_text(needed_bytes: u64, shortfall_bytes: u64) -> String {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    format!(
+        "it needs about {} GiB but this computer is short by {} GiB",
+        needed_bytes.div_ceil(GIB),
+        shortfall_bytes.div_ceil(GIB)
+    )
+}
+
+/// The fit check of a llama.cpp node. A model launched from a
+/// `[[model_profiles]]` entry with `n_cpu_moe` is judged by its GGUF tensor
+/// table ([`evaluate_profiled_moe_fit`]); any other model by its file size.
+/// The profile may name the model or its content id. Only a successfully read
+/// tensor table is remembered, so a failed read is tried again.
+pub fn local_fit_check(
     hardware: crate::runtime_manager::HardwareCapability,
     node_cfg: crate::node_config::NodeConfig,
     verified_model_dir: std::path::PathBuf,
-) -> crate::registry::LocalFitExemption {
-    let answers = std::sync::Mutex::new(std::collections::HashMap::new());
+) -> crate::registry::LocalFitCheck {
+    let tables = std::sync::Mutex::new(std::collections::HashMap::new());
     Arc::new(move |model: &crate::registry::InstalledModel| {
+        if !model.format.eq_ignore_ascii_case("gguf") {
+            return None;
+        }
         let cid_hex = model.model_cid.to_hex();
         let Some(profile) =
             crate::node_config::select_model_profile(&node_cfg.model_profiles, &cid_hex, |_| {
@@ -3614,27 +3659,33 @@ pub fn profiled_moe_fit_exemption(
             })
             .filter(|profile| profile.n_cpu_moe.is_some())
         else {
-            return false;
+            return formula_unfit_reason(&hardware, &node_cfg, model.size_bytes);
         };
-        let key = (model.model_id.clone(), model.model_cid);
-        let mut answers = answers
+        let key = (model.model_cid, profile.lazy_table);
+        let mut tables = tables
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(fits) = answers.get(&key) {
-            return *fits;
-        }
-        let path = verified_model_dir.join(format!("{cid_hex}.gguf"));
-        match crate::shard_plan::inspect_gguf_moe_memory(&path, profile.lazy_table) {
-            Ok(split) => {
-                let fits = evaluate_profiled_moe_fit(&hardware, &node_cfg, profile, split).fits;
-                answers.insert(key, fits);
-                fits
+        let split = match tables.get(&key) {
+            Some(split) => *split,
+            None => {
+                let path = verified_model_dir.join(format!("{cid_hex}.gguf"));
+                match crate::shard_plan::inspect_gguf_moe_memory(&path, profile.lazy_table) {
+                    Ok(split) => {
+                        tables.insert(key, split);
+                        split
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, path = %path.display(), "profiled MoE fit check could not read the GGUF tensor table");
+                        return Some(
+                            "its GGUF tensor table could not be read for the profiled MoE fit check"
+                                .to_string(),
+                        );
+                    }
+                }
             }
-            Err(error) => {
-                tracing::warn!(%error, path = %path.display(), "profiled MoE fit check could not read the GGUF tensor table");
-                false
-            }
-        }
+        };
+        let fit = evaluate_profiled_moe_fit(&hardware, &node_cfg, profile, split);
+        (!fit.fits).then(|| unfit_text(fit.shortfall_needed_bytes, fit.shortfall_bytes))
     })
 }
 
@@ -3731,7 +3782,7 @@ async fn handle_control_models(State(state): State<AppState>, headers: HeaderMap
         let can_request = is_loaded_locally || has_remote_provider;
         let fallback_fits_local = probe.hardware.recommended_max_model_bytes == 0
             || m.size_bytes <= probe.hardware.recommended_max_model_bytes;
-        let fit = evaluate_model_pool_fit(
+        let mut fit = evaluate_model_pool_fit(
             m.size_bytes,
             true,
             fallback_fits_local,
@@ -3741,6 +3792,9 @@ async fn handle_control_models(State(state): State<AppState>, headers: HeaderMap
             pool_summary.spread_mode,
             has_counted_helpers,
         );
+        if let Some(fits) = state.registry.fits_alone(&m.model_cid).await {
+            fit.fits_local = fits;
+        }
         let supports_vision = loaded
             .iter()
             .find(|c| c.model_cid == m.model_cid)
@@ -3791,7 +3845,7 @@ async fn handle_control_models(State(state): State<AppState>, headers: HeaderMap
             && node_cfg.approved_provide_models.iter().any(|a| {
                 a.eq_ignore_ascii_case(&caps.model_id) || a.eq_ignore_ascii_case(&cid_hex)
             });
-        let fit = evaluate_model_pool_fit(
+        let mut fit = evaluate_model_pool_fit(
             0,
             true,
             true,
@@ -3801,6 +3855,9 @@ async fn handle_control_models(State(state): State<AppState>, headers: HeaderMap
             pool_summary.spread_mode,
             has_counted_helpers,
         );
+        if let Some(fits) = state.registry.fits_alone(&caps.model_cid).await {
+            fit.fits_local = fits;
+        }
         let supports_vision = caps.supports_vision();
         let modalities: Vec<&'static str> = if supports_vision {
             vec!["text", "image"]

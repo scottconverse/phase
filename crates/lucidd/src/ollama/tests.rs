@@ -6437,3 +6437,51 @@ fn profiled_moe_fit_offers_the_real_hub_profile_on_a_16_gib_card() {
     assert_eq!(fit.ram_usable_bytes, 25_357_623_296);
     assert!(fit.fits);
 }
+
+fn unfit_by_formula(cfg: &crate::node_config::NodeConfig, size_bytes: u64) -> Option<String> {
+    let budget = 16u64 << 30;
+    let hardware = profiled_hardware(budget, budget, "cuda", 1);
+    local_fit_check(hardware, cfg.clone(), std::path::PathBuf::from("unused"))(
+        &crate::registry::InstalledModel {
+            model_id: "plain-model".to_string(),
+            model_cid: crate::registry::ModelCid([1; 32]),
+            format: "gguf".to_string(),
+            size_bytes,
+            installed_at: 0,
+        },
+    )
+}
+
+#[test]
+fn offer_rule_withholds_a_local_model_that_does_not_fit() {
+    let cfg = crate::node_config::NodeConfig::default();
+    let reason = unfit_by_formula(&cfg, 16 << 30).expect("16 GiB must not fit a 16 GiB budget");
+    assert!(reason.contains("short by"), "unexpected reason: {reason}");
+    assert_eq!(unfit_by_formula(&cfg, 4 << 30), None);
+}
+
+#[test]
+fn profiled_model_without_cpu_moe_uses_the_unchanged_formula() {
+    let cfg: crate::node_config::NodeConfig = toml::from_str(
+        "schema = 1\n[[model_profiles]]\nmodel = \"plain-model\"\nparallel_slots = 8\nctx_per_slot = 8192\n",
+    )
+    .unwrap();
+    let plain = crate::node_config::NodeConfig::default();
+    for size_bytes in [4u64 << 30, 30 << 30] {
+        assert_eq!(
+            unfit_by_formula(&cfg, size_bytes),
+            unfit_by_formula(&plain, size_bytes)
+        );
+    }
+}
+
+#[test]
+fn pool_fit_only_widens_the_rule_when_cluster_is_enabled() {
+    // Startup has no helper offers yet, so the pool is this computer's own
+    // budget: turning the circle on cannot make a too-big model fit.
+    let cfg = crate::node_config::NodeConfig {
+        cluster_enabled: true,
+        ..Default::default()
+    };
+    assert!(unfit_by_formula(&cfg, 16 << 30).is_some());
+}
