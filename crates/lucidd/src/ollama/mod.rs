@@ -1415,6 +1415,16 @@ fn build_router(
         )),
         _ => None,
     };
+    // The per-peer inbound relay cap follows the operator's
+    // `max_concurrent_remote_jobs` live: a policy reload needs no restart.
+    {
+        let policy = state.policy.clone();
+        state
+            .discovery
+            .set_inbound_streams_per_peer_limit_provider(std::sync::Arc::new(move || {
+                crate::policy::remote_stream_limit(&policy.config())
+            }));
+    }
     let monitor = MonitorState {
         loopback_bind,
         telemetry: telemetry.unwrap_or_else(|| Arc::new(TelemetryTracker::default())),

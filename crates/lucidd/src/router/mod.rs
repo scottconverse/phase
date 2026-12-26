@@ -5200,6 +5200,10 @@ fn make_inbound_relay_stream_handler_with_context(
                 }
             }
 
+            // Counted until the stream ends, so shard stages see relayed jobs
+            // against the same remote ceiling.
+            let _remote_job = context.policy.begin_remote_job();
+
             // Keep the usual rejection behavior for fast dispatch failures.
             // If cold loading takes longer, accept once and then send progress
             // events until dispatch returns. The absolute deadline still applies.
@@ -5713,6 +5717,8 @@ fn make_inbound_relay_handler_with_context_and_timeout(
                         return JobRelayResponse::Err { reason };
                     }
                 };
+
+            let _remote_job = context.policy.begin_remote_job();
 
             let mut events: Vec<JobEvent> = Vec::new();
             let mut final_completion_tokens: Option<u64> = None;

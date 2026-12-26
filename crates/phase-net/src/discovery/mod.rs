@@ -689,7 +689,12 @@ struct InboundStreamAdmission {
     per_peer: StdMutex<HashMap<PeerId, usize>>,
     blob_bandwidth: StdMutex<HashMap<PeerId, BlobBandwidthWindow>>,
     per_peer_limit: usize,
+    /// Set by a workload whose cap follows live settings; replaces
+    /// `per_peer_limit` and is read on every admission.
+    live_per_peer_limit: StdMutex<Option<PerPeerLimitProvider>>,
 }
+
+type PerPeerLimitProvider = Arc<dyn Fn() -> usize + Send + Sync>;
 
 impl InboundStreamAdmission {
     fn new(global_limit: usize, per_peer_limit: usize) -> Arc<Self> {
@@ -699,14 +704,26 @@ impl InboundStreamAdmission {
             per_peer: StdMutex::new(HashMap::new()),
             blob_bandwidth: StdMutex::new(HashMap::new()),
             per_peer_limit,
+            live_per_peer_limit: StdMutex::new(None),
         })
+    }
+
+    fn set_limit_provider(&self, provider: PerPeerLimitProvider) {
+        if let Ok(mut slot) = self.live_per_peer_limit.lock() {
+            *slot = Some(provider);
+        }
     }
 
     fn try_acquire(self: &Arc<Self>, peer: PeerId) -> Option<InboundStreamPermit> {
         let global_permit = self.global.clone().try_acquire_owned().ok()?;
+        // At least one: a zero policy ceiling is the workload's to refuse.
+        let per_peer_limit = match self.live_per_peer_limit.lock().ok()?.as_ref() {
+            Some(provider) => provider().max(1),
+            None => self.per_peer_limit,
+        };
         let mut counts = self.per_peer.lock().ok()?;
         let count = counts.entry(peer).or_default();
-        if *count >= self.per_peer_limit {
+        if *count >= per_peer_limit {
             return None;
         }
         *count += 1;
@@ -1877,6 +1894,8 @@ pub struct Discovery {
     job_relay_stream_control: libp2p_stream::Control,
     job_relay_stream_handler: Arc<RwLock<Option<JobRelayStreamHandler>>>,
     blob_stream_handler: Arc<RwLock<Option<BlobStreamHandler>>>,
+    /// Shared admission for job-relay, blob and shard-stage streams.
+    inbound_stream_admission: Arc<InboundStreamAdmission>,
     blob_transfer_handler: Arc<RwLock<Option<BlobTransferHandler>>>,
     /// Notified once per connection, after the first Identify on it has
     /// been processed. `None` → no callback.
@@ -2180,6 +2199,8 @@ impl Discovery {
         let shard_stage_handler: Arc<RwLock<Option<ShardStageHandler>>> =
             Arc::new(RwLock::new(None));
         let shard_rpc_handler: Arc<RwLock<Option<ShardRpcHandler>>> = Arc::new(RwLock::new(None));
+        let inbound_stream_admission =
+            InboundStreamAdmission::new(MAX_INBOUND_STREAM_TASKS, MAX_INBOUND_STREAMS_PER_PEER);
         let (shard_rpc_generation, shard_rpc_generation_rx) = tokio::sync::watch::channel(0_u64);
         let shard_rpc_dedup_handler: Arc<RwLock<Option<ShardRpcHandler>>> =
             Arc::new(RwLock::new(None));
@@ -2243,8 +2264,6 @@ impl Discovery {
                     MAX_INBOUND_SHARD_HYDRATE_PER_PEER,
                 ),
             ));
-            let inbound_stream_admission =
-                InboundStreamAdmission::new(MAX_INBOUND_STREAM_TASKS, MAX_INBOUND_STREAMS_PER_PEER);
             incoming_tasks.spawn(run_incoming_job_relay_streams(
                 incoming_job_relay_streams,
                 job_relay_stream_handler.clone(),
@@ -2259,7 +2278,7 @@ impl Discovery {
             incoming_tasks.spawn(run_incoming_shard_stage_streams(
                 incoming_shard_stage_streams,
                 shard_stage_handler.clone(),
-                inbound_stream_admission,
+                inbound_stream_admission.clone(),
             ));
             incoming_tasks.spawn(run_incoming_shard_rpc_streams(
                 incoming_shard_rpc_streams,
@@ -2408,6 +2427,7 @@ impl Discovery {
             job_relay_stream_control,
             job_relay_stream_handler,
             blob_stream_handler,
+            inbound_stream_admission,
             blob_transfer_handler,
             peer_connect_handler,
             shard_stage_handler,
@@ -2452,6 +2472,16 @@ impl Discovery {
     /// Get the local libp2p peer ID.
     pub fn local_peer_id(&self) -> &PeerId {
         &self.local_peer_id
+    }
+
+    /// Make the per-peer inbound stream cap follow a live value instead of the
+    /// built-in one. Applies to the shared job-relay, blob and shard-stage
+    /// pool; the global task cap is unchanged.
+    pub fn set_inbound_streams_per_peer_limit_provider(
+        &self,
+        provider: Arc<dyn Fn() -> usize + Send + Sync>,
+    ) {
+        self.inbound_stream_admission.set_limit_provider(provider);
     }
 
     /// Get local advertised capabilities.
