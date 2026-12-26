@@ -4226,19 +4226,14 @@ fn failover_offline_peer_is_not_relabelled_busy() {
         "the offline error must be surfaced unchanged: {err}"
     );
 
-    // Every attempt failing in the pre-first-frame window stays a transport
-    // failure too; the first attempt's error is kept.
-    let first = "open live relay: write live relay open envelope: broken pipe";
+    // An offline peer beside one that failed before the first frame keeps
+    // the transport failure; the first attempt's error is kept.
     let err = select_failover_error(vec![
-        RouterError::Relay(first.into()),
+        RouterError::Relay(offline.into()),
         RouterError::Relay("live relay decision: read live relay frame length".into()),
     ]);
     assert!(
-        !is_busy_dispatch_error(&err),
-        "pre-frame transport failures must not become busy: {err}"
-    );
-    assert!(
-        matches!(&err, RouterError::Relay(reason) if reason == first),
+        matches!(&err, RouterError::Relay(reason) if reason == offline),
         "the first transport error must be surfaced unchanged: {err}"
     );
 }
@@ -6404,4 +6399,54 @@ async fn withheld_model_with_local_only_plan_routes_to_a_peer_that_serves_it() {
         decision.via
     );
     assert_eq!(returned_cid, Some(cid));
+}
+
+/// (b) Every attempt failed in the pre-first-frame window (open/frame-length
+/// errors): transient under load, so the caller gets busy, not a 500.
+#[test]
+fn failover_with_only_transient_relay_open_errors_surfaces_busy() {
+    let err = select_failover_error(vec![
+        RouterError::Relay("open live relay: write live relay open envelope: broken pipe".into()),
+        RouterError::Relay("live relay decision: read live relay frame length".into()),
+    ]);
+    assert!(is_busy_dispatch_error(&err), "expected busy, got {err}");
+    assert!(
+        matches!(&err, RouterError::Relay(reason)
+            if reason == "peer refused: busy: every peer relay failed before the first frame"),
+        "the busy reason is fixed text: {err}"
+    );
+}
+
+/// (c) A relay failure after the first frame was read is not transient and
+/// must never be re-labelled busy.
+#[test]
+fn failover_relay_error_after_the_first_frame_is_not_relabelled() {
+    let err = select_failover_error(vec![RouterError::Relay(
+        "write live relay frame body: connection lost mid-stream".into(),
+    )]);
+    assert!(
+        !is_busy_dispatch_error(&err),
+        "post-output must stay failing: {err}"
+    );
+    assert!(
+        matches!(&err, RouterError::Relay(reason) if reason.contains("mid-stream")),
+        "the original error must be kept: {err}"
+    );
+}
+
+/// (d) A non-transient relay refusal (e.g. not authorized) stays as before,
+/// even when another attempt was transient.
+#[test]
+fn failover_non_transient_relay_error_is_unchanged() {
+    let first = "open live relay: write live relay open envelope: reset";
+    let err = select_failover_error(vec![
+        RouterError::Relay(first.into()),
+        RouterError::Relay("peer refused: not authorized for this model".into()),
+    ]);
+    assert!(!is_busy_dispatch_error(&err), "must not become busy: {err}");
+    assert!(
+        matches!(&err, RouterError::Relay(reason)
+            if reason == "peer refused: not authorized for this model"),
+        "a peer's refusal outranks a transport failure: {err}"
+    );
 }

@@ -365,15 +365,37 @@ fn is_peer_refusal(error: &RouterError) -> bool {
         && !is_busy_dispatch_error(error)
 }
 
+/// A relay that reached the peer and then failed before the first frame, or
+/// timed out getting there: under load these pass, so the caller may retry.
+/// Matched from the start of text this node writes itself; a peer's own words
+/// always follow `peer refused: `. A peer that could not be reached at all is
+/// not in this set.
+fn is_pre_frame_failure(error: &RouterError) -> bool {
+    const PRE_FRAME: [&str; 4] = [
+        "open live relay: live relay negotiation timed out",
+        "open live relay: live relay open write timed out",
+        "open live relay: write live relay open envelope",
+        "live relay decision: read live relay frame length",
+    ];
+    matches!(error, RouterError::Relay(reason)
+        if PRE_FRAME.iter().any(|prefix| reason.starts_with(prefix)))
+}
+
 /// Pick the error to surface after every peer attempt failed before any
 /// output. Rank: busy (the caller retries on `503`), then any refusal from a
-/// peer that answered, then any other failure. Among equals the first
+/// peer that answered, then any other failure. When every attempt failed
+/// before the first frame, the answer is busy. Among equals the first
 /// attempt's error is kept.
 ///
 /// When this node itself refused to dispatch to the first peer (for example
 /// its trust tier changed after routing), that local refusal ranks with the
 /// peer refusals, so a later peer's refusal does not replace it.
 fn select_failover_error(errors: Vec<RouterError>) -> RouterError {
+    if !errors.is_empty() && errors.iter().all(is_pre_frame_failure) {
+        return RouterError::Relay(
+            "peer refused: busy: every peer relay failed before the first frame".into(),
+        );
+    }
     errors
         .into_iter()
         .enumerate()
