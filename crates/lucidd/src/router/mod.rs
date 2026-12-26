@@ -2042,7 +2042,7 @@ impl Router {
                             .map_err(worker_dispatch_error)?;
                     return Ok(((handle, stream, ReceiptVerification::Local), None));
                 };
-                let execution = match queue.admit(QueueCaller::Local) {
+                let execution = match queue.admit_model(QueueCaller::Local, &decision.model_id) {
                     Err(_) => return Err(RouterError::Worker(WorkerError::Capacity)),
                     Ok(Admission::Ready(permit)) => {
                         let (handle, stream) =
@@ -4361,7 +4361,7 @@ async fn prepare_inbound_relay<S>(
     bytes: Vec<u8>,
     expected_job_id: Option<[u8; 32]>,
     context: &InboundRelayContext,
-    admit_slot: impl FnOnce(&Arc<SlotQueue>, QueueCaller) -> Result<S, String>,
+    admit_slot: impl FnOnce(&Arc<SlotQueue>, QueueCaller, &str) -> Result<S, String>,
 ) -> Result<(S, SignedManifest<JobSpec>, String, PeerTier), String> {
     let job: SignedManifest<JobSpec> =
         serde_json::from_slice(&bytes).map_err(|e| format!("decode SignedManifest: {e}"))?;
@@ -4482,7 +4482,7 @@ async fn prepare_inbound_relay<S>(
         PeerTier::TrustedCircle => QueueCaller::TrustedCircle(delivering_peer),
         PeerTier::PublicPool => QueueCaller::PublicPool(delivering_peer),
     };
-    let slot = admit_slot(&context.slots, caller)?;
+    let slot = admit_slot(&context.slots, caller, &model_id)?;
     let replay_cache = if tier == PeerTier::PublicPool {
         &context.public_replay_cache
     } else {
@@ -4695,16 +4695,24 @@ const QUEUED_DEADLINE_REASON: &str = "busy: remote job deadline reached while qu
 /// v1 batch admission is immediate except when higher-tier work can reclaim
 /// an active public lease. Only that bounded preemption wait is supported;
 /// the batch protocol has no channel to report queue progress.
-fn admit_batch_slot(slots: &Arc<SlotQueue>, caller: QueueCaller) -> Result<Admission, String> {
+fn admit_batch_slot(
+    slots: &Arc<SlotQueue>,
+    caller: QueueCaller,
+    model: &str,
+) -> Result<Admission, String> {
     slots
-        .admit_batch(caller)
+        .admit_batch_model(caller, model)
         .map_err(|rejection| rejection.to_string())
 }
 
 /// v2 live admission: a free slot or a bounded place in line.
-fn admit_live_slot(slots: &Arc<SlotQueue>, caller: QueueCaller) -> Result<Admission, String> {
+fn admit_live_slot(
+    slots: &Arc<SlotQueue>,
+    caller: QueueCaller,
+    model: &str,
+) -> Result<Admission, String> {
     slots
-        .admit(caller)
+        .admit_model(caller, model)
         .map_err(|rejection| rejection.to_string())
 }
 

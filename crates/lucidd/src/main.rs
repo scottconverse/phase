@@ -2688,6 +2688,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     rpc_peer_offload,
                     tensor_split: effective_tensor_split.clone(),
                     kv_cache_q8: cli.llama_kv_cache_q8,
+                    model_profiles: Some(lucidd::worker_llama::ModelProfileResolver::new({
+                        let store = node_config_store.clone();
+                        let registry = registry.clone();
+                        // `node.toml` is read once at startup, so a profile
+                        // change takes effect on the next daemon start.
+                        move |key: &str| launch_profile(&store, &registry, key)
+                    })),
                     cluster_quorum: cluster_quorum.clone(),
                     slice_hydration: Some(lucidd::worker_llama::SliceHydrationContext {
                         cache_dir: cli
@@ -2899,6 +2906,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             ))
         })))
     });
+
+    // A model with a `[[model_profiles]]` entry runs one llama-server with
+    // `parallel_slots` slots, so the shared queue lets that many local (and
+    // relay) jobs run at once for it. Every other model keeps the global cap.
+    if let Some(queue) = slot_queue.as_ref() {
+        let store = node_config_store.clone();
+        let registry = registry.clone();
+        queue.set_model_slots(move |model: &str| {
+            launch_profile(&store, &registry, model).map(|p| p.parallel_slots as usize)
+        });
+    }
 
     // Metadata-only Activity Monitor telemetry shared across local HTTP calls
     // and inbound Trusted Circle relay jobs. Never records prompts or PeerIds.
@@ -3407,6 +3425,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         size: None,
                         size_vram: None,
                         expires_at: None,
+                        parallel_slots: info.parallel_slots,
                     }
                 })
                 .collect()
@@ -3746,6 +3765,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     tracing::info!("lucidd shutdown complete");
     Ok(())
+}
+
+/// The `[[model_profiles]]` entry for `key`. The worker keys loads by content
+/// id and the queue by the name a client asked for (a cid, or a lower-case
+/// tagged alias), so both are resolved back to the registered display name.
+fn launch_profile(
+    store: &lucidd::node_config::NodeConfigStore,
+    registry: &ModelRegistry,
+    key: &str,
+) -> Option<lucidd::node_config::ModelLaunchProfile> {
+    let profiles = store.snapshot().model_profiles;
+    let wanted = lucidd::node_config::normalize_model_name(key);
+    let alias = registry
+        .local_models()
+        .into_iter()
+        .find(|caps| {
+            caps.model_cid.to_hex() == key
+                || lucidd::node_config::normalize_model_name(&caps.model_id) == wanted
+        })
+        .map(|caps| caps.model_id);
+    lucidd::node_config::select_model_profile(&profiles, key, |_| alias.clone()).cloned()
 }
 
 async fn shutdown_signal(exit_on_stdin_eof: bool) {

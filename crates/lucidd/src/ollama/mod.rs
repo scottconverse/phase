@@ -288,6 +288,10 @@ pub struct ResidentModel {
     pub size_vram: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// `Some(n)` for a model launched from a `[[model_profiles]]` entry with
+    /// `n` parallel llama-server slots.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parallel_slots: Option<u32>,
 }
 
 #[derive(Debug, Serialize)]

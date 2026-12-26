@@ -299,6 +299,7 @@ async fn ps_omits_residency_fields_the_worker_does_not_report() {
                 size: None,
                 size_vram: None,
                 expires_at: None,
+                parallel_slots: None,
             }]
         })
     });
@@ -6278,5 +6279,34 @@ async fn auto_discover_local_models_defaults_false_and_toggles_via_settings() {
     assert_eq!(
         probe_off.json()["existing_inference"]["auto_discover_enabled"],
         false
+    );
+}
+
+#[tokio::test]
+async fn ps_reports_parallel_slots_for_a_profiled_model() {
+    let provider: ResidentModelsProvider = Arc::new(|| {
+        Box::pin(async {
+            vec![ResidentModel {
+                name: "Qwen4-35B".to_string(),
+                model: "Qwen4-35B".to_string(),
+                digest: None,
+                size: None,
+                size_vram: None,
+                expires_at: None,
+                parallel_slots: Some(8),
+            }]
+        })
+    });
+    let Json(response) = handle_ps(State(Some(provider))).await;
+    let listing = serde_json::to_value(response).unwrap();
+    assert_eq!(
+        listing,
+        serde_json::json!({
+            "models": [{
+                "name": "Qwen4-35B",
+                "model": "Qwen4-35B",
+                "parallel_slots": 8
+            }]
+        })
     );
 }
