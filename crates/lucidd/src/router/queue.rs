@@ -599,6 +599,32 @@ impl SlotQueue {
         }
     }
 
+    /// Whether an admission by this node's own caller would start now or at
+    /// least join the queue, without taking a permit or a ticket. Mirrors the
+    /// [`QueueCaller::Local`] path of [`Self::admit`] so the router can hand
+    /// the job to an authorized peer instead of answering busy.
+    pub fn local_admission_available(&self) -> bool {
+        self.local_admission_available_for("")
+    }
+
+    /// [`Self::local_admission_available`] for one model, honouring its
+    /// launch profile's `parallel_slots` when it has one.
+    pub fn local_admission_available_for(&self, model: &str) -> bool {
+        let state = self.lock_state();
+        let has_slot = state.can_activate(
+            QueueCaller::Local,
+            model,
+            self.model_limit(model),
+            self.config.max_active_slots,
+            self.remote_limit(),
+        );
+        if has_slot {
+            return true;
+        }
+        state.waiters.len() < self.config.max_queue_depth
+            && state.queued(QueueCaller::Local) < self.config.max_queued_local
+    }
+
     /// Take a free slot, or join the queue. Fails when the queue or the
     /// caller's share of it is full, or for a remote caller while the remote
     /// ceiling is `0`.
@@ -1533,6 +1559,7 @@ mod tests {
             .map(|_| ready(queue.admit_model(QueueCaller::Local, "many-users")))
             .collect();
         assert_eq!(queue.stats().active_slots, 4);
+        assert!(queue.local_admission_available_for("many-users"));
         let mut late = queued(queue.admit_model(QueueCaller::Local, "many-users"));
         assert_eq!(queue.stats().queued, 1);
 

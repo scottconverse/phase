@@ -5752,3 +5752,236 @@ async fn relay_refuses_a_model_over_the_fit_limit_without_dispatch_or_detail() {
         "control: the job is dispatched with no limit"
     );
 }
+
+async fn overflow_test_router(
+    peer_available: bool,
+    overflow_enabled: bool,
+) -> (Router, Arc<SlotQueue>, SlotPermit) {
+    let identity = NodeIdentity::generate();
+    let transport = Arc::new(MockDht::default());
+    let registry = Arc::new(ModelRegistry::new(identity.clone(), transport.clone()));
+    let caps = sample_caps("qwen3-mini", 1);
+    registry.advertise_loaded(caps.clone()).await.unwrap();
+    if peer_available {
+        let foreign = NodeIdentity::generate();
+        let mut foreign_caps = sample_caps("qwen3-mini", 1);
+        foreign_caps.model_cid = caps.model_cid;
+        let ad = crate::registry::SignedModelAdvertisement::sign(foreign_caps, &foreign).unwrap();
+        transport
+            .store
+            .lock()
+            .unwrap()
+            .entry(caps.model_cid.dht_key())
+            .or_default()
+            .push(ad.encode().unwrap());
+    }
+    let policy = Arc::new(PolicyEngine::new_for_tests(
+        PolicyConfig::default(),
+        PolicyState::default(),
+    ));
+    let queue = SlotQueue::new(
+        SlotQueueConfig {
+            max_active_slots: 1,
+            max_queued_local: 0,
+            ..SlotQueueConfig::default()
+        },
+        || 4,
+    );
+    let permit = queue
+        .try_acquire(QueueCaller::Local)
+        .expect("test holds the only active slot");
+    let store = crate::node_config::NodeConfigStore::in_memory(crate::node_config::NodeConfig {
+        overflow_to_peers: overflow_enabled,
+        ..Default::default()
+    });
+    let router = Router::new(
+        Some(Arc::new(EchoWorker::new())),
+        registry,
+        policy,
+        identity,
+        build_test_discovery(),
+    )
+    .with_remote_access(None, true)
+    .with_slot_queue(queue.clone())
+    .with_node_config(store);
+    (router, queue, permit)
+}
+
+#[tokio::test]
+async fn local_queue_full_overflows_to_an_authorized_peer() {
+    let (router, queue, _permit) = overflow_test_router(true, true).await;
+    assert!(!queue.local_admission_available());
+
+    let decision = router.route("qwen3-mini", false).await;
+    assert!(
+        matches!(decision.via, RouteVia::Peer { .. }),
+        "expected the request to overflow to a peer, got {:?}",
+        decision.via
+    );
+    assert!(!decision.local_only);
+    assert!(decision.header_value().unwrap().starts_with("peer:"));
+
+    // The virtual `auto` alias resolves the local model and keeps the
+    // overflow decision instead of reporting "no ready chat model".
+    let ready = router
+        .ready_chat_model("auto", false, false)
+        .await
+        .expect("virtual alias resolves the local model");
+    assert!(
+        matches!(ready.decision.via, RouteVia::Peer { .. }),
+        "expected the alias to overflow too, got {:?}",
+        ready.decision.via
+    );
+}
+
+#[tokio::test]
+async fn local_queue_full_without_a_peer_keeps_the_local_busy_path() {
+    let (router, _queue, _permit) = overflow_test_router(false, true).await;
+
+    // No peer serves the model: stay local so dispatch reports the familiar
+    // Capacity busy refusal (HTTP 503 + Retry-After) instead of a new error.
+    let decision = router.route("qwen3-mini", false).await;
+    assert!(
+        matches!(decision.via, RouteVia::Local),
+        "expected the local fallback, got {:?}",
+        decision.via
+    );
+    let job = inference_manifest(&NodeIdentity::generate(), "qwen3-mini", Some(4));
+    assert!(matches!(
+        router.execute(&decision, job).await,
+        Err(RouterError::Worker(WorkerError::Capacity))
+    ));
+}
+
+#[tokio::test]
+async fn local_only_header_never_overflows_to_a_peer() {
+    let (router, _queue, _permit) = overflow_test_router(true, true).await;
+
+    let decision = router.route("qwen3-mini", true).await;
+    assert!(
+        matches!(decision.via, RouteVia::Local),
+        "local-only must never leave this device, got {:?}",
+        decision.via
+    );
+    assert!(decision.local_only);
+}
+
+#[tokio::test]
+async fn overflow_switch_off_keeps_local_execution_when_the_queue_is_full() {
+    let (router, _queue, _permit) = overflow_test_router(true, false).await;
+
+    let decision = router.route("qwen3-mini", false).await;
+    assert!(
+        matches!(decision.via, RouteVia::Local),
+        "overflow_to_peers=false must keep the local path, got {:?}",
+        decision.via
+    );
+    let job = inference_manifest(&NodeIdentity::generate(), "qwen3-mini", Some(4));
+    assert!(matches!(
+        router.execute(&decision, job).await,
+        Err(RouterError::Worker(WorkerError::Capacity))
+    ));
+}
+#[tokio::test]
+async fn overflow_never_routes_to_the_public_pool() {
+    use crate::node_config::{NodeConfig, NodeConfigStore};
+
+    let identity = NodeIdentity::generate();
+    let transport = Arc::new(MockDht::default());
+
+    // A stranger in the Public Pool serves the same model alias.
+    let public_identity = NodeIdentity::generate();
+    let public_peer = peer_id_of(&public_identity);
+    let public = ModelRegistry::new(public_identity, transport.clone());
+    public.set_dht_publish_enabled(false);
+    let caps = sample_caps("qwen3-mini", 1);
+    public.advertise_loaded(caps.clone()).await.unwrap();
+    assert!(public
+        .publish_public_catalog(&NodeConfig {
+            public_donate_enabled: true,
+            approved_provide_models: vec!["qwen3-mini".into()],
+            ..Default::default()
+        })
+        .await
+        .unwrap());
+
+    let registry = Arc::new(ModelRegistry::new(identity.clone(), transport.clone()));
+    registry.advertise_loaded(caps.clone()).await.unwrap();
+    registry
+        .refresh_public_pool_peers(
+            PeerId::random(),
+            vec![phase_net::discovery::RendezvousPeer {
+                namespace: phase_net::discovery::PUBLIC_POOL_NAMESPACE.into(),
+                peer_id: public_peer,
+                addresses: vec!["/ip4/127.0.0.1/tcp/4001".parse().unwrap()],
+                ttl_seconds: 120,
+            }],
+        )
+        .await;
+    assert!(registry.is_public_pool_peer(&public_peer));
+
+    let discovery = discovery_for(&identity);
+    let controller = Arc::new(EphemeralPublicTransport::dedicated(
+        *discovery.local_peer_id(),
+    ));
+    controller.reconcile(true).await.unwrap();
+
+    let policy = Arc::new(PolicyEngine::new_for_tests(
+        PolicyConfig::default(),
+        PolicyState::default(),
+    ));
+    let queue = SlotQueue::new(
+        SlotQueueConfig {
+            max_active_slots: 1,
+            max_queued_local: 0,
+            ..SlotQueueConfig::default()
+        },
+        || 4,
+    );
+    let permit = queue
+        .try_acquire(QueueCaller::Local)
+        .expect("test holds the only active slot");
+    let config = NodeConfigStore::in_memory(NodeConfig {
+        public_consume_enabled: true,
+        overflow_to_peers: true,
+        ..Default::default()
+    });
+    let router = Router::new(
+        Some(Arc::new(EchoWorker::new())),
+        registry.clone(),
+        policy,
+        identity,
+        discovery,
+    )
+    .with_public_config(config.clone())
+    .with_public_transport(controller.clone())
+    .with_slot_queue(queue.clone())
+    .with_node_config(config);
+    assert!(!queue.local_admission_available());
+
+    // The pool peer really is eligible: an explicit public request reaches it.
+    let (public_decision, _) = router.route_public_only("qwen3-mini").await;
+    assert!(
+        matches!(public_decision.via, RouteVia::PublicPool { peer_id } if peer_id == public_peer),
+        "fixture requires an eligible public pool peer, got {:?}",
+        public_decision.via
+    );
+
+    // Local slot queue is full and no authorized trusted-circle peer serves
+    // the model. Overflow may only use the circle; it must never fall
+    // through to the Public Pool.
+    let decision = router.route("qwen3-mini", false).await;
+    assert!(
+        !matches!(decision.via, RouteVia::PublicPool { .. }),
+        "overflow must never route to the public pool, got {:?}",
+        decision.via
+    );
+    assert!(
+        matches!(decision.via, RouteVia::Local),
+        "expected the local busy path, got {:?}",
+        decision.via
+    );
+    drop(permit);
+    controller.shutdown().await;
+}
+

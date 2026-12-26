@@ -478,6 +478,12 @@ pub struct NodeConfig {
     /// ignoring a `:latest` tag, at most [`MAX_PINNED_CLUSTER_MODELS`].
     #[serde(default)]
     pub pinned_cluster_models: Vec<String>,
+    /// When `true` (the default), a request for a model this node has loaded
+    /// is handed to an authorized peer serving the same model if the local
+    /// execution-slot queue cannot take it right now. `X-Lucid-Local-Only`
+    /// still forces local execution.
+    #[serde(default = "default_true")]
+    pub overflow_to_peers: bool,
 }
 
 impl Default for NodeConfig {
@@ -513,6 +519,7 @@ impl Default for NodeConfig {
             disk_budget_bytes: None,
             model_profiles: Vec::new(),
             peer_labels: BTreeMap::new(),
+            overflow_to_peers: true,
             pinned_cluster_models: Vec::new(),
         }
     }
