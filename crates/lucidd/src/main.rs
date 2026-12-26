@@ -2589,22 +2589,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // defer multi-GB SHA-256 verification + catalog restoration until
                 // immediately after loopback HTTP binds so clients connect in <1s.
                 {
-                    let mut scan_dirs = Vec::new();
-                    if let Some(cli_dir) = &cli.model_dir {
-                        scan_dirs.push(cli_dir.clone());
-                    } else {
-                        scan_dirs.extend(node_cfg.model_dirs.iter().cloned());
-                    }
+                    let (scan_dirs, approved_sources) =
+                        startup_import_sources(cli.model_dir.as_deref(), &node_cfg);
                     for dir in &scan_dirs {
                         std::fs::read_dir(dir).map_err(|error| {
                             format!("cannot read --model-dir {}: {error}", dir.display())
                         })?;
                     }
-                    let approved_sources = if cli.model_dir.is_none() {
-                        node_cfg.approved_model_sources.clone()
-                    } else {
-                        Vec::new()
-                    };
                     deferred_llama_hydration = Some(DeferredLlamaHydration {
                         model_dir,
                         verified_model_dir: verified_model_dir.clone(),
@@ -3795,6 +3786,33 @@ fn launch_profile(
     lucidd::node_config::select_model_profile(&profiles, key, |_| alias.clone()).cloned()
 }
 
+/// What startup hydration imports: the folders to scan and the individually
+/// approved model files. `--model-dir` replaces the configured folders; files
+/// approved for sharing still import from wherever they are.
+fn startup_import_sources(
+    cli_model_dir: Option<&std::path::Path>,
+    node_cfg: &lucidd::node_config::NodeConfig,
+) -> (Vec<PathBuf>, Vec<lucidd::node_config::ApprovedModelSource>) {
+    let Some(cli_dir) = cli_model_dir else {
+        return (
+            node_cfg.model_dirs.clone(),
+            node_cfg.approved_model_sources.clone(),
+        );
+    };
+    let shared = node_cfg
+        .approved_model_sources
+        .iter()
+        .filter(|source| {
+            node_cfg
+                .approved_provide_models
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(&source.name))
+        })
+        .cloned()
+        .collect();
+    (vec![cli_dir.to_path_buf()], shared)
+}
+
 async fn shutdown_signal(exit_on_stdin_eof: bool) {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
@@ -4473,6 +4491,33 @@ fn backfill_legacy_approved_sources(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_import_includes_approved_sources_when_model_dir_is_set() {
+        use lucidd::node_config::{ApprovedModelSource, NodeConfig};
+
+        let source = |name: &str| ApprovedModelSource {
+            name: name.to_string(),
+            path: PathBuf::from(format!("elsewhere/{name}.gguf")),
+            source: "model-folder".to_string(),
+            mmproj_path: None,
+        };
+        let cfg = NodeConfig {
+            model_dirs: vec![PathBuf::from("configured")],
+            approved_model_sources: vec![source("Shared-Tiny"), source("other-tiny")],
+            approved_provide_models: vec!["shared-tiny".to_string()],
+            ..NodeConfig::default()
+        };
+        let cli_dir = PathBuf::from("cli");
+
+        let (scan_dirs, approved) = startup_import_sources(Some(&cli_dir), &cfg);
+        assert_eq!(scan_dirs, vec![cli_dir]);
+        assert_eq!(approved, vec![source("Shared-Tiny")]);
+
+        let (scan_dirs, approved) = startup_import_sources(None, &cfg);
+        assert_eq!(scan_dirs, cfg.model_dirs);
+        assert_eq!(approved, cfg.approved_model_sources);
+    }
 
     #[test]
     fn peer_republisher_install_guard_skips_non_publishing_modes() {
