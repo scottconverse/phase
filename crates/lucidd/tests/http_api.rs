@@ -116,6 +116,32 @@ impl TestDaemon {
     }
 }
 
+/// Poll `/api/tags` until the background import of `name` has finished.
+async fn wait_until_listed(client: &Client, daemon: &TestDaemon, name: &str) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let latest = format!("{name}:latest");
+    loop {
+        if let Ok(response) = client.get(daemon.url("/api/tags")).send().await {
+            if let Ok(body) = response.json::<Value>().await {
+                if body["models"].as_array().is_some_and(|models| {
+                    models
+                        .iter()
+                        .filter_map(|model| model["name"].as_str())
+                        .any(|found| found == name || found == latest)
+                }) {
+                    return;
+                }
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "model {name} did not become available\n{}",
+            read_log(&daemon.log_path)
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 #[tokio::test]
 async fn ps_reports_the_current_worker_snapshot_over_http() {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -1208,11 +1234,38 @@ async fn permission_first_control_api_enforces_auth_consent_and_folder_sandbox()
     let grant_body: Value = grant.json().await.unwrap();
     assert_eq!(grant_body["providing_enabled"], json!(true));
     assert!(
-        grant_body["imported_cid"]
-            .as_str()
-            .is_some_and(|c| c.len() == 64),
-        "expected hot-imported 64-hex CID, got {grant_body}"
+        grant_body["imported_cid"].is_null(),
+        "the provide reply must not wait for the file hash: {grant_body}"
     );
+    wait_until_listed(&client, &daemon, "tiny-q4_k_m").await;
+
+    // 7b. make_available_locally alone also imports, without a restart.
+    std::fs::write(
+        model_dir.join("tiny-local-only.gguf"),
+        b"GGUF\x03\x00\x00\x00synthetic-local-only",
+    )
+    .unwrap();
+    let rescan = client
+        .post(format!("{base_url}/api/lucid/folders"))
+        .bearer_auth(&token)
+        .json(&json!({ "action": "add", "path": model_dir.display().to_string() }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rescan.status(), StatusCode::OK);
+    let local_only = client
+        .post(format!("{base_url}/api/lucid/provide"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "model_name": "tiny-local-only",
+            "enable": false,
+            "make_available_locally": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(local_only.status(), StatusCode::OK);
+    wait_until_listed(&client, &daemon, "tiny-local-only").await;
 
     // 8. Settings endpoint enforces thermal bounds and updates policy cleanly.
     let bad_settings = client

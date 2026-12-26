@@ -6485,3 +6485,45 @@ fn pool_fit_only_widens_the_rule_when_cluster_is_enabled() {
     };
     assert!(unfit_by_formula(&cfg, 16 << 30).is_some());
 }
+
+/// The background import holds no settings lock while hashing, so an approval
+/// removed meanwhile must not leave the model registered.
+#[tokio::test]
+async fn an_approval_removed_during_its_import_leaves_nothing_registered() {
+    let temp = tempfile::tempdir().unwrap();
+    let discovery =
+        Arc::new(phase_net::Discovery::new(phase_net::DiscoveryConfig::default()).unwrap());
+    let transport: Arc<dyn crate::registry::DhtTransport> =
+        Arc::new(crate::PhaseNetDhtTransport::new(discovery));
+    let registry = Arc::new(crate::ModelRegistry::new(
+        phase_identity::NodeIdentity::generate(),
+        transport,
+    ));
+    let store =
+        Arc::new(phase_artifact_server::ArtifactStore::new(temp.path().join("artifacts")).unwrap());
+    let source = temp.path().join("tiny.gguf");
+    std::fs::write(&source, b"GGUF\x03\x00\x00\x00tiny").unwrap();
+    let verified = temp.path().join("verified");
+    std::fs::create_dir_all(&verified).unwrap();
+    let import = || ApprovedImport {
+        alias: "tiny".to_string(),
+        path: source.clone(),
+        mmproj_path: None,
+        verified_dir: verified.clone(),
+        context_length: 8192,
+    };
+    let config = |approved: &[&str]| {
+        crate::node_config::NodeConfigStore::in_memory(crate::node_config::NodeConfig {
+            approved_local_models: approved.iter().map(ToString::to_string).collect(),
+            ..Default::default()
+        })
+    };
+
+    import_approved_file(registry.clone(), config(&["Tiny"]), store.clone(), import()).await;
+    assert_eq!(registry.local_installed_async().await.len(), 1);
+    assert_eq!(registry.local_models_async().await.len(), 1);
+
+    import_approved_file(registry.clone(), config(&[]), store, import()).await;
+    assert!(registry.local_installed_async().await.is_empty());
+    assert!(registry.local_models_async().await.is_empty());
+}
