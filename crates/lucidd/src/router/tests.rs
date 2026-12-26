@@ -3484,7 +3484,11 @@ async fn a_profiled_model_dispatches_four_local_jobs_at_once_and_queues_the_fift
         let (_handle, stream, _) = router.execute(&decision, manifest()).await.unwrap();
         held.push(stream);
     }
-    assert_eq!(worker.calls(), 4, "four jobs must reach the worker together");
+    assert_eq!(
+        worker.calls(),
+        4,
+        "four jobs must reach the worker together"
+    );
 
     // The fifth waits in line instead of reaching the worker.
     let (_fifth_handle, mut fifth, _) = router.execute(&decision, manifest()).await.unwrap();
@@ -5984,4 +5988,3 @@ async fn overflow_never_routes_to_the_public_pool() {
     drop(permit);
     controller.shutdown().await;
 }
-

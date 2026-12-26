@@ -258,9 +258,7 @@ impl QueueState {
         let slots_ok = match model_limit {
             // A background load holds the one global slot; a profiled model
             // must not start beside it, so that it is asked to yield.
-            Some(limit) => {
-                self.background_lease.is_none() && self.active_for_model(model) < limit
-            }
+            Some(limit) => self.background_lease.is_none() && self.active_for_model(model) < limit,
             None => self.active_total < max_active,
         };
         !self.exclusive && slots_ok && (!caller.is_remote() || self.active_remote < remote_limit)

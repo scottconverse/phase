@@ -3654,5 +3654,9 @@ async fn a_cuda_hub_offers_the_profiled_model_without_an_exemption() {
         .await;
     registry.advertise_loaded(caps.clone()).await.unwrap();
     assert_eq!(registry.local_unfit_reason(&caps.model_cid).await, None);
-    assert!(registry.refresh_tasks.lock().await.contains_key(&caps.model_cid));
+    assert!(registry
+        .refresh_tasks
+        .lock()
+        .await
+        .contains_key(&caps.model_cid));
 }

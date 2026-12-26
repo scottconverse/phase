@@ -3216,9 +3216,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(registry) = fit_registry {
                 let hardware = &hardware;
                 if let Some(dir) = fit_verified_dir {
-                    registry.set_local_fit_exemption(
-                        lucidd::ollama::profiled_moe_fit_exemption(hardware.clone(), cfg, dir),
-                    );
+                    registry.set_local_fit_exemption(lucidd::ollama::profiled_moe_fit_exemption(
+                        hardware.clone(),
+                        cfg,
+                        dir,
+                    ));
                 }
                 registry
                     .set_local_fit_limit(lucidd::registry::local_fit_limit_bytes(

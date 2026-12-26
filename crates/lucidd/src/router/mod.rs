@@ -1736,8 +1736,7 @@ impl Router {
         // to an authorized trusted-circle peer. It never falls through to the
         // Public Pool: a stranger must not receive a prompt this node is
         // already entrusted to run.
-        let public_candidates =
-            peers.is_empty() && public_fallback_possible && !overflow_to_peers;
+        let public_candidates = peers.is_empty() && public_fallback_possible && !overflow_to_peers;
         let peers = if public_candidates {
             if !self.public_transport_active().await {
                 return (

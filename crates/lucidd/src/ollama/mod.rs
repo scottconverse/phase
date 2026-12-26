@@ -3608,12 +3608,12 @@ pub fn profiled_moe_fit_exemption(
     let answers = std::sync::Mutex::new(std::collections::HashMap::new());
     Arc::new(move |model: &crate::registry::InstalledModel| {
         let cid_hex = model.model_cid.to_hex();
-        let Some(profile) = crate::node_config::select_model_profile(
-            &node_cfg.model_profiles,
-            &cid_hex,
-            |_| Some(model.model_id.clone()),
-        )
-        .filter(|profile| profile.n_cpu_moe.is_some()) else {
+        let Some(profile) =
+            crate::node_config::select_model_profile(&node_cfg.model_profiles, &cid_hex, |_| {
+                Some(model.model_id.clone())
+            })
+            .filter(|profile| profile.n_cpu_moe.is_some())
+        else {
             return false;
         };
         let key = (model.model_id.clone(), model.model_cid);

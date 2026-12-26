@@ -365,9 +365,7 @@ pub fn record_verified_model_source_url(cache_dir: &Path, model_cid_hex: &str, u
 /// ever sees the cid), so a profile written with the name LUCID shows still
 /// matches.
 #[derive(Clone)]
-pub struct ModelProfileResolver(
-    Arc<dyn Fn(&str) -> Option<ModelLaunchProfile> + Send + Sync>,
-);
+pub struct ModelProfileResolver(Arc<dyn Fn(&str) -> Option<ModelLaunchProfile> + Send + Sync>);
 
 impl ModelProfileResolver {
     pub fn new(
@@ -1113,10 +1111,7 @@ fn resident_models_of(inner: &Inner) -> Vec<ResidentModelInfo> {
                 backend: LLAMA_CPP_BACKEND,
                 kind: residency.kind,
                 trusted_circle_sharded: residency.rpc_layer_offload,
-                parallel_slots: model
-                    .profile
-                    .as_ref()
-                    .map(|profile| profile.parallel_slots),
+                parallel_slots: model.profile.as_ref().map(|profile| profile.parallel_slots),
                 loaded_since: residency.healthy_since()?,
             })
         })
