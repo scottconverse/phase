@@ -3778,3 +3778,95 @@ async fn refused_serve_model_is_not_advertised_until_the_policy_allows_it() {
     assert!(!registry.refresh_tasks.lock().await.contains_key(&cid));
     assert_eq!(registry.local_models_async().await.len(), 1);
 }
+
+/// The daemon installs the check before it imports anything.
+#[tokio::test]
+async fn a_profiled_model_imported_after_the_check_is_offered() {
+    for approved_source in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let source_root = dir.path().join("models");
+        std::fs::create_dir_all(&source_root).unwrap();
+        let source = source_root.join(format!("{PROFILED_NAME}.gguf"));
+        write_profiled_gguf(&source);
+        let verified = dir.path().join("verified");
+        std::fs::create_dir_all(&verified).unwrap();
+        let store = Arc::new(ArtifactStore::new(dir.path().join("artifacts")).unwrap());
+        let registry =
+            ModelRegistry::new(NodeIdentity::generate(), Arc::new(MockTransport::default()));
+        registry
+            .set_local_fit_check(profiled_check(&verified))
+            .await;
+        let caps = if approved_source {
+            registry
+                .import_verified_gguf_file(
+                    store,
+                    source_root,
+                    source,
+                    None,
+                    verified,
+                    PROFILED_NAME,
+                    8192,
+                    1,
+                    "llama.cpp",
+                )
+                .await
+                .unwrap()
+        } else {
+            registry
+                .import_verified_gguf(
+                    store,
+                    source_root,
+                    source,
+                    verified,
+                    PROFILED_NAME,
+                    8192,
+                    1,
+                    "llama.cpp",
+                )
+                .await
+                .unwrap()
+        };
+        assert_eq!(registry.alone_unfit_reason(&caps.model_cid).await, None);
+        assert!(registry
+            .refresh_tasks
+            .lock()
+            .await
+            .contains_key(&caps.model_cid));
+    }
+}
+
+/// The hub's figures (16 GB CUDA card, the profiled model's size) through the
+/// full check. The tensor table is a small stand-in.
+#[tokio::test]
+async fn a_cuda_hub_passes_the_profiled_model_through_the_full_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let hardware = serde_json::from_value(serde_json::json!({
+        "os": "windows", "arch": "x86_64", "cpu_cores": 16,
+        "total_memory_bytes": 33_947_557_888_u64, "available_memory_bytes": 16 * FIT_GIB,
+        "gpu_backend": "cuda", "gpu_name": "Test GPU", "gpu_vram_bytes": 17_065_574_400_u64,
+        "gpu_count": 1, "recommended_max_model_bytes": 14 * FIT_GIB,
+        "max_memory_budget_bytes": 14 * FIT_GIB, "summary": "test"
+    }))
+    .unwrap();
+    let cfg: crate::node_config::NodeConfig = toml::from_str(&format!(
+        "schema = 1\n[[model_profiles]]\nmodel = \"{PROFILED_NAME}\"\nparallel_slots = 8\nctx_per_slot = 8192\nn_cpu_moe = 99\nlazy_table = true\n"
+    ))
+    .unwrap();
+    let check = crate::ollama::local_fit_check(hardware, cfg, dir.path().to_path_buf());
+    let mut model = InstalledModel {
+        model_id: PROFILED_NAME.to_string(),
+        model_cid: sample_caps().model_cid,
+        format: "gguf".to_string(),
+        size_bytes: 30_881_001_632,
+        installed_at: 0,
+    };
+    write_profiled_gguf(
+        &dir.path()
+            .join(format!("{}.gguf", model.model_cid.to_hex())),
+    );
+    assert_eq!(check(&model), None);
+    // The same size without a profile is refused by the formula.
+    model.model_id = "unprofiled".to_string();
+    model.model_cid = ModelCid([9; 32]);
+    assert!(check(&model).unwrap().contains("short by"));
+}
