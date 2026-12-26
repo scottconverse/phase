@@ -5674,6 +5674,36 @@ async fn a_local_request_still_routes_local_for_a_model_over_the_fit_limit() {
 }
 
 #[tokio::test]
+async fn relay_accepts_an_exempt_model_over_the_fit_limit() {
+    let spy = SpyWorker::new();
+    let worker: Arc<dyn DynWorker> = Arc::new(spy.clone());
+    let registry = registry_with_model("qwen3-mini").await;
+    let cid = ModelCid([1; 32]);
+    registry
+        .register_installed_content_for_tests("qwen3-mini", cid, 40 * FIT_GIB)
+        .await
+        .unwrap();
+    let policy = Arc::new(PolicyEngine::new_for_tests(
+        PolicyConfig {
+            allow_unauthenticated_jobs: true,
+            ..PolicyConfig::default()
+        },
+        PolicyState::default(),
+    ));
+    let handler = make_inbound_relay_handler(worker, registry.clone(), policy);
+    registry.set_local_fit_exemption(Arc::new(|_| true));
+    registry.set_local_fit_limit(16 * FIT_GIB).await;
+
+    let manifest = inference_manifest(&NodeIdentity::generate(), &cid.to_hex(), None);
+    let response = handler(PeerId::random(), serde_json::to_vec(&manifest).unwrap()).await;
+    assert!(
+        !matches!(response, JobRelayResponse::Err { .. }),
+        "{response:?}"
+    );
+    assert_eq!(spy.call_count(), 1);
+}
+
+#[tokio::test]
 async fn relay_refuses_a_model_over_the_fit_limit_without_dispatch_or_detail() {
     let spy = SpyWorker::new();
     let worker: Arc<dyn DynWorker> = Arc::new(spy.clone());

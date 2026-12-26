@@ -3467,3 +3467,192 @@ async fn the_public_catalog_leaves_out_a_model_larger_than_the_fit_limit() {
     registry.set_local_fit_limit(0).await;
     assert!(registry.publish_public_catalog(&config).await.unwrap());
 }
+
+// --- Launch profiles that fit although the file is over the limit ------
+
+/// A toy MoE GGUF: an expert tensor, a lazy lookup table and a GPU tensor.
+fn write_profiled_gguf(path: &std::path::Path) {
+    fn string(buf: &mut Vec<u8>, s: &str) {
+        buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        buf.extend_from_slice(s.as_bytes());
+    }
+    let mut file = b"GGUF".to_vec();
+    file.extend_from_slice(&3_u32.to_le_bytes());
+    file.extend_from_slice(&3_u64.to_le_bytes()); // tensor count
+    file.extend_from_slice(&2_u64.to_le_bytes()); // metadata count
+    string(&mut file, "general.architecture");
+    file.extend_from_slice(&8_u32.to_le_bytes());
+    string(&mut file, "qwen2");
+    string(&mut file, "qwen2.block_count");
+    file.extend_from_slice(&4_u32.to_le_bytes());
+    file.extend_from_slice(&2_u32.to_le_bytes());
+    for (name, dim, offset) in [
+        ("blk.0.ffn_gate_exps.weight", 8_u64, 0_u64),
+        ("per_layer_token_embd.weight", 16, 32),
+        ("blk.0.attn_q.weight", 4, 96),
+    ] {
+        string(&mut file, name);
+        file.extend_from_slice(&1_u32.to_le_bytes());
+        file.extend_from_slice(&dim.to_le_bytes());
+        file.extend_from_slice(&0_u32.to_le_bytes());
+        file.extend_from_slice(&offset.to_le_bytes());
+    }
+    let data_offset = file.len().div_ceil(32) * 32;
+    file.resize(data_offset + 112, 0);
+    std::fs::write(path, file).unwrap();
+}
+
+const PROFILED_NAME: &str = "Qwen4-35B-A3B-UD-Q3_K_XL";
+
+fn profiled_exemption(verified_dir: &std::path::Path) -> LocalFitExemption {
+    let hardware = serde_json::from_value(serde_json::json!({
+        "os": "macos", "arch": "aarch64", "cpu_cores": 8,
+        "total_memory_bytes": 32 * FIT_GIB, "available_memory_bytes": 16 * FIT_GIB,
+        "gpu_backend": "metal", "gpu_name": "Test GPU", "gpu_vram_bytes": 16 * FIT_GIB,
+        "gpu_count": 1, "recommended_max_model_bytes": 16 * FIT_GIB,
+        "max_memory_budget_bytes": 16 * FIT_GIB, "summary": "test"
+    }))
+    .unwrap();
+    let cfg: crate::node_config::NodeConfig = toml::from_str(&format!(
+        "schema = 1\n[[model_profiles]]\nmodel = \"{PROFILED_NAME}\"\nparallel_slots = 8\nctx_per_slot = 8192\nn_cpu_moe = 99\nlazy_table = true\n"
+    ))
+    .unwrap();
+    crate::ollama::profiled_moe_fit_exemption(hardware, cfg, verified_dir.to_path_buf())
+}
+
+/// Every place that applies the fit limit must honour the exemption: the
+/// advertisement, the pause, the reason (relay admission) and both catalogs.
+async fn assert_profiled_model_is_offered(
+    registry: &ModelRegistry,
+    transport: &MockTransport,
+    caps: ModelCapabilities,
+    verified_dir: &std::path::Path,
+) {
+    let cid = caps.model_cid;
+    let config = crate::node_config::NodeConfig {
+        public_donate_enabled: true,
+        approved_provide_models: vec![caps.model_id.clone()],
+        ..Default::default()
+    };
+    *transport.catalog_providers.lock().unwrap() = Some(Vec::new());
+    registry.set_local_fit_limit(1).await;
+    assert!(
+        registry.local_unfit_reason(&cid).await.is_some(),
+        "control: over the limit without the exemption"
+    );
+    registry.set_local_fit_limit(0).await;
+
+    registry.set_local_fit_exemption(profiled_exemption(verified_dir));
+    registry.set_local_fit_limit(1).await;
+    registry.advertise_loaded(caps).await.unwrap();
+
+    assert_eq!(registry.local_unfit_reason(&cid).await, None);
+    assert!(registry.refresh_tasks.lock().await.contains_key(&cid));
+    let publisher =
+        peer_id_from_ed25519_pubkey(&registry.identity.verifying_key().to_bytes()).unwrap();
+    let values = transport.values_with_prefix(CATALOG_KEY_PREFIX);
+    let catalog = SignedCatalog::decode(values.last().unwrap(), publisher, unix_ms_now()).unwrap();
+    assert!(catalog
+        .models
+        .iter()
+        .any(|model| model.caps.model_cid == cid));
+    assert!(registry.publish_public_catalog(&config).await.unwrap());
+}
+
+/// Folder scan and runtime pull of a file in the model folder.
+#[tokio::test]
+async fn a_profiled_model_from_the_folder_scan_is_offered() {
+    profiled_import_is_offered(false).await;
+}
+
+#[tokio::test]
+async fn a_profiled_model_from_an_approved_source_is_offered() {
+    profiled_import_is_offered(true).await;
+}
+
+async fn profiled_import_is_offered(approved_source: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let source_root = dir.path().join("models");
+    std::fs::create_dir_all(&source_root).unwrap();
+    let source = source_root.join(format!("{PROFILED_NAME}.gguf"));
+    write_profiled_gguf(&source);
+    let verified = dir.path().join("verified");
+    std::fs::create_dir_all(&verified).unwrap();
+    let store = Arc::new(ArtifactStore::new(dir.path().join("artifacts")).unwrap());
+    let transport = Arc::new(MockTransport::default());
+    let registry = ModelRegistry::new(NodeIdentity::generate(), transport.clone() as _);
+    let caps = if approved_source {
+        registry
+            .import_verified_gguf_file(
+                store,
+                source_root,
+                source,
+                None,
+                verified.clone(),
+                PROFILED_NAME,
+                8192,
+                1,
+                "llama.cpp",
+            )
+            .await
+            .unwrap()
+    } else {
+        registry
+            .import_verified_gguf(
+                store,
+                source_root,
+                source,
+                verified.clone(),
+                PROFILED_NAME,
+                8192,
+                1,
+                "llama.cpp",
+            )
+            .await
+            .unwrap()
+    };
+    registry.withdraw(&caps.model_cid).await.unwrap();
+    assert_profiled_model_is_offered(&registry, &transport, caps, &verified).await;
+}
+
+/// Catalog restore and content-plane pull register installed content under a
+/// tagged alias and keep the blob as `<cid>.gguf`.
+#[tokio::test]
+async fn a_profiled_model_from_the_installed_catalog_is_offered() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut caps = sample_caps();
+    caps.model_id = format!("{}:latest", PROFILED_NAME.to_ascii_lowercase());
+    write_profiled_gguf(&dir.path().join(format!("{}.gguf", caps.model_cid.to_hex())));
+    let transport = Arc::new(MockTransport::default());
+    let registry = ModelRegistry::new(NodeIdentity::generate(), transport.clone() as _);
+    registry
+        .register_installed_content(&caps.model_id, caps.model_cid, "gguf", 30 * FIT_GIB)
+        .await
+        .unwrap();
+    assert_profiled_model_is_offered(&registry, &transport, caps, dir.path()).await;
+}
+
+/// On a CUDA hub the fit limit is off, so the profiled model is offered
+/// whatever its size.
+#[tokio::test]
+async fn a_cuda_hub_offers_the_profiled_model_without_an_exemption() {
+    let mut caps = sample_caps();
+    caps.model_id = PROFILED_NAME.to_ascii_lowercase();
+    let transport = Arc::new(MockTransport::default());
+    let registry = ModelRegistry::new(NodeIdentity::generate(), transport.clone() as _);
+    registry
+        .register_installed_content(&caps.model_id, caps.model_cid, "gguf", 30_881_001_632)
+        .await
+        .unwrap();
+    registry
+        .set_local_fit_limit(local_fit_limit_bytes(
+            33_947_557_888,
+            "cuda",
+            Some(17_065_574_400),
+            1,
+        ))
+        .await;
+    registry.advertise_loaded(caps.clone()).await.unwrap();
+    assert_eq!(registry.local_unfit_reason(&caps.model_cid).await, None);
+    assert!(registry.refresh_tasks.lock().await.contains_key(&caps.model_cid));
+}

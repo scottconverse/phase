@@ -3506,6 +3506,127 @@ fn evaluate_model_pool_fit(
     }
 }
 
+/// Exact memory figures for a profiled MoE launch (see
+/// [`local_model_offer_for_gguf`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProfiledMoeFit {
+    pub fits: bool,
+    /// GPU bytes needed: non-expert, non-table tensors + MoE cache + reserve.
+    pub gpu_need_bytes: u64,
+    /// The same local usable number `fits_local` uses for every model.
+    pub gpu_usable_bytes: u64,
+    /// Expert tensor bytes that must fit in system RAM.
+    pub ram_need_bytes: u64,
+    /// Total RAM minus `ram_reserve_gib`.
+    pub ram_usable_bytes: u64,
+    /// Binding shortfall (max of GPU and RAM), zero when the model fits.
+    pub shortfall_bytes: u64,
+    /// `max(gpu_need, ram_need)`; the "needs about" figure in the message.
+    pub shortfall_needed_bytes: u64,
+}
+
+/// Evaluate a profiled MoE model against this computer. Expert tensors go to
+/// system RAM (`n_cpu_moe`), the lazily-read table needs no GPU memory, and
+/// everything else plus the MoE cache and the GPU reserve must fit the local
+/// GPU budget. A `cpu` backend never fits: ggml would put the experts and the
+/// GPU part in the same RAM and the profile's budget assumes a GPU.
+pub fn evaluate_profiled_moe_fit(
+    hardware: &crate::runtime_manager::HardwareCapability,
+    node_cfg: &crate::node_config::NodeConfig,
+    profile: &crate::node_config::ModelLaunchProfile,
+    split: crate::shard_plan::GgufMoeMemorySplit,
+) -> ProfiledMoeFit {
+    let mib = 1024 * 1024;
+    let gib = 1024 * mib;
+    let gpu_usable_bytes = crate::cluster::offer::effective_helper_budget_with_ceiling(
+        node_cfg.cluster_helper_budget_bytes,
+        hardware.recommended_max_model_bytes,
+        hardware.max_memory_budget_bytes,
+    );
+    let ram_usable_bytes = hardware
+        .total_memory_bytes
+        .saturating_sub(profile.ram_reserve_gib.saturating_mul(gib));
+    let other_bytes = split
+        .file_size_bytes
+        .saturating_sub(split.expert_bytes)
+        .saturating_sub(split.table_bytes);
+    let gpu_need_bytes = other_bytes
+        .saturating_add(profile.moe_cache_mib.unwrap_or(0).saturating_mul(mib))
+        .saturating_add(profile.gpu_reserve_mib.saturating_mul(mib));
+    let ram_need_bytes = split.expert_bytes;
+
+    let cpu_backend = hardware.gpu_backend.eq_ignore_ascii_case("cpu") || hardware.gpu_count == 0;
+    let gpu_shortfall = gpu_need_bytes.saturating_sub(gpu_usable_bytes);
+    let ram_shortfall = ram_need_bytes.saturating_sub(ram_usable_bytes);
+    let fits = !cpu_backend && gpu_shortfall == 0 && ram_shortfall == 0;
+    let shortfall_bytes = if cpu_backend {
+        // Report the RAM the whole model would need on a CPU backend.
+        split.file_size_bytes.saturating_sub(ram_usable_bytes)
+    } else if ram_shortfall > gpu_shortfall {
+        ram_shortfall
+    } else {
+        gpu_shortfall
+    };
+    let shortfall_needed_bytes = if cpu_backend {
+        split.file_size_bytes
+    } else if ram_shortfall > gpu_shortfall {
+        ram_need_bytes
+    } else {
+        gpu_need_bytes
+    };
+    ProfiledMoeFit {
+        fits,
+        gpu_need_bytes,
+        gpu_usable_bytes,
+        ram_need_bytes,
+        ram_usable_bytes,
+        shortfall_bytes,
+        shortfall_needed_bytes,
+    }
+}
+
+/// The registry's fit-limit exemption: a model launched from a
+/// `[[model_profiles]]` entry with `n_cpu_moe` fits when its GGUF tensor table
+/// passes [`evaluate_profiled_moe_fit`]. The profile may name the model or its
+/// content id. Answers are kept per model, so the file is read once.
+pub fn profiled_moe_fit_exemption(
+    hardware: crate::runtime_manager::HardwareCapability,
+    node_cfg: crate::node_config::NodeConfig,
+    verified_model_dir: std::path::PathBuf,
+) -> crate::registry::LocalFitExemption {
+    let answers = std::sync::Mutex::new(std::collections::HashMap::new());
+    Arc::new(move |model: &crate::registry::InstalledModel| {
+        let cid_hex = model.model_cid.to_hex();
+        let Some(profile) = crate::node_config::select_model_profile(
+            &node_cfg.model_profiles,
+            &cid_hex,
+            |_| Some(model.model_id.clone()),
+        )
+        .filter(|profile| profile.n_cpu_moe.is_some()) else {
+            return false;
+        };
+        let key = (model.model_id.clone(), model.model_cid);
+        let mut answers = answers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(fits) = answers.get(&key) {
+            return *fits;
+        }
+        let path = verified_model_dir.join(format!("{cid_hex}.gguf"));
+        match crate::shard_plan::inspect_gguf_moe_memory(&path, profile.lazy_table) {
+            Ok(split) => {
+                let fits = evaluate_profiled_moe_fit(&hardware, &node_cfg, profile, split).fits;
+                answers.insert(key, fits);
+                fits
+            }
+            Err(error) => {
+                tracing::warn!(%error, path = %path.display(), "profiled MoE fit check could not read the GGUF tensor table");
+                false
+            }
+        }
+    })
+}
+
 async fn handle_control_models(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if let Some(response) = authorize_control(&state, &headers) {
         return response;

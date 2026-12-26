@@ -1553,6 +1553,9 @@ pub struct ModelRegistry {
     /// means "not known" or "not enforced": every model is treated as before.
     /// See [`Self::set_local_fit_limit`].
     local_fit_limit_bytes: Arc<std::sync::atomic::AtomicU64>,
+    /// Says which installed models over the limit fit after all. See
+    /// [`Self::set_local_fit_exemption`].
+    local_fit_exemption: std::sync::RwLock<Option<LocalFitExemption>>,
     /// Optional allowlist of normalized model aliases permitted to be published
     /// to the Kademlia DHT when `dht_publish_enabled` is true. `None` permits
     /// all loaded/installed models (headless CLI `--worker` mode); `Some(set)`
@@ -1862,6 +1865,10 @@ pub fn local_fit_limit_bytes(
         _ => 0,
     }
 }
+
+/// `true` when an installed model larger than the fit limit fits anyway, for
+/// example because its launch profile keeps the expert weights off the GPU.
+pub type LocalFitExemption = Arc<dyn Fn(&InstalledModel) -> bool + Send + Sync>;
 
 /// Refusal text for a model file that is larger than this computer's memory.
 fn local_unfit_message(model_id: &str, size_bytes: u64, limit_bytes: u64) -> String {
@@ -2737,6 +2744,7 @@ impl ModelRegistry {
             dht_publish_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             dht_publish_locked_off: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             local_fit_limit_bytes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            local_fit_exemption: std::sync::RwLock::new(None),
             dht_allowed_models: Arc::new(std::sync::RwLock::new(None)),
             dht_publish_gate: Arc::new(Mutex::new(())),
         }
@@ -2829,6 +2837,7 @@ impl ModelRegistry {
             dht_publish_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             dht_publish_locked_off: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             local_fit_limit_bytes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            local_fit_exemption: std::sync::RwLock::new(None),
             dht_allowed_models: Arc::new(std::sync::RwLock::new(None)),
             dht_publish_gate: Arc::new(Mutex::new(())),
         }
@@ -3393,6 +3402,27 @@ impl ModelRegistry {
         }
     }
 
+    /// Install the check that can exempt a model from the fit limit. It can
+    /// only turn "too large" into "fits", never the reverse. Set it before
+    /// [`Self::set_local_fit_limit`].
+    pub fn set_local_fit_exemption(&self, exemption: LocalFitExemption) {
+        *self
+            .local_fit_exemption
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(exemption);
+    }
+
+    /// The one place that decides whether an installed model is over `limit`.
+    fn over_fit_limit(&self, model: &InstalledModel, limit: u64) -> bool {
+        model.size_bytes > limit
+            && !self
+                .local_fit_exemption
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+                .is_some_and(|exempt| exempt(model))
+    }
+
     /// Why the fit limit keeps `model_cid` off the network, or `None` when
     /// the limit does not apply to it: the model fits, or the limit or the
     /// model's size is not known. (`None` does not mean the model is offered;
@@ -3409,7 +3439,7 @@ impl ModelRegistry {
         let model = installed
             .values()
             .find(|model| model.model_cid == *model_cid)?;
-        (model.size_bytes > limit)
+        self.over_fit_limit(model, limit)
             .then(|| local_unfit_message(&model.model_id, model.size_bytes, limit))
     }
 
@@ -3427,7 +3457,7 @@ impl ModelRegistry {
             .read()
             .await
             .values()
-            .filter(|model| model.size_bytes > limit && loaded.contains(&model.model_cid))
+            .filter(|model| loaded.contains(&model.model_cid) && self.over_fit_limit(model, limit))
             .map(|model| model.model_cid)
             .collect()
     }

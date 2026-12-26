@@ -3215,6 +3215,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             && !local_worker_uses_rpc_offload
             && effective_tensor_split.is_none())
         .then(|| registry.clone());
+        let fit_verified_dir = content_storage.as_ref().map(|(dir, _)| dir.clone());
         tokio::spawn(async move {
             let cfg = probe_store.snapshot();
             let result = lucidd::runtime_manager::probe_system(&cfg).await;
@@ -3222,6 +3223,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             *probe_cache.write().await = Some(result);
             if let Some(registry) = fit_registry {
                 let hardware = &hardware;
+                if let Some(dir) = fit_verified_dir {
+                    registry.set_local_fit_exemption(
+                        lucidd::ollama::profiled_moe_fit_exemption(hardware.clone(), cfg, dir),
+                    );
+                }
                 registry
                     .set_local_fit_limit(lucidd::registry::local_fit_limit_bytes(
                         hardware.total_memory_bytes,
