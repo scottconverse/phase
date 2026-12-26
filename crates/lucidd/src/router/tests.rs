@@ -6450,3 +6450,27 @@ fn failover_non_transient_relay_error_is_unchanged() {
         "a peer's refusal outranks a transport failure: {err}"
     );
 }
+
+/// A request by content ID counts against the same per-model slots as one by
+/// name.
+#[tokio::test]
+async fn a_request_by_content_id_shares_the_model_slot_count() {
+    let (router, queue, permit) = overflow_test_router(false, true).await;
+    drop(permit);
+    queue.set_model_slots(|_| Some(1));
+    let _held = queue
+        .try_acquire_model(QueueCaller::Local, "Qwen3-Mini:latest")
+        .expect("the only slot");
+    let cid = sample_caps("qwen3-mini", 1).model_cid.to_hex();
+    let decision = router.route(&cid, false).await;
+    assert!(
+        matches!(decision.via, RouteVia::Local),
+        "{:?}",
+        decision.via
+    );
+    let job = inference_manifest(&NodeIdentity::generate(), &cid, Some(4));
+    assert!(matches!(
+        router.execute(&decision, job).await,
+        Err(RouterError::Worker(WorkerError::Capacity))
+    ));
+}
