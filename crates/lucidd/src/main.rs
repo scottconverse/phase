@@ -3805,10 +3805,11 @@ fn startup_import_sources(
         .approved_model_sources
         .iter()
         .filter(|source| {
+            let wanted = lucidd::node_config::normalize_model_name(&source.name);
             node_cfg
                 .approved_provide_models
                 .iter()
-                .any(|name| name.eq_ignore_ascii_case(&source.name))
+                .any(|name| lucidd::node_config::normalize_model_name(name) == wanted)
         })
         .cloned()
         .collect();
@@ -4507,7 +4508,7 @@ mod tests {
         let cfg = NodeConfig {
             model_dirs: vec![PathBuf::from("configured")],
             approved_model_sources: vec![source("Shared-Tiny"), source("other-tiny")],
-            approved_provide_models: vec!["shared-tiny".to_string()],
+            approved_provide_models: vec!["shared-tiny:latest".to_string()],
             ..NodeConfig::default()
         };
         let cli_dir = PathBuf::from("cli");

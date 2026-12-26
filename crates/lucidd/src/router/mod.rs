@@ -1618,10 +1618,13 @@ impl Router {
                     }
                 }
             }
+            // Slots are counted under the model's own name; the request may
+            // have named it by content ID.
+            let local_name = local_model_for_job.map_or(model_id, |caps| caps.model_id.as_str());
             let local_busy = self
                 .slot_queue
                 .as_ref()
-                .is_some_and(|queue| !queue.local_admission_available_for(model_id));
+                .is_some_and(|queue| !queue.local_admission_available_for(local_name));
             overflow_to_peers = local_busy
                 && !local_only
                 && !model_uses_offload

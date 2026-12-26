@@ -365,7 +365,9 @@ pub fn record_verified_model_source_url(cache_dir: &Path, model_cid_hex: &str, u
 /// ever sees the cid), so a profile written with the name LUCID shows still
 /// matches.
 #[derive(Clone)]
-pub struct ModelProfileResolver(Arc<dyn Fn(&str) -> Option<ModelLaunchProfile> + Send + Sync>);
+pub struct ModelProfileResolver(Arc<ProfileLookup>);
+
+type ProfileLookup = dyn Fn(&str) -> Option<ModelLaunchProfile> + Send + Sync;
 
 impl ModelProfileResolver {
     pub fn new(

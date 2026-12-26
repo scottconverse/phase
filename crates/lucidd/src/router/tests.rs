@@ -5839,6 +5839,40 @@ async fn local_queue_full_overflows_to_an_authorized_peer() {
 }
 
 #[tokio::test]
+async fn a_profiled_model_with_every_parallel_slot_held_overflows_under_any_spelling() {
+    let (router, queue, permit) = overflow_test_router(true, true).await;
+    drop(permit);
+    queue.set_model_slots(|_| Some(2));
+    let _first = queue
+        .try_acquire_model(QueueCaller::Local, "qwen3-mini")
+        .expect("first parallel slot");
+    let decision = router.route("qwen3-mini", false).await;
+    assert!(matches!(decision.via, RouteVia::Local), "one slot is free");
+    let _second = queue
+        .try_acquire_model(QueueCaller::Local, "Qwen3-Mini:latest")
+        .expect("second parallel slot");
+
+    for name in ["qwen3-mini", "QWEN3-mini:latest"] {
+        assert!(!queue.local_admission_available_for(name), "{name}");
+    }
+    let decision = router.route("qwen3-mini", false).await;
+    assert!(
+        matches!(decision.via, RouteVia::Peer { .. }),
+        "expected overflow by name, got {:?}",
+        decision.via
+    );
+    let ready = router
+        .ready_chat_model("auto", false, false)
+        .await
+        .expect("the alias resolves the local model");
+    assert!(
+        matches!(ready.decision.via, RouteVia::Peer { .. }),
+        "expected overflow through the alias, got {:?}",
+        ready.decision.via
+    );
+}
+
+#[tokio::test]
 async fn local_queue_full_without_a_peer_keeps_the_local_busy_path() {
     let (router, _queue, _permit) = overflow_test_router(false, true).await;
 

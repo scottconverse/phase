@@ -265,7 +265,8 @@ impl QueueState {
     }
 
     fn active_for_model(&self, model: &str) -> usize {
-        self.active_by_model.get(model).copied().unwrap_or(0)
+        let key = crate::node_config::normalize_model_name(model);
+        self.active_by_model.get(&key).copied().unwrap_or(0)
     }
 
     fn activate(
@@ -275,7 +276,9 @@ impl QueueState {
     ) -> Option<(u64, watch::Receiver<bool>)> {
         self.active_total += 1;
         if !model.is_empty() {
-            *self.active_by_model.entry(model.to_string()).or_default() += 1;
+            // One count per model, however the request spelled its name.
+            let key = crate::node_config::normalize_model_name(model);
+            *self.active_by_model.entry(key).or_default() += 1;
         }
         if caller.is_remote() {
             self.active_remote += 1;
@@ -295,10 +298,11 @@ impl QueueState {
         debug_assert!(self.active_total > 0, "slot permit underflow");
         self.active_total = self.active_total.saturating_sub(1);
         if !permit.model.is_empty() {
-            if let Some(count) = self.active_by_model.get_mut(&permit.model) {
+            let key = crate::node_config::normalize_model_name(&permit.model);
+            if let Some(count) = self.active_by_model.get_mut(&key) {
                 *count = count.saturating_sub(1);
                 if *count == 0 {
-                    self.active_by_model.remove(&permit.model);
+                    self.active_by_model.remove(&key);
                 }
             }
         }
