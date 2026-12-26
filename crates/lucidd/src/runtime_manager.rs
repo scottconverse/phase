@@ -35,9 +35,10 @@ use crate::node_config::{ensure_private_dir, NodeConfig};
 pub const PINNED_LLAMA_CPP_TAG: &str = "b13526";
 pub const LEGACY_PINNED_LLAMA_CPP_TAG: &str = "b12977";
 
-/// Maximum download size for a pinned `llama.cpp` archive (320 MiB — covers
-/// the ~243 MiB CUDA Linux tarball while rejecting unbounded streams).
-const MAX_RUNTIME_ARCHIVE_BYTES: u64 = 320 * 1024 * 1024;
+/// Maximum download size for a pinned `llama.cpp` archive (512 MiB — covers
+/// the ~407 MiB CUDA 13.5 Windows runtime (cudart) zip while rejecting
+/// unbounded streams).
+const MAX_RUNTIME_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_DISCOVERED_MODELS: usize = 128;
 const MAX_SCAN_DEPTH: usize = 4;
 const GGUF_MAGIC: &[u8; 4] = b"GGUF";
@@ -50,6 +51,27 @@ pub struct PinnedLlamaAsset {
     pub filename: &'static str,
     pub sha256: &'static str,
     pub size_bytes: u64,
+    /// Companion archive (CUDA runtime DLLs) that must be downloaded,
+    /// verified, and unpacked beside the main archive for this flavor.
+    pub cudart: Option<PinnedAuxArchive>,
+}
+
+/// A verified companion archive extracted alongside a [`PinnedLlamaAsset`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PinnedAuxArchive {
+    pub tag: &'static str,
+    pub filename: &'static str,
+    pub sha256: &'static str,
+    pub size_bytes: u64,
+}
+
+impl PinnedAuxArchive {
+    pub fn download_url(&self) -> String {
+        format!(
+            "https://github.com/ggml-org/llama.cpp/releases/download/{}/{}",
+            self.tag, self.filename
+        )
+    }
 }
 
 impl PinnedLlamaAsset {
@@ -70,6 +92,7 @@ pub const PINNED_LLAMA_ASSETS: &[PinnedLlamaAsset] = &[
         filename: "llama-b13526-bin-macos-arm64.tar.gz",
         sha256: "4e5908c1dcbea76e7465485be630e2799a56dab5015f1fbed447546a7f7c40d5",
         size_bytes: 17_859_127,
+        cudart: None,
     },
     PinnedLlamaAsset {
         tag: PINNED_LLAMA_CPP_TAG,
@@ -78,6 +101,7 @@ pub const PINNED_LLAMA_ASSETS: &[PinnedLlamaAsset] = &[
         filename: "llama-b13526-bin-ubuntu-cuda-12.8-x64.tar.gz",
         sha256: "8ff69f5864540791a836dc41f3ed9104b7f04abd744da8d9aa19af9cd59e8a8f",
         size_bytes: 254_453_117,
+        cudart: None,
     },
     PinnedLlamaAsset {
         tag: PINNED_LLAMA_CPP_TAG,
@@ -86,6 +110,7 @@ pub const PINNED_LLAMA_ASSETS: &[PinnedLlamaAsset] = &[
         filename: "llama-b13526-bin-ubuntu-vulkan-x64.tar.gz",
         sha256: "74df2d5a31d1a462fb4da7dc9cdfcccdd42b8ad3fe2ac6deddd9c77b6f32f3e8",
         size_bytes: 29_456_712,
+        cudart: None,
     },
     PinnedLlamaAsset {
         tag: PINNED_LLAMA_CPP_TAG,
@@ -94,6 +119,7 @@ pub const PINNED_LLAMA_ASSETS: &[PinnedLlamaAsset] = &[
         filename: "llama-b13526-bin-ubuntu-x64.tar.gz",
         sha256: "517848f4ca9a4cee721bbfda48c410cc899716a2832d7dfb4edb7f57fdddde96",
         size_bytes: 24_795_142,
+        cudart: None,
     },
     PinnedLlamaAsset {
         tag: PINNED_LLAMA_CPP_TAG,
@@ -102,6 +128,7 @@ pub const PINNED_LLAMA_ASSETS: &[PinnedLlamaAsset] = &[
         filename: "llama-b13526-bin-ubuntu-arm64.tar.gz",
         sha256: "1c2bbfd50c50816ebc8e88f0639c0c8e45bf71399c29a9ffbb97a41476ef0bbb",
         size_bytes: 20_202_897,
+        cudart: None,
     },
     // Windows Vulkan covers AMD Radeon (discrete and APU, e.g. Strix Halo),
     // Intel Arc and NVIDIA GPUs through the GPU vendor's own Vulkan driver.
@@ -114,6 +141,24 @@ pub const PINNED_LLAMA_ASSETS: &[PinnedLlamaAsset] = &[
         filename: "llama-b13526-bin-win-vulkan-x64.zip",
         sha256: "c33bd0cfc352f926aed876feee6648c48e95ca96c06e4bf4a2d8024ff1ceeb61",
         size_bytes: 31_107_162,
+        cudart: None,
+    },
+    // Windows CUDA (NVIDIA GPUs) ships without the CUDA runtime DLLs; the
+    // `cudart-*` companion archive supplies `cudart64_13.dll`,
+    // `cublas64_13.dll`, and `cublasLt64_13.dll` beside the binaries.
+    PinnedLlamaAsset {
+        tag: PINNED_LLAMA_CPP_TAG,
+        platform_id: "windows-x86_64-cuda",
+        backend: "cuda",
+        filename: "llama-b13526-bin-win-cuda-13.5-x64.zip",
+        sha256: "f17f1a78b7d9599442726ccdaccf19397043a444fafa2c4236dd0e8117fe6ea3",
+        size_bytes: 240_449_213,
+        cudart: Some(PinnedAuxArchive {
+            tag: PINNED_LLAMA_CPP_TAG,
+            filename: "cudart-llama-bin-win-cuda-13.5-x64.zip",
+            sha256: "c2bf4cc202bfbaaa7a0b75f5082457c3811326947bb216059b72839d844e9cba",
+            size_bytes: 426_314_199,
+        }),
     },
 ];
 
@@ -131,10 +176,11 @@ fn is_zip_archive(filename: &str) -> bool {
 }
 
 /// Unique executable hashes, derived from the verified per-platform pins.
-/// The Linux Vulkan and CPU archives share one executable.
+/// The Linux Vulkan and CPU archives share one executable, as do the Windows
+/// Vulkan and CUDA archives (listed last).
 const fn rpc_hashes(pins: &'static [(&'static str, &'static str)]) -> [&'static str; 5] {
-    let [mac, cuda, vulkan, _cpu, arm, windows] = pins else {
-        panic!("expected six pinned platforms");
+    let [mac, cuda, vulkan, _cpu, arm, windows, ..] = pins else {
+        panic!("expected at least six pinned platforms");
     };
     [mac.1, vulkan.1, cuda.1, arm.1, windows.1]
 }
@@ -396,9 +442,8 @@ pub fn select_pinned_asset(os: &str, arch: &str, gpu_backend: &str) -> Option<Pi
         ("linux", "x86_64", "vulkan") => "linux-x86_64-vulkan",
         ("linux", "x86_64", _) => "linux-x86_64-cpu",
         ("linux", "aarch64", _) => "linux-aarch64-cpu",
-        // Every modern Windows NVIDIA, AMD, and Intel driver ships `vulkan-1.dll`,
-        // so NVIDIA (`cuda`-probed) PCs use the pinned zero-CUDA-toolkit Vulkan build.
-        ("windows", "x86_64", "vulkan" | "cuda") => "windows-x86_64-vulkan",
+        ("windows", "x86_64", "vulkan") => "windows-x86_64-vulkan",
+        ("windows", "x86_64", "cuda") => "windows-x86_64-cuda",
         _ => return None,
     };
     PINNED_LLAMA_ASSETS
@@ -642,16 +687,72 @@ pub async fn download_and_install_pinned_runtime(
         .build()
         .context("failed to build HTTPS client for runtime download")?;
 
-    let url = asset.download_url();
+    let main_archive = download_verified_archive(
+        &client,
+        &asset.download_url(),
+        asset.filename,
+        asset.size_bytes,
+        asset.sha256,
+        &root,
+    )
+    .await?;
+    let aux_archive = match asset.cudart {
+        Some(aux) => {
+            let downloaded = download_verified_archive(
+                &client,
+                &aux.download_url(),
+                aux.filename,
+                aux.size_bytes,
+                aux.sha256,
+                &root,
+            )
+            .await;
+            if downloaded.is_err() {
+                let _ = fs::remove_file(&main_archive);
+            }
+            Some(downloaded?)
+        }
+        None => None,
+    };
+
+    let dest_dir = root.join(format!("{}-{}", asset.tag, asset.platform_id));
+    let extract_res = tokio::task::spawn_blocking(move || -> Result<(PathBuf, String)> {
+        let res =
+            extract_verified_runtime_archive(&main_archive, aux_archive.as_deref(), &dest_dir);
+        let _ = fs::remove_file(&main_archive);
+        if let Some(aux) = &aux_archive {
+            let _ = fs::remove_file(aux);
+        }
+        let binary = res?;
+        verify_executable_file(&binary)?;
+        let bin_sha = sha256_file_hex(&binary)?;
+        Ok((binary, bin_sha))
+    })
+    .await
+    .context("runtime extraction task failed")??;
+
+    Ok((extract_res.0, extract_res.1, asset))
+}
+
+/// Stream `url` into a private temp file under `root`, enforce the size cap,
+/// and verify the exact size and SHA-256 before returning the temp path.
+async fn download_verified_archive(
+    client: &reqwest::Client,
+    url: &str,
+    filename: &str,
+    expected_size: u64,
+    expected_sha256: &str,
+    root: &Path,
+) -> Result<PathBuf> {
     let resp = client
-        .get(&url)
+        .get(url)
         .send()
         .await
-        .with_context(|| format!("failed to download {}", asset.filename))?;
+        .with_context(|| format!("failed to download {}", filename))?;
     if !resp.status().is_success() {
         bail!(
             "download failed for {} with HTTP {}",
-            asset.filename,
+            filename,
             resp.status()
         );
     }
@@ -659,12 +760,12 @@ pub async fn download_and_install_pinned_runtime(
         if len > MAX_RUNTIME_ARCHIVE_BYTES {
             bail!(
                 "remote archive {} exceeds safety cap ({len} > {MAX_RUNTIME_ARCHIVE_BYTES})",
-                asset.filename
+                filename
             );
         }
     }
 
-    let archive_ext = if is_zip_archive(asset.filename) {
+    let archive_ext = if is_zip_archive(filename) {
         "zip"
     } else {
         "tar.gz"
@@ -709,29 +810,17 @@ pub async fn download_and_install_pinned_runtime(
     drop(file);
 
     let actual_sha256 = hex::encode(hasher.finalize());
-    if total != asset.size_bytes || actual_sha256 != asset.sha256 {
+    if total != expected_size || actual_sha256 != expected_sha256 {
         let _ = fs::remove_file(&tmp_archive);
         bail!(
             "archive verification failed for {}: expected {} bytes and SHA-256 {}, got {total} bytes and SHA-256 {actual_sha256}",
-            asset.filename,
-            asset.size_bytes,
-            asset.sha256
+            filename,
+            expected_size,
+            expected_sha256
         );
     }
 
-    let dest_dir = root.join(format!("{}-{}", asset.tag, asset.platform_id));
-    let extract_res = tokio::task::spawn_blocking(move || -> Result<(PathBuf, String)> {
-        let res = extract_verified_runtime_archive(&tmp_archive, &dest_dir);
-        let _ = fs::remove_file(&tmp_archive);
-        let binary = res?;
-        verify_executable_file(&binary)?;
-        let bin_sha = sha256_file_hex(&binary)?;
-        Ok((binary, bin_sha))
-    })
-    .await
-    .context("runtime extraction task failed")??;
-
-    Ok((extract_res.0, extract_res.1, asset))
+    Ok(tmp_archive)
 }
 
 // The same release manifest is embedded by Desktop and the engine. Runtime
@@ -1248,7 +1337,46 @@ fn run_bounded_command(
 /// unpacking (rejecting `..`, leading `/`, or non-regular/non-dir/non-internal
 /// entries), unpack into a private staging directory, atomically move into
 /// `dest_dir`, and locate `llama-server`.
-fn extract_verified_runtime_archive(archive: &Path, dest_dir: &Path) -> Result<PathBuf> {
+fn extract_verified_runtime_archive(
+    archive: &Path,
+    companion: Option<&Path>,
+    dest_dir: &Path,
+) -> Result<PathBuf> {
+    // 1-3. Unpack into a private sibling staging directory.
+    let parent = dest_dir
+        .parent()
+        .context("runtime destination has no parent")?;
+    let stage = parent.join(format!(".stage-{}", uuid::Uuid::new_v4().simple()));
+    ensure_private_dir(&stage)?;
+    for part in std::iter::once(archive).chain(companion) {
+        if let Err(err) = unpack_runtime_archive(part, &stage) {
+            let _ = fs::remove_dir_all(&stage);
+            return Err(err);
+        }
+    }
+
+    // 4. Atomically swap into place.
+    if dest_dir.exists() {
+        fs::remove_dir_all(dest_dir)
+            .with_context(|| format!("failed to replace {}", dest_dir.display()))?;
+    }
+    fs::rename(&stage, dest_dir)
+        .with_context(|| format!("failed to finalize runtime dir {}", dest_dir.display()))?;
+
+    // 5. Locate `llama-server` executable inside `dest_dir`.
+    let binary = find_file_named(dest_dir, &llama_server_exe_name(), 4)
+        .ok_or_else(|| anyhow!("extracted archive did not contain llama-server"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o755))?;
+    }
+    binary
+        .canonicalize()
+        .context("failed to canonicalize extracted llama-server")
+}
+
+fn unpack_runtime_archive(archive: &Path, stage: &Path) -> Result<()> {
     let tar_bin = find_system_tar()?;
     let is_zip = archive
         .file_name()
@@ -1288,13 +1416,6 @@ fn extract_verified_runtime_archive(archive: &Path, dest_dir: &Path) -> Result<P
         validate_archive_entry_path(entry)?;
     }
 
-    // 2. Unpack into a private sibling staging directory.
-    let parent = dest_dir
-        .parent()
-        .context("runtime destination has no parent")?;
-    let stage = parent.join(format!(".stage-{}", uuid::Uuid::new_v4().simple()));
-    ensure_private_dir(&stage)?;
-
     let mut extract_cmd = std::process::Command::new(&tar_bin);
     hide_windows_console(&mut extract_cmd);
     apply_minimal_tool_env(&mut extract_cmd);
@@ -1302,7 +1423,7 @@ fn extract_verified_runtime_archive(archive: &Path, dest_dir: &Path) -> Result<P
         .arg(extract_flag)
         .arg(archive)
         .arg("-C")
-        .arg(&stage)
+        .arg(stage)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -1310,35 +1431,11 @@ fn extract_verified_runtime_archive(archive: &Path, dest_dir: &Path) -> Result<P
         .context("failed to extract runtime archive")?;
 
     if !extract_status.success() {
-        let _ = fs::remove_dir_all(&stage);
         bail!("tar extraction failed with status {extract_status}");
     }
 
     // 3. Reject any extracted symlink pointing outside the staging root.
-    if let Err(err) = ensure_no_escaping_symlinks(&stage, &stage) {
-        let _ = fs::remove_dir_all(&stage);
-        return Err(err);
-    }
-
-    // 4. Atomically swap into place.
-    if dest_dir.exists() {
-        fs::remove_dir_all(dest_dir)
-            .with_context(|| format!("failed to replace {}", dest_dir.display()))?;
-    }
-    fs::rename(&stage, dest_dir)
-        .with_context(|| format!("failed to finalize runtime dir {}", dest_dir.display()))?;
-
-    // 5. Locate `llama-server` executable inside `dest_dir`.
-    let binary = find_file_named(dest_dir, &llama_server_exe_name(), 4)
-        .ok_or_else(|| anyhow!("extracted archive did not contain llama-server"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&binary, fs::Permissions::from_mode(0o755))?;
-    }
-    binary
-        .canonicalize()
-        .context("failed to canonicalize extracted llama-server")
+    ensure_no_escaping_symlinks(stage, stage)
 }
 
 fn validate_archive_entry_path(entry: &str) -> Result<()> {
@@ -3518,13 +3615,50 @@ mod tests {
         assert_eq!(windows.platform_id, "windows-x86_64-vulkan");
         assert_eq!(windows.backend, "vulkan");
         assert!(is_zip_archive(windows.filename));
+        assert!(windows.cudart.is_none());
     }
 
     #[test]
-    fn windows_nvidia_uses_pinned_vulkan_while_cpu_and_arm64_stay_unpinned() {
+    fn windows_cuda_asset_ships_the_cudart_companion_archive() {
+        let cuda = select_pinned_asset("windows", "x86_64", "cuda").unwrap();
+        assert_eq!(cuda.platform_id, "windows-x86_64-cuda");
+        assert_eq!(cuda.backend, "cuda");
+        assert!(is_zip_archive(cuda.filename));
+        let aux = cuda.cudart.expect("windows cuda needs the cudart zip");
+        assert_eq!(aux.filename, "cudart-llama-bin-win-cuda-13.5-x64.zip");
+        assert_eq!(aux.sha256.len(), 64);
+        assert!(aux.sha256.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert!(aux.download_url().ends_with(&format!("/{}", aux.filename)));
+        assert!(aux.size_bytes <= MAX_RUNTIME_ARCHIVE_BYTES);
+    }
+
+    #[test]
+    fn a_companion_archive_is_unpacked_beside_llama_server() {
+        let dir = TempDir::new().unwrap();
+        let pack = |archive: &str, file: &str| {
+            fs::write(dir.path().join(file), file).unwrap();
+            let status = std::process::Command::new(find_system_tar().unwrap())
+                .current_dir(dir.path())
+                .args(["-czf", archive, file])
+                .status()
+                .unwrap();
+            assert!(status.success());
+            dir.path().join(archive)
+        };
+        let server = llama_server_exe_name();
+        let main = pack("main.tar.gz", &server);
+        let companion = pack("companion.tar.gz", "cudart64_13.dll");
+        let dest = dir.path().join("runtime");
+        let binary = extract_verified_runtime_archive(&main, Some(&companion), &dest).unwrap();
+        assert!(binary.with_file_name("cudart64_13.dll").is_file());
+    }
+
+    #[test]
+    fn windows_nvidia_uses_pinned_cuda_while_cpu_and_arm64_stay_unpinned() {
         let nvidia = select_pinned_asset("windows", "x86_64", "cuda").unwrap();
-        assert_eq!(nvidia.platform_id, "windows-x86_64-vulkan");
-        assert_eq!(nvidia.backend, "vulkan");
+        assert_eq!(nvidia.platform_id, "windows-x86_64-cuda");
+        assert_eq!(nvidia.backend, "cuda");
+        assert_eq!(nvidia.filename, "llama-b13526-bin-win-cuda-13.5-x64.zip");
         assert!(select_pinned_asset("windows", "x86_64", "cpu").is_none());
         assert!(select_pinned_asset("windows", "aarch64", "vulkan").is_none());
     }

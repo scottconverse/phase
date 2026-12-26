@@ -2347,6 +2347,10 @@ pub const PINNED_GGML_RPC_SERVER_SHA256: &[(&str, &str)] = &[
         "windows-x86_64-vulkan",
         "8e3f1b7a1f0eef1600f97b0128a71697e3299e89ee7503993a71d5c5625b97f7",
     ),
+    (
+        "windows-x86_64-cuda",
+        "8e3f1b7a1f0eef1600f97b0128a71697e3299e89ee7503993a71d5c5625b97f7",
+    ),
 ];
 
 /// Previously verified b12977 executables for existing installs.
