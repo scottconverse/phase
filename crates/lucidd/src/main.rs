@@ -930,7 +930,8 @@ fn validate_local_wasm_cli(
 
 /// Child environment that binaries of a `llama.cpp` runtime directory need
 /// beyond the cleared default: a Linux CUDA build loads the CUDA 12 runtime
-/// libraries from the host's install, found next to `libggml-cuda.so`.
+/// libraries from the host's install, found next to `libggml-cuda.so`. On
+/// Windows with several Vulkan devices, only the best one is made visible.
 fn llama_runtime_extra_env(runtime_binary: &std::path::Path) -> Vec<(String, String)> {
     #[cfg(target_os = "linux")]
     {
@@ -949,7 +950,27 @@ fn llama_runtime_extra_env(runtime_binary: &std::path::Path) -> Vec<(String, Str
         }
         env
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
+    {
+        // `ggml-rpc-server` cannot list devices; ask the `llama-server`
+        // beside it, so both see the same one.
+        let server =
+            runtime_binary.with_file_name(lucidd::runtime_manager::llama_server_exe_name());
+        let is_server = runtime_binary
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.to_ascii_lowercase().starts_with("llama-server"));
+        let server = if is_server {
+            runtime_binary
+        } else {
+            server.as_path()
+        };
+        lucidd::runtime_manager::windows_vulkan_device_selection(server)
+            .map(|index| ("GGML_VK_VISIBLE_DEVICES".to_string(), index.to_string()))
+            .into_iter()
+            .collect()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
         let _ = runtime_binary;
         Vec::new()
