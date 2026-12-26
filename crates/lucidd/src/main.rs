@@ -2207,6 +2207,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Operator policy. The engine seeds `~/.config/lucidd/policy.toml`
     // on first run with a fully-commented default.
     let policy = Arc::new(PolicyEngine::load_or_default(cli.policy_config.clone()).await?);
+    registry.set_serve_policy({
+        let policy = policy.clone();
+        Arc::new(move |model: &str| policy.serves_model(model))
+    });
     let public_transport = Arc::new(public_transport_for_node(
         cli.ephemeral_identity,
         tor_socks5_active,

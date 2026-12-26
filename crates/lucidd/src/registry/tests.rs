@@ -3738,3 +3738,43 @@ async fn an_unreadable_profiled_table_is_read_again() {
     );
     assert_eq!(check(&model), None);
 }
+
+#[tokio::test]
+async fn refused_serve_model_is_not_advertised_until_the_policy_allows_it() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let transport = Arc::new(MockTransport::default());
+    let registry = ModelRegistry::new(NodeIdentity::generate(), transport.clone() as _);
+    let allow = Arc::new(AtomicBool::new(false));
+    registry.set_serve_policy({
+        let allow = allow.clone();
+        Arc::new(move |_| allow.load(Ordering::SeqCst))
+    });
+    let caps = sample_caps();
+    let cid = caps.model_cid;
+    let key = cid.dht_key();
+
+    registry.advertise_loaded(caps).await.unwrap();
+    assert_eq!(transport.put_count_with_key(&key), 0);
+    // It stays loaded so this computer's own requests still reach it.
+    assert!(registry
+        .local_models_async()
+        .await
+        .iter()
+        .any(|loaded| loaded.model_cid == cid));
+
+    allow.store(true, Ordering::SeqCst);
+    registry
+        .sync_network_publication_for_models(true, None)
+        .await
+        .unwrap();
+    assert_eq!(transport.put_count_with_key(&key), 1);
+
+    allow.store(false, Ordering::SeqCst);
+    registry
+        .sync_network_publication_for_models(true, None)
+        .await
+        .unwrap();
+    assert!(!registry.refresh_tasks.lock().await.contains_key(&cid));
+    assert_eq!(registry.local_models_async().await.len(), 1);
+}

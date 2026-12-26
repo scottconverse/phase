@@ -516,6 +516,11 @@ impl PolicyEngine {
         decision
     }
 
+    /// Whether `serve_models` in the live policy matches this model name.
+    pub fn serves_model(&self, model_id: &str) -> bool {
+        Arc::clone(&self.policy.read().unwrap_or_else(|e| e.into_inner())).matches_model(model_id)
+    }
+
     /// Whether network-initiated compute must pause now: manual pause, known
     /// battery power, the thermal threshold or the time-of-day window. The
     /// workload-neutral subset of [`Self::should_serve`] for engines with

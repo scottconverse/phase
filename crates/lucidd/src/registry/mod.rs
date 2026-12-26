@@ -1559,6 +1559,9 @@ pub struct ModelRegistry {
     /// Models that helpers can run split right now. See
     /// [`Self::set_pooled_check`].
     pooled_check: std::sync::RwLock<Option<PooledCheck>>,
+    /// Set by the daemon from `policy.toml`: a refused model is never
+    /// published. It stays loaded for this computer's own use.
+    serve_policy: std::sync::RwLock<Option<ServePolicy>>,
     /// Optional allowlist of normalized model aliases permitted to be published
     /// to the Kademlia DHT when `dht_publish_enabled` is true. `None` permits
     /// all loaded/installed models (headless CLI `--worker` mode); `Some(set)`
@@ -1868,6 +1871,9 @@ pub fn local_fit_limit_bytes(
         _ => 0,
     }
 }
+
+/// Whether the operator's serving policy allows this model name.
+pub type ServePolicy = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
 /// Why this computer alone cannot run an installed model, or `None` when it
 /// can.
@@ -2752,6 +2758,7 @@ impl ModelRegistry {
             local_fit_limit_bytes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             local_fit_check: std::sync::RwLock::new(None),
             pooled_check: std::sync::RwLock::new(None),
+            serve_policy: std::sync::RwLock::new(None),
             dht_allowed_models: Arc::new(std::sync::RwLock::new(None)),
             dht_publish_gate: Arc::new(Mutex::new(())),
         }
@@ -2846,6 +2853,7 @@ impl ModelRegistry {
             local_fit_limit_bytes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             local_fit_check: std::sync::RwLock::new(None),
             pooled_check: std::sync::RwLock::new(None),
+            serve_policy: std::sync::RwLock::new(None),
             dht_allowed_models: Arc::new(std::sync::RwLock::new(None)),
             dht_publish_gate: Arc::new(Mutex::new(())),
         }
@@ -2899,8 +2907,26 @@ impl ModelRegistry {
         }
     }
 
+    /// Keep publication to models the serving policy allows. Set before the
+    /// first model is registered.
+    pub fn set_serve_policy(&self, policy: ServePolicy) {
+        *self
+            .serve_policy
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(policy);
+    }
+
+    fn serve_policy_allows(&self, model_id: &str) -> bool {
+        let policy = self
+            .serve_policy
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        policy.is_none_or(|allows| allows(model_id))
+    }
+
     fn is_model_dht_publishable(&self, normalized_alias: &str) -> bool {
-        if !self.dht_publish_enabled() {
+        if !self.dht_publish_enabled() || !self.serve_policy_allows(normalized_alias) {
             return false;
         }
         self.dht_allowed_models.read().ok().is_some_and(|slot| {
@@ -2983,9 +3009,10 @@ impl ModelRegistry {
         }
 
         let is_allowed = |model_id: &str| {
-            normalized_allowed
-                .as_ref()
-                .is_none_or(|set| set.contains(model_id))
+            self.serve_policy_allows(model_id)
+                && normalized_allowed
+                    .as_ref()
+                    .is_none_or(|set| set.contains(model_id))
         };
 
         // Stop advertising any loaded or installed models not in the approved set.
