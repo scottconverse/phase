@@ -214,11 +214,6 @@ impl std::fmt::Debug for SlotQueue {
 struct QueueState {
     active_total: usize,
     active_remote: usize,
-    /// Active executions of models with a launch profile. They use their own
-    /// server's slots, so they do not count against `max_active_slots`.
-    active_profiled: usize,
-    /// The part of `active_profiled` that public preemption cannot free.
-    active_profiled_private: usize,
     /// Live public leases, in activation order. A signaled lease still
     /// counts as active until its owner has finished cancellation/cleanup.
     active_public: Vec<(u64, watch::Sender<bool>)>,
@@ -264,7 +259,7 @@ impl QueueState {
             // A background load holds the one global slot; a profiled model
             // must not start beside it, so that it is asked to yield.
             Some(limit) => self.background_lease.is_none() && self.active_for_model(model) < limit,
-            None => self.active_total.saturating_sub(self.active_profiled) < max_active,
+            None => self.active_total < max_active,
         };
         !self.exclusive && slots_ok && (!caller.is_remote() || self.active_remote < remote_limit)
     }
@@ -278,13 +273,8 @@ impl QueueState {
         &mut self,
         caller: QueueCaller,
         model: &str,
-        profiled: bool,
     ) -> Option<(u64, watch::Receiver<bool>)> {
         self.active_total += 1;
-        if profiled {
-            self.active_profiled += 1;
-            self.active_profiled_private += usize::from(!caller.is_public());
-        }
         if !model.is_empty() {
             // One count per model, however the request spelled its name.
             let key = crate::node_config::normalize_model_name(model);
@@ -307,12 +297,6 @@ impl QueueState {
     fn deactivate(&mut self, permit: &SlotPermit) {
         debug_assert!(self.active_total > 0, "slot permit underflow");
         self.active_total = self.active_total.saturating_sub(1);
-        if permit.profiled {
-            self.active_profiled = self.active_profiled.saturating_sub(1);
-            if permit.public_lease.is_none() {
-                self.active_profiled_private = self.active_profiled_private.saturating_sub(1);
-            }
-        }
         if !permit.model.is_empty() {
             let key = crate::node_config::normalize_model_name(&permit.model);
             if let Some(count) = self.active_by_model.get_mut(&key) {
@@ -498,7 +482,6 @@ impl SlotQueue {
             exclusive: false,
             public_lease: Some((id, rx)),
             model: String::new(),
-            profiled: false,
         })
     }
 
@@ -710,11 +693,7 @@ impl SlotQueue {
             let public_active = state.active_public.len();
             let public_blocks = !caller.is_public()
                 && public_active > 0
-                && state
-                    .active_total
-                    .saturating_sub(state.active_profiled_private)
-                    .saturating_sub(public_active)
-                    < self.config.max_active_slots
+                && state.active_total - public_active < self.config.max_active_slots
                 && (!caller.is_remote() || state.active_remote - public_active < remote_limit);
             if !public_blocks {
                 self.promote_locked(&mut state);
@@ -819,14 +798,12 @@ impl SlotQueue {
         caller: QueueCaller,
         model: &str,
     ) -> SlotPermit {
-        let profiled = self.model_limit(model).is_some();
         SlotPermit {
             queue: Some(Arc::clone(self)),
             remote: caller.is_remote(),
             model: model.to_string(),
-            profiled,
             exclusive: false,
-            public_lease: state.activate(caller, model, profiled),
+            public_lease: state.activate(caller, model),
         }
     }
 
@@ -895,10 +872,7 @@ impl SlotQueue {
             .collect::<Vec<_>>()
             .into_iter();
         let pending = state.active_public.len() - available.len();
-        let mut active_total = state
-            .active_total
-            .saturating_sub(state.active_profiled_private)
-            .saturating_sub(pending);
+        let mut active_total = state.active_total.saturating_sub(pending);
         let mut active_remote = state.active_remote.saturating_sub(pending);
         for priority in 0..=1 {
             let callers = state
@@ -942,7 +916,6 @@ pub struct SlotPermit {
     remote: bool,
     /// Model key this permit was taken for (per-profile slot counting).
     model: String,
-    profiled: bool,
     exclusive: bool,
     public_lease: Option<(u64, watch::Receiver<bool>)>,
 }
@@ -1231,28 +1204,6 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn a_busy_profiled_model_does_not_take_the_shared_slot() {
-        let queue = SlotQueue::new(
-            SlotQueueConfig {
-                max_active_slots: 1,
-                ..SlotQueueConfig::default()
-            },
-            || 4,
-        );
-        queue.set_model_slots(|model| (model == "big").then_some(8));
-        let _big = queue
-            .try_acquire_model(QueueCaller::Local, "big")
-            .expect("profiled slot");
-        assert!(queue.local_admission_available_for("small"));
-        let _small = queue
-            .try_acquire_model(QueueCaller::Local, "small")
-            .expect("the shared slot is free");
-        assert!(queue
-            .try_acquire_model(QueueCaller::Local, "other")
-            .is_none());
-    }
-
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
