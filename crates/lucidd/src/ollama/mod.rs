@@ -3637,15 +3637,77 @@ fn unfit_text(needed_bytes: u64, shortfall_bytes: u64) -> String {
     )
 }
 
+/// The hardware figures the fit check reads; a later probe replaces them.
+pub type FitHardware = Arc<std::sync::RwLock<crate::runtime_manager::HardwareCapability>>;
+
+/// Take a later probe's hardware. A probe that finds no GPU does not replace
+/// one that found it: the GPU tool can fail for a moment.
+pub fn adopt_hardware(holder: &FitHardware, probed: &crate::runtime_manager::HardwareCapability) {
+    let mut current = holder
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if has_gpu(probed) || !has_gpu(&current) {
+        *current = probed.clone();
+    }
+}
+
+fn has_gpu(hardware: &crate::runtime_manager::HardwareCapability) -> bool {
+    hardware.gpu_count > 0 && !hardware.gpu_backend.eq_ignore_ascii_case("cpu")
+}
+
+/// Keep the fit verdicts current. Every 30 s the latest probe (also one made
+/// for the HTTP API) and the settings are applied. While something is refused
+/// that a better probe could admit, the computer is probed again: every 30 s
+/// for the first 10 minutes, then every 5 minutes.
+pub async fn run_fit_monitor(
+    registry: Arc<crate::registry::ModelRegistry>,
+    config: Arc<crate::node_config::NodeConfigStore>,
+    hardware: FitHardware,
+    probe_cache: Arc<tokio::sync::RwLock<Option<crate::runtime_manager::SystemProbe>>>,
+) {
+    let tick = std::time::Duration::from_secs(30);
+    let started = tokio::time::Instant::now();
+    let mut probed = started;
+    loop {
+        tokio::time::sleep(tick).await;
+        if let Some(probe) = probe_cache.read().await.as_ref() {
+            adopt_hardware(&hardware, &probe.hardware);
+        }
+        registry.reapply_fit().await;
+        let cfg = config.snapshot();
+        let no_gpu = !has_gpu(
+            &hardware
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        let wanted = (no_gpu && !registry.all_installed_fit().await)
+            || registry.has_unfit_profiled_model(&cfg.model_profiles).await;
+        let delay = if started.elapsed() < std::time::Duration::from_secs(600) {
+            tick
+        } else {
+            std::time::Duration::from_secs(300)
+        };
+        if wanted && probed.elapsed() >= delay {
+            probed = tokio::time::Instant::now();
+            let probe = crate::runtime_manager::probe_system(&cfg).await;
+            adopt_hardware(&hardware, &probe.hardware);
+            *probe_cache.write().await = Some(probe);
+            registry.reapply_fit().await;
+        }
+    }
+}
+
 /// The fit check of a llama.cpp node. A model launched from a
 /// `[[model_profiles]]` entry with `n_cpu_moe` is judged by its GGUF tensor
 /// table ([`evaluate_profiled_moe_fit`]); any other model by its file size.
-/// The profile may name the model or its content id. Only a successfully read
-/// tensor table is remembered, so a failed read is tried again.
+/// The profile may name the content id or any name of the model. Hardware and
+/// settings are read on every call. Only a successfully read tensor table is
+/// remembered, so a failed read is tried again.
 pub fn local_fit_check(
-    hardware: crate::runtime_manager::HardwareCapability,
-    node_cfg: crate::node_config::NodeConfig,
+    hardware: FitHardware,
+    config: Arc<crate::node_config::NodeConfigStore>,
     verified_model_dir: std::path::PathBuf,
+    names: crate::registry::ModelNames,
 ) -> crate::registry::LocalFitCheck {
     let tables = std::sync::Mutex::new(std::collections::HashMap::new());
     Arc::new(move |model: &crate::registry::InstalledModel| {
@@ -3653,15 +3715,25 @@ pub fn local_fit_check(
             return None;
         }
         let cid_hex = model.model_cid.to_hex();
-        let Some(profile) =
-            crate::node_config::select_model_profile(&node_cfg.model_profiles, &cid_hex, |_| {
-                Some(model.model_id.clone())
-            })
-            .filter(|profile| profile.n_cpu_moe.is_some())
+        let hardware = hardware
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let node_cfg = config.snapshot();
+        let profile = names
+            .profile_for(&node_cfg.model_profiles, &cid_hex)
+            .or_else(|| {
+                crate::node_config::select_model_profile(&node_cfg.model_profiles, &cid_hex, |_| {
+                    Some(model.model_id.clone())
+                })
+                .cloned()
+            });
+        let Some((profile, cpu_layers)) =
+            profile.and_then(|profile| profile.n_cpu_moe.map(|layers| (profile, layers)))
         else {
             return formula_unfit_reason(&hardware, &node_cfg, model.size_bytes);
         };
-        let key = (model.model_cid, profile.lazy_table);
+        let key = (model.model_cid, profile.lazy_table, cpu_layers);
         let mut tables = tables
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -3669,7 +3741,11 @@ pub fn local_fit_check(
             Some(split) => *split,
             None => {
                 let path = verified_model_dir.join(format!("{cid_hex}.gguf"));
-                match crate::shard_plan::inspect_gguf_moe_memory(&path, profile.lazy_table) {
+                match crate::shard_plan::inspect_gguf_moe_memory_layers(
+                    &path,
+                    profile.lazy_table,
+                    cpu_layers,
+                ) {
                     Ok(split) => {
                         tables.insert(key, split);
                         split
@@ -3684,7 +3760,7 @@ pub fn local_fit_check(
                 }
             }
         };
-        let fit = evaluate_profiled_moe_fit(&hardware, &node_cfg, profile, split);
+        let fit = evaluate_profiled_moe_fit(&hardware, &node_cfg, &profile, split);
         (!fit.fits).then(|| unfit_text(fit.shortfall_needed_bytes, fit.shortfall_bytes))
     })
 }
@@ -4454,13 +4530,14 @@ async fn import_approved_file(
         }
         running.push(key.clone());
     }
+    let installed_before = registry.local_installed_async().await;
     let imported = registry
         .import_verified_gguf_file(
-            store,
+            store.clone(),
             parent,
             path,
             mmproj_path,
-            verified_dir,
+            verified_dir.clone(),
             &alias,
             context_length,
             1,
@@ -4498,6 +4575,22 @@ async fn import_approved_file(
         if !still_installed {
             if let Err(err) = registry.withdraw(&caps.model_cid).await {
                 tracing::warn!(error = %err, "could not withdraw a model removed during its import");
+            }
+            // Drop the copy this import made. The source file stays.
+            if !installed_before
+                .iter()
+                .any(|m| m.model_cid == caps.model_cid)
+            {
+                let cid_hex = caps.model_cid.to_hex();
+                let purged = tokio::task::spawn_blocking(move || {
+                    purge_cached_model_artifacts(&cid_hex, Some(&store), Some(&verified_dir))
+                })
+                .await;
+                if !matches!(purged, Ok(Ok(_))) {
+                    tracing::warn!(
+                        "could not remove the copy of a model removed during its import"
+                    );
+                }
             }
         }
     }
@@ -4576,8 +4669,8 @@ async fn handle_control_provide(
             .approved_local_models
             .iter()
             .any(|m| m.eq_ignore_ascii_case(&model_name));
-    // Keep the exact discovered file as an approved source, so it also imports
-    // on the next start.
+    // Keep the exact discovered file as an approved source. A start with
+    // --model-dir scans only that folder and the approved sources.
     let add_discovered_source = |cfg: &mut crate::node_config::NodeConfig| {
         let Some(found) = discovered_match else {
             return;

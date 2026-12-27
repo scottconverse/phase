@@ -3163,6 +3163,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Trusted-circle manifests use the primary identity. Public routes select
     // their separate transport identity through the router; in both cases the
     // manifest signer must match the authenticated delivering PeerId.
+    {
+        let store = node_config_store.clone();
+        registry.set_local_only_content(Arc::new(move |names: &[String]| {
+            let cfg = store.snapshot();
+            let listed = |list: &[String]| {
+                list.iter().any(|approved| {
+                    let approved = lucidd::node_config::normalize_model_name(approved);
+                    names
+                        .iter()
+                        .any(|name| lucidd::node_config::normalize_model_name(name) == approved)
+                })
+            };
+            listed(&cfg.approved_local_models) && !listed(&cfg.approved_provide_models)
+        }));
+    }
     let serve_model_content =
         !tor_socks5_active && (cli.serve_model_content || node_cfg.serve_model_content);
     let client_identity = node_identity.clone();
@@ -3261,13 +3276,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         )
                     }));
                 }
+                let live: lucidd::ollama::FitHardware =
+                    Arc::new(std::sync::RwLock::new(hardware.clone()));
                 registry
                     .set_local_fit_check(lucidd::ollama::local_fit_check(
-                        hardware.clone(),
-                        cfg,
+                        live.clone(),
+                        probe_store.clone(),
                         dir,
+                        registry.model_names(),
                     ))
                     .await;
+                tokio::spawn(lucidd::ollama::run_fit_monitor(
+                    registry,
+                    probe_store,
+                    live,
+                    probe_cache,
+                ));
             }
             if let Some(registry) = fit_registry {
                 let hardware = &hardware;
@@ -3830,17 +3854,7 @@ fn launch_profile(
     registry: &ModelRegistry,
     key: &str,
 ) -> Option<lucidd::node_config::ModelLaunchProfile> {
-    let profiles = store.snapshot().model_profiles;
-    let wanted = lucidd::node_config::normalize_model_name(key);
-    let alias = registry
-        .local_models()
-        .into_iter()
-        .find(|caps| {
-            caps.model_cid.to_hex() == key
-                || lucidd::node_config::normalize_model_name(&caps.model_id) == wanted
-        })
-        .map(|caps| caps.model_id);
-    lucidd::node_config::select_model_profile(&profiles, key, |_| alias.clone()).cloned()
+    registry.launch_profile(&store.snapshot().model_profiles, key)
 }
 
 /// What startup hydration imports: the folders to scan and the individually

@@ -414,6 +414,10 @@ fn select_failover_error(errors: Vec<RouterError>) -> RouterError {
         .expect("first error present")
 }
 
+/// Starts the explanation of a route that left this computer only because its
+/// local slots were full. If no peer can take it, the answer is "busy".
+const OVERFLOW_EXPLANATION: &str = "local slots are full; ";
+
 /// Maximum characters kept for one attempt summary in the aggregated
 /// failover log line.
 const FAILOVER_LOG_REASON_MAX_CHARS: usize = 120;
@@ -1253,10 +1257,19 @@ impl Router {
             return None;
         }
         let authorized = self.authorized_issuers();
-        let public_fallback_possible =
+        let mut public_fallback_possible =
             !requires_tools && !requires_vision && self.public_consuming();
+        let mut unfit_cids = Vec::new();
+        if public_fallback_possible && self.local_worker.is_some() {
+            let named = (!virtual_alias).then_some(requested.as_str());
+            let (blocked, cids) = self.registry.unfit_installed(named).await;
+            public_fallback_possible = !blocked;
+            unfit_cids = cids;
+        }
         let public_offers = if public_fallback_possible {
-            self.registry.public_pool_offers().await
+            let mut offers = self.registry.public_pool_offers().await;
+            offers.retain(|(_, caps)| !unfit_cids.contains(&caps.model_cid));
+            offers
         } else {
             Vec::new()
         };
@@ -1771,8 +1784,15 @@ impl Router {
         } else {
             bare
         };
-        let public_fallback_possible =
+        let mut public_fallback_possible =
             !requires_tools && !requires_vision && self.public_consuming();
+        // A model installed here that does not fit goes to the circle only.
+        let mut unfit_cids = Vec::new();
+        if public_fallback_possible && has_local_worker {
+            let (blocked, cids) = self.registry.unfit_installed(Some(model_id)).await;
+            public_fallback_possible = !blocked && unfit_refusal.is_none();
+            unfit_cids = cids;
+        }
         // Snapshot public metadata *before* deciding whether a primary DHT
         // lookup is permissible. An alias that appears in the public catalog
         // while a private lookup is in flight cannot become a public route
@@ -1856,6 +1876,8 @@ impl Router {
                     None,
                 );
             }
+            let mut public_offers = public_offers;
+            public_offers.retain(|(_, caps)| !unfit_cids.contains(&caps.model_cid));
             self.eligible_public_candidates(public_offers, &authorized_issuers)
         } else {
             peers
@@ -1899,7 +1921,11 @@ impl Router {
                     via,
                     model_id: model_id.to_string(),
                     fallback_peers,
-                    explanation: ranking_explanation,
+                    explanation: if overflow_to_peers {
+                        format!("{OVERFLOW_EXPLANATION}{ranking_explanation}")
+                    } else {
+                        ranking_explanation
+                    },
                 },
                 Some(caps.model_cid),
             );
@@ -2299,7 +2325,11 @@ impl Router {
                 let encoded = serde_json::to_vec(&job)
                     .map_err(|e| RouterError::Relay(format!("encode SignedManifest: {e}")))?
                     .len();
+                let overflow = decision.explanation.starts_with(OVERFLOW_EXPLANATION);
                 if encoded > JOB_RELAY_STREAM_MAX_OPEN_BYTES {
+                    if overflow {
+                        return Err(RouterError::Worker(WorkerError::Capacity));
+                    }
                     return Err(RouterError::RequestTooLarge {
                         bytes: encoded,
                         limit: JOB_RELAY_STREAM_MAX_OPEN_BYTES,
@@ -2365,7 +2395,12 @@ impl Router {
                             error = %failover_log_summary(&final_error),
                             "all peer attempts failed; surfacing the final dispatch error"
                         );
-                        Err(final_error)
+                        match final_error {
+                            RouterError::Relay(_) if overflow => {
+                                Err(RouterError::Worker(WorkerError::Capacity))
+                            }
+                            error => Err(error),
+                        }
                     }
                 }
             }

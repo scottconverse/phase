@@ -1351,11 +1351,27 @@ pub struct GgufMoeMemorySplit {
 
 /// Read the tensor table (never tensor payloads) and sum exact extents.
 pub fn inspect_gguf_moe_memory(path: &Path, include_table: bool) -> Result<GgufMoeMemorySplit> {
+    inspect_gguf_moe_memory_layers(path, include_table, u32::MAX)
+}
+
+/// [`inspect_gguf_moe_memory`] for `--n-cpu-moe cpu_layers`: only the experts
+/// of the first `cpu_layers` blocks stay in RAM.
+pub fn inspect_gguf_moe_memory_layers(
+    path: &Path,
+    include_table: bool,
+    cpu_layers: u32,
+) -> Result<GgufMoeMemorySplit> {
     let inspected = read_gguf_shards(path)?;
     let mut expert_bytes: u64 = 0;
     let mut table_bytes: u64 = 0;
     for tensor in &inspected.tensors {
-        if tensor.name.contains("_exps") {
+        let on_gpu_layer = tensor
+            .name
+            .strip_prefix("blk.")
+            .and_then(|rest| rest.split('.').next())
+            .and_then(|layer| layer.parse::<u32>().ok())
+            .is_some_and(|layer| layer >= cpu_layers);
+        if tensor.name.contains("_exps") && !on_gpu_layer {
             expert_bytes = expert_bytes.saturating_add(tensor.bytes);
         } else if include_table && tensor.name.starts_with("per_layer_token_embd") {
             table_bytes = table_bytes.saturating_add(tensor.bytes);

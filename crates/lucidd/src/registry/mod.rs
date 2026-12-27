@@ -1456,6 +1456,14 @@ pub struct ModelRegistry {
     /// concurrent pulls cannot both pass the check and race to rebind a name.
     install_registration: Arc<Mutex<()>>,
 
+    /// Every name of each installed or loaded content id.
+    names: ModelNames,
+
+    /// Loaded models currently kept off the network because they do not fit.
+    refused: std::sync::Mutex<std::collections::HashSet<ModelCid>>,
+
+    local_only: std::sync::RwLock<Option<LocalOnlyContent>>,
+
     /// Active TTL refresh task per advertised model. Cancelled on
     /// `withdraw` and on `Drop`.
     refresh_tasks: Arc<Mutex<HashMap<ModelCid, JoinHandle<()>>>>,
@@ -1871,6 +1879,86 @@ pub fn local_fit_limit_bytes(
         _ => 0,
     }
 }
+
+/// Every name each content id is installed or loaded under. Its lock is only
+/// ever held for a lookup or an insert, so a lookup cannot come back empty
+/// because a model map is busy.
+#[derive(Debug, Clone, Default)]
+pub struct ModelNames(
+    Arc<std::sync::RwLock<HashMap<ModelCid, std::collections::BTreeSet<String>>>>,
+);
+
+impl ModelNames {
+    fn add(&self, cid: ModelCid, name: &str) {
+        self.0
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(cid)
+            .or_default()
+            .insert(name.to_string());
+    }
+
+    fn remove(&self, cid: &ModelCid, name: &str) {
+        let mut names = self
+            .0
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(set) = names.get_mut(cid) {
+            set.remove(name);
+            if set.is_empty() {
+                names.remove(cid);
+            }
+        }
+    }
+
+    /// The first profile, in settings order, that names `key`, the content it
+    /// stands for, or any other name of that content. `key` is a content id or
+    /// a model name.
+    pub fn profile_for(
+        &self,
+        profiles: &[crate::node_config::ModelLaunchProfile],
+        key: &str,
+    ) -> Option<crate::node_config::ModelLaunchProfile> {
+        if profiles.is_empty() {
+            return None;
+        }
+        let wanted = crate::node_config::normalize_model_name(key);
+        let mut candidates = vec![key.to_string()];
+        {
+            let names = self
+                .0
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for (cid, set) in names.iter() {
+                let cid_hex = cid.to_hex();
+                if cid_hex == key
+                    || set
+                        .iter()
+                        .any(|name| crate::node_config::normalize_model_name(name) == wanted)
+                {
+                    candidates.push(cid_hex);
+                    candidates.extend(set.iter().cloned());
+                }
+            }
+        }
+        profiles
+            .iter()
+            .find(|profile| {
+                candidates.iter().any(|candidate| {
+                    crate::node_config::select_model_profile(
+                        std::slice::from_ref(*profile),
+                        candidate,
+                        |_| None,
+                    )
+                    .is_some()
+                })
+            })
+            .cloned()
+    }
+}
+
+/// `true` for a model, given all its names, that peers must not fetch.
+pub type LocalOnlyContent = Arc<dyn Fn(&[String]) -> bool + Send + Sync>;
 
 /// Whether the operator's serving policy allows this model name.
 pub type ServePolicy = Arc<dyn Fn(&str) -> bool + Send + Sync>;
@@ -2725,6 +2813,9 @@ impl ModelRegistry {
             transport,
             loaded: Arc::new(RwLock::new(HashMap::new())),
             installed: Arc::new(RwLock::new(HashMap::new())),
+            names: ModelNames::default(),
+            refused: Default::default(),
+            local_only: Default::default(),
             install_registration: Arc::new(Mutex::new(())),
             refresh_tasks: Arc::new(Mutex::new(HashMap::new())),
             alias_refresh_tasks: Arc::new(Mutex::new(HashMap::new())),
@@ -2820,6 +2911,9 @@ impl ModelRegistry {
             transport,
             loaded: Arc::new(RwLock::new(HashMap::new())),
             installed: Arc::new(RwLock::new(HashMap::new())),
+            names: ModelNames::default(),
+            refused: Default::default(),
+            local_only: Default::default(),
             install_registration: Arc::new(Mutex::new(())),
             refresh_tasks: Arc::new(Mutex::new(HashMap::new())),
             alias_refresh_tasks: Arc::new(Mutex::new(HashMap::new())),
@@ -2905,6 +2999,112 @@ impl ModelRegistry {
         if let Ok(mut slot) = self.dht_allowed_models.write() {
             *slot = normalized;
         }
+    }
+
+    /// The launch profile for `key`, a content id or a model name.
+    pub fn launch_profile(
+        &self,
+        profiles: &[crate::node_config::ModelLaunchProfile],
+        key: &str,
+    ) -> Option<crate::node_config::ModelLaunchProfile> {
+        self.names.profile_for(profiles, key)
+    }
+
+    /// The live name index, for the fit check.
+    pub fn model_names(&self) -> ModelNames {
+        self.names.clone()
+    }
+
+    /// Whether an installed model with a launch profile is judged not to fit.
+    pub async fn has_unfit_profiled_model(
+        &self,
+        profiles: &[crate::node_config::ModelLaunchProfile],
+    ) -> bool {
+        for model in self.local_installed_async().await {
+            if self.launch_profile(profiles, &model.model_id).is_some()
+                && self.alone_unfit_reason(&model.model_cid).await.is_some()
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// The installed content this computer must not run alone. Such a model,
+    /// and any request naming it (every request, for `key: None`), stays off
+    /// the Public Pool.
+    pub async fn unfit_installed(&self, key: Option<&str>) -> (bool, Vec<ModelCid>) {
+        let mut cids = Vec::new();
+        let mut named = false;
+        let wanted = key.map(crate::node_config::normalize_model_name);
+        for model in self.local_installed_async().await {
+            if self.alone_unfit_reason(&model.model_cid).await.is_none() {
+                continue;
+            }
+            cids.push(model.model_cid);
+            named |= match (key, &wanted) {
+                (Some(key), Some(wanted)) => {
+                    ModelCid::from_hex(key).ok() == Some(model.model_cid)
+                        || crate::node_config::normalize_model_name(&model.model_id) == *wanted
+                }
+                _ => true,
+            };
+        }
+        (named, cids)
+    }
+
+    /// Whether every installed model passes the fit check.
+    pub async fn all_installed_fit(&self) -> bool {
+        for model in self.local_installed_async().await {
+            if self.alone_unfit_reason(&model.model_cid).await.is_some() {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Bring advertisements in line with the current fit verdicts, which
+    /// change with the hardware probe and the settings.
+    pub async fn reapply_fit(&self) {
+        let before = self.refused_cids();
+        self.apply_fit_change(before).await;
+    }
+
+    fn refused_cids(&self) -> std::collections::HashSet<ModelCid> {
+        self.refused
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Content that is approved for this computer's own use only: it is not
+    /// served to peers and not announced.
+    pub fn set_local_only_content(&self, local_only: LocalOnlyContent) {
+        *self
+            .local_only
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(local_only);
+    }
+
+    /// Whether `model_cid` is approved for this computer's own use only.
+    pub async fn is_local_only_content(&self, model_cid: &ModelCid) -> bool {
+        let Some(local_only) = self
+            .local_only
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+        else {
+            return false;
+        };
+        let names: Vec<String> = self
+            .installed
+            .read()
+            .await
+            .values()
+            .filter(|model| model.model_cid == *model_cid)
+            .map(|model| model.model_id.clone())
+            .collect();
+        local_only(&names)
     }
 
     /// Keep publication to models the serving policy allows. Set before the
@@ -3341,6 +3541,18 @@ impl ModelRegistry {
         // to the network: no advertisement, and the network catalogs leave it
         // out.
         let unfit_reason = self.local_unfit_reason(&cid).await;
+        self.names.add(cid, &caps.model_id);
+        {
+            let mut refused = self
+                .refused
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if unfit_reason.is_some() {
+                refused.insert(cid);
+            } else {
+                refused.remove(&cid);
+            }
+        }
         if !self.is_model_dht_publishable(&caps.model_id) || unfit_reason.is_some() {
             let mut loaded = self.loaded.write().await;
             let newly_loaded = loaded.insert(cid, caps).is_none();
@@ -3438,6 +3650,10 @@ impl ModelRegistry {
 
     async fn apply_fit_change(&self, before: std::collections::HashSet<ModelCid>) {
         let after = self.local_unfit_cids().await;
+        *self
+            .refused
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = after.clone();
         for cid in after.difference(&before) {
             if let Some(reason) = self.local_unfit_reason(cid).await {
                 tracing::info!(%reason, "not offering this model to the network");
@@ -3493,7 +3709,8 @@ impl ModelRegistry {
             .read()
             .await
             .values()
-            .find(|model| model.model_cid == *model_cid)
+            .filter(|model| model.model_cid == *model_cid)
+            .min_by(|left, right| left.model_id.cmp(&right.model_id))
             .cloned()
     }
 
@@ -3614,10 +3831,20 @@ impl ModelRegistry {
     /// arrive in a later milestone if "phantom serving node" complaints
     /// turn out to be a real UX problem.
     pub async fn withdraw(&self, model_cid: &ModelCid) -> Result<()> {
-        {
-            let mut loaded = self.loaded.write().await;
-            loaded.remove(model_cid);
+        let removed = self.loaded.write().await.remove(model_cid);
+        if let Some(caps) = removed {
+            let installed = self.installed.read().await;
+            if !installed
+                .values()
+                .any(|model| model.model_cid == *model_cid)
+            {
+                self.names.remove(model_cid, &caps.model_id);
+            }
         }
+        self.refused
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(model_cid);
         let mut tasks = self.refresh_tasks.lock().await;
         let was_advertised = tasks.remove(model_cid).map(|task| task.abort()).is_some();
         drop(tasks);
@@ -4033,6 +4260,7 @@ impl ModelRegistry {
             .write()
             .await
             .insert(normalized_alias, installed.clone());
+        self.names.add(model_cid, &installed.model_id);
         if publish_allowed {
             self.start_installed_alias_refresh(&installed).await?;
         }
@@ -4141,6 +4369,10 @@ impl ModelRegistry {
     /// Merely downloading or importing content never calls this method. A
     /// successful call starts (or replaces) the CID's periodic refresh task.
     pub async fn publish_installed_content_provider(&self, model_cid: &ModelCid) -> Result<()> {
+        if self.is_local_only_content(model_cid).await {
+            self.withdraw_content_provider(model_cid).await?;
+            return Ok(());
+        }
         let _registration = self.install_registration.lock().await;
         let installed = self
             .installed
@@ -4252,6 +4484,9 @@ impl ModelRegistry {
             self.stop_content_provider_refresh(&cid).await;
         }
         let removed = catalog.remove(&normalized);
+        if let Some(removed) = &removed {
+            self.names.remove(&removed.model_cid, &removed.model_id);
+        }
         Ok(removed)
     }
 

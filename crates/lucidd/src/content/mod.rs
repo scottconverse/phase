@@ -1622,6 +1622,9 @@ async fn staging_len(path: &std::path::Path, expected_size: u64) -> Result<u64, 
 }
 
 async fn installed_content_size(registry: &ModelRegistry, cid: ModelCid) -> Option<u64> {
+    if registry.is_local_only_content(&cid).await {
+        return None;
+    }
     let mut matches = registry
         .local_installed_async()
         .await

@@ -6441,15 +6441,18 @@ fn profiled_moe_fit_offers_the_real_hub_profile_on_a_16_gib_card() {
 fn unfit_by_formula(cfg: &crate::node_config::NodeConfig, size_bytes: u64) -> Option<String> {
     let budget = 16u64 << 30;
     let hardware = profiled_hardware(budget, budget, "cuda", 1);
-    local_fit_check(hardware, cfg.clone(), std::path::PathBuf::from("unused"))(
-        &crate::registry::InstalledModel {
-            model_id: "plain-model".to_string(),
-            model_cid: crate::registry::ModelCid([1; 32]),
-            format: "gguf".to_string(),
-            size_bytes,
-            installed_at: 0,
-        },
-    )
+    local_fit_check(
+        Arc::new(std::sync::RwLock::new(hardware)),
+        crate::node_config::NodeConfigStore::in_memory(cfg.clone()),
+        std::path::PathBuf::from("unused"),
+        Default::default(),
+    )(&crate::registry::InstalledModel {
+        model_id: "plain-model".to_string(),
+        model_cid: crate::registry::ModelCid([1; 32]),
+        format: "gguf".to_string(),
+        size_bytes,
+        installed_at: 0,
+    })
 }
 
 #[test]
@@ -6526,4 +6529,173 @@ async fn an_approval_removed_during_its_import_leaves_nothing_registered() {
     import_approved_file(registry.clone(), config(&[]), store, import()).await;
     assert!(registry.local_installed_async().await.is_empty());
     assert!(registry.local_models_async().await.is_empty());
+}
+
+fn gguf_with_two_expert_layers(path: &std::path::Path) {
+    fn string(buf: &mut Vec<u8>, s: &str) {
+        buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        buf.extend_from_slice(s.as_bytes());
+    }
+    let mut file = b"GGUF".to_vec();
+    file.extend_from_slice(&3_u32.to_le_bytes());
+    file.extend_from_slice(&2_u64.to_le_bytes());
+    file.extend_from_slice(&2_u64.to_le_bytes());
+    string(&mut file, "general.architecture");
+    file.extend_from_slice(&8_u32.to_le_bytes());
+    string(&mut file, "qwen2");
+    string(&mut file, "qwen2.block_count");
+    file.extend_from_slice(&4_u32.to_le_bytes());
+    file.extend_from_slice(&2_u32.to_le_bytes());
+    for (name, offset) in [
+        ("blk.0.ffn_gate_exps.weight", 0_u64),
+        ("blk.1.ffn_gate_exps.weight", 4000),
+    ] {
+        string(&mut file, name);
+        file.extend_from_slice(&1_u32.to_le_bytes());
+        file.extend_from_slice(&1000_u64.to_le_bytes());
+        file.extend_from_slice(&0_u32.to_le_bytes());
+        file.extend_from_slice(&offset.to_le_bytes());
+    }
+    file.resize(8600, 0);
+    std::fs::write(path, file).unwrap();
+}
+
+/// Fit verdict for the two-layer file: each layer's experts are 4000 bytes.
+fn two_layer_fit(
+    n_cpu_moe: u32,
+    gpu_bytes: u64,
+) -> (
+    crate::registry::LocalFitCheck,
+    crate::registry::InstalledModel,
+    FitHardware,
+    Arc<crate::node_config::NodeConfigStore>,
+    tempfile::TempDir,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let model = crate::registry::InstalledModel {
+        model_id: "moe".to_string(),
+        model_cid: crate::registry::ModelCid([5; 32]),
+        format: "gguf".to_string(),
+        size_bytes: 8600,
+        installed_at: 0,
+    };
+    gguf_with_two_expert_layers(
+        &dir.path()
+            .join(format!("{}.gguf", model.model_cid.to_hex())),
+    );
+    let cfg: crate::node_config::NodeConfig = toml::from_str(&format!(
+        "schema = 1\n[[model_profiles]]\nmodel = \"moe\"\nparallel_slots = 1\nctx_per_slot = 4096\nn_cpu_moe = {n_cpu_moe}\ngpu_reserve_mib = 0\nram_reserve_gib = 0\n"
+    ))
+    .unwrap();
+    let hardware: FitHardware = Arc::new(std::sync::RwLock::new(profiled_hardware(
+        // The budget rule keeps 1 GiB of headroom.
+        (1 << 30) + gpu_bytes,
+        1 << 30,
+        "cuda",
+        1,
+    )));
+    let config = crate::node_config::NodeConfigStore::in_memory(cfg);
+    let check = local_fit_check(
+        hardware.clone(),
+        config.clone(),
+        dir.path().to_path_buf(),
+        Default::default(),
+    );
+    (check, model, hardware, config, dir)
+}
+
+#[test]
+fn only_the_first_n_cpu_moe_layers_leave_the_gpu() {
+    let (check, model, _, _, _dir) = two_layer_fit(2, 2000);
+    assert_eq!(check(&model), None);
+    let (check, model, _, _, _dir) = two_layer_fit(99, 2000);
+    assert_eq!(check(&model), None);
+    let (check, model, _, _, _dir) = two_layer_fit(1, 2000);
+    assert!(check(&model).is_some(), "layer 1's experts need the GPU");
+    let (check, model, _, _, _dir) = two_layer_fit(1, 6000);
+    assert_eq!(check(&model), None);
+}
+
+#[test]
+fn the_fit_check_follows_later_hardware_and_settings() {
+    let (check, model, hardware, config, _dir) = two_layer_fit(2, 2000);
+    assert_eq!(check(&model), None);
+    *hardware.write().unwrap() = profiled_hardware(0, 1 << 30, "cpu", 0);
+    assert!(check(&model).is_some(), "the new probe found no GPU");
+    *hardware.write().unwrap() = profiled_hardware((1 << 30) + 2000, 1 << 30, "cuda", 1);
+    assert_eq!(check(&model), None);
+    config
+        .update(|cfg| {
+            cfg.model_profiles[0].n_cpu_moe = Some(0);
+            Ok(())
+        })
+        .unwrap();
+    assert!(check(&model).is_some(), "the profile changed");
+}
+
+#[tokio::test]
+async fn revoking_during_an_import_leaves_no_copy_behind() {
+    let temp = tempfile::tempdir().unwrap();
+    let discovery =
+        Arc::new(phase_net::Discovery::new(phase_net::DiscoveryConfig::default()).unwrap());
+    let transport: Arc<dyn crate::registry::DhtTransport> =
+        Arc::new(crate::PhaseNetDhtTransport::new(discovery));
+    let registry = Arc::new(crate::ModelRegistry::new(
+        phase_identity::NodeIdentity::generate(),
+        transport,
+    ));
+    let artifacts = temp.path().join("artifacts");
+    let store = Arc::new(phase_artifact_server::ArtifactStore::new(artifacts.clone()).unwrap());
+    let source = temp.path().join("tiny.gguf");
+    std::fs::write(&source, b"GGUF\x03\x00\x00\x00tiny-revoked").unwrap();
+    let verified = temp.path().join("verified");
+    std::fs::create_dir_all(&verified).unwrap();
+    let config = crate::node_config::NodeConfigStore::in_memory(crate::node_config::NodeConfig {
+        approved_local_models: vec!["tiny".to_string()],
+        ..Default::default()
+    });
+    let gate = config.lock_mutations().await;
+    let task = tokio::spawn(import_approved_file(
+        registry.clone(),
+        config.clone(),
+        store,
+        ApprovedImport {
+            alias: "tiny".to_string(),
+            path: source.clone(),
+            mmproj_path: None,
+            verified_dir: verified.clone(),
+            context_length: 8192,
+        },
+    ));
+    while registry.local_models_async().await.is_empty() {
+        tokio::task::yield_now().await;
+    }
+    config
+        .update(|cfg| {
+            cfg.approved_local_models.clear();
+            Ok(())
+        })
+        .unwrap();
+    drop(gate);
+    task.await.unwrap();
+
+    fn files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+        std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .flat_map(|entry| {
+                let path = entry.path();
+                if path.is_dir() {
+                    files(&path)
+                } else {
+                    vec![path]
+                }
+            })
+            .filter(|path| std::fs::metadata(path).is_ok_and(|meta| meta.len() == 20))
+            .collect()
+    }
+    assert!(files(&verified).is_empty(), "{:?}", files(&verified));
+    assert!(files(&artifacts).is_empty(), "{:?}", files(&artifacts));
+    assert!(source.is_file(), "the user's own file is never removed");
 }

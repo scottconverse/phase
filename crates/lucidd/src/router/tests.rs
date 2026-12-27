@@ -6474,3 +6474,124 @@ async fn a_request_by_content_id_shares_the_model_slot_count() {
         Err(RouterError::Worker(WorkerError::Capacity))
     ));
 }
+
+/// A Public Pool provider offering `caps`, and a router that may use it.
+async fn with_public_provider(
+    router: Router,
+    registry: &Arc<ModelRegistry>,
+    transport: &Arc<MockDht>,
+    caps: &[ModelCapabilities],
+) -> (Router, Arc<EphemeralPublicTransport>) {
+    use crate::node_config::{NodeConfig, NodeConfigStore};
+
+    let public_identity = NodeIdentity::generate();
+    let public_peer = peer_id_of(&public_identity);
+    let public = ModelRegistry::new(public_identity, transport.clone());
+    public.set_dht_publish_enabled(false);
+    for caps in caps {
+        public.advertise_loaded(caps.clone()).await.unwrap();
+    }
+    assert!(public
+        .publish_public_catalog(&NodeConfig {
+            public_donate_enabled: true,
+            approved_provide_models: caps.iter().map(|caps| caps.model_id.clone()).collect(),
+            ..Default::default()
+        })
+        .await
+        .unwrap());
+    registry
+        .refresh_public_pool_peers(
+            PeerId::random(),
+            vec![phase_net::discovery::RendezvousPeer {
+                namespace: phase_net::discovery::PUBLIC_POOL_NAMESPACE.into(),
+                peer_id: public_peer,
+                addresses: vec!["/ip4/127.0.0.1/tcp/12345".parse().unwrap()],
+                ttl_seconds: 120,
+            }],
+        )
+        .await;
+    let controller = Arc::new(EphemeralPublicTransport::dedicated(
+        *router.phase_net.local_peer_id(),
+    ));
+    controller.reconcile(true).await.unwrap();
+    let router = router
+        .with_public_config(NodeConfigStore::in_memory(NodeConfig {
+            public_consume_enabled: true,
+            ..Default::default()
+        }))
+        .with_public_transport(controller.clone());
+    (router, controller)
+}
+
+#[tokio::test]
+async fn a_model_installed_here_that_does_not_fit_never_goes_to_the_public_pool() {
+    for waiting_for_helpers in [false, true] {
+        let transport = Arc::new(MockDht::default());
+        let (_temp, registry, cid) =
+            registry_with_withheld_gguf_on_transport("gemma4-26b", transport.clone()).await;
+        let mut router = withheld_router(registry.clone());
+        let cluster;
+        if waiting_for_helpers {
+            cluster = crate::cluster::quorum::test_support::cluster(&cid.to_hex(), 3, &[4, 4]);
+            router = router.with_cluster_quorum(cluster.handle.clone());
+            cluster.poll().await;
+        }
+        let mut same = sample_caps("gemma4-26b", 9);
+        same.model_cid = cid;
+        let other = sample_caps("public-only", 41);
+        let (router, controller) =
+            with_public_provider(router, &registry, &transport, &[same, other]).await;
+        let (explicit, _) = router.route_public_only("gemma4-26b").await;
+        assert!(
+            matches!(explicit.via, RouteVia::PublicPool { .. }),
+            "an explicit public request is unchanged: {:?}",
+            explicit.via
+        );
+
+        for requested in ["gemma4-26b".to_string(), cid.to_hex(), "auto".to_string()] {
+            let (decision, _) = router.route_with_cid(&requested, false).await;
+            if requested != "auto" {
+                assert!(
+                    matches!(decision.via, RouteVia::Refused { .. }),
+                    "{requested}: {:?}",
+                    decision.via
+                );
+            }
+            let ready = router.ready_chat_model(&requested, false, false).await;
+            assert!(
+                !matches!(
+                    ready.as_ref().map(|ready| &ready.decision.via),
+                    Some(RouteVia::PublicPool { .. })
+                ),
+                "{requested} reached the public pool"
+            );
+        }
+        controller.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn overflow_that_reaches_no_peer_answers_busy() {
+    let (router, _queue, _permit) = overflow_test_router(true, true).await;
+    let decision = router.route("qwen3-mini", false).await;
+    assert!(
+        matches!(decision.via, RouteVia::Peer { .. }),
+        "{:?}",
+        decision.via
+    );
+    for max_tokens in [Some(4), None] {
+        let mut job = inference_manifest(&NodeIdentity::generate(), "qwen3-mini", max_tokens);
+        if max_tokens.is_none() {
+            // Too large to be relayed at all.
+            if let JobSpec::Inference(spec) = &mut job.payload {
+                spec.prompt = Some("x".repeat(400_000));
+            }
+        }
+        let outcome = router.execute(&decision, job).await;
+        assert!(
+            matches!(outcome, Err(RouterError::Worker(WorkerError::Capacity))),
+            "{:?}",
+            outcome.err()
+        );
+    }
+}

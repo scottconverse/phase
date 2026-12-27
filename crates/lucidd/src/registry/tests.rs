@@ -3517,7 +3517,12 @@ fn profiled_check(verified_dir: &std::path::Path) -> LocalFitCheck {
         "schema = 1\n[[model_profiles]]\nmodel = \"{PROFILED_NAME}\"\nparallel_slots = 8\nctx_per_slot = 8192\nn_cpu_moe = 99\nlazy_table = true\n"
     ))
     .unwrap();
-    crate::ollama::local_fit_check(hardware, cfg, verified_dir.to_path_buf())
+    crate::ollama::local_fit_check(
+        Arc::new(std::sync::RwLock::new(hardware)),
+        crate::node_config::NodeConfigStore::in_memory(cfg),
+        verified_dir.to_path_buf(),
+        Default::default(),
+    )
 }
 
 /// Every place that applies the fit rules must honour a profiled fit: the
@@ -3852,7 +3857,12 @@ async fn a_cuda_hub_passes_the_profiled_model_through_the_full_check() {
         "schema = 1\n[[model_profiles]]\nmodel = \"{PROFILED_NAME}\"\nparallel_slots = 8\nctx_per_slot = 8192\nn_cpu_moe = 99\nlazy_table = true\n"
     ))
     .unwrap();
-    let check = crate::ollama::local_fit_check(hardware, cfg, dir.path().to_path_buf());
+    let check = crate::ollama::local_fit_check(
+        Arc::new(std::sync::RwLock::new(hardware)),
+        crate::node_config::NodeConfigStore::in_memory(cfg),
+        dir.path().to_path_buf(),
+        Default::default(),
+    );
     let mut model = InstalledModel {
         model_id: PROFILED_NAME.to_string(),
         model_cid: sample_caps().model_cid,
@@ -3869,4 +3879,75 @@ async fn a_cuda_hub_passes_the_profiled_model_through_the_full_check() {
     model.model_id = "unprofiled".to_string();
     model.model_cid = ModelCid([9; 32]);
     assert!(check(&model).unwrap().contains("short by"));
+}
+
+fn named_profile(model: &str) -> crate::node_config::ModelLaunchProfile {
+    toml::from_str::<crate::node_config::NodeConfig>(&format!(
+        "schema = 1\n[[model_profiles]]\nmodel = \"{model}\"\nparallel_slots = 8\nctx_per_slot = 8192\n"
+    ))
+    .unwrap()
+    .model_profiles
+    .remove(0)
+}
+
+#[tokio::test]
+async fn a_profile_is_found_while_the_model_map_is_being_written() {
+    let (registry, _transport, caps) = fit_registry(FIT_GIB).await;
+    let profiles = vec![named_profile(&caps.model_id)];
+    registry.advertise_loaded(caps.clone()).await.unwrap();
+    let _writing = registry.loaded.write().await;
+    assert!(registry
+        .launch_profile(&profiles, &caps.model_cid.to_hex())
+        .is_some());
+}
+
+#[tokio::test]
+async fn a_profile_by_content_id_or_by_any_name_matches_every_spelling() {
+    let (registry, _transport, caps) = fit_registry(FIT_GIB).await;
+    let cid = caps.model_cid;
+    registry.advertise_loaded(caps.clone()).await.unwrap();
+    registry
+        .register_installed_content_for_tests("second-name", cid, FIT_GIB)
+        .await
+        .unwrap();
+    for profile in [
+        cid.to_hex(),
+        "second-name".to_string(),
+        caps.model_id.clone(),
+    ] {
+        let profiles = vec![named_profile(&profile)];
+        for key in [
+            cid.to_hex(),
+            caps.model_id.clone(),
+            "Second-Name:latest".into(),
+        ] {
+            assert!(
+                registry.launch_profile(&profiles, &key).is_some(),
+                "profile {profile}, key {key}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_model_refused_at_import_is_offered_once_the_check_passes() {
+    let (registry, transport, caps) = fit_registry(FIT_GIB).await;
+    let cid = caps.model_cid;
+    let fits = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    registry
+        .set_local_fit_check(Arc::new({
+            let fits = fits.clone();
+            move |_| (!fits.load(std::sync::atomic::Ordering::SeqCst)).then(|| "short".to_string())
+        }))
+        .await;
+    registry.advertise_loaded(caps).await.unwrap();
+    assert_eq!(transport.put_count_with_prefix(MODEL_KEY_PREFIX), 0);
+
+    fits.store(true, std::sync::atomic::Ordering::SeqCst);
+    registry.reapply_fit().await;
+    assert!(registry.refresh_tasks.lock().await.contains_key(&cid));
+
+    fits.store(false, std::sync::atomic::Ordering::SeqCst);
+    registry.reapply_fit().await;
+    assert!(!registry.refresh_tasks.lock().await.contains_key(&cid));
 }

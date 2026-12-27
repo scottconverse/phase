@@ -1344,3 +1344,22 @@ async fn restored_gguf_that_does_not_fit_is_listed_but_never_advertised() {
         .keys()
         .all(|key| !key.starts_with(crate::registry::MODEL_KEY_PREFIX)));
 }
+
+#[tokio::test]
+async fn content_approved_for_local_use_only_is_not_served() {
+    let discovery = Arc::new(Discovery::new(Default::default()).unwrap());
+    let registry = Arc::new(ModelRegistry::new(
+        NodeIdentity::generate(),
+        Arc::new(crate::PhaseNetDhtTransport::new(discovery)),
+    ));
+    let cid = ModelCid([7; 32]);
+    registry
+        .register_installed_content_for_tests("mine-only", cid, 100)
+        .await
+        .unwrap();
+    assert_eq!(installed_content_size(&registry, cid).await, Some(100));
+    registry.set_local_only_content(Arc::new(|names| {
+        names.iter().any(|name| name == "mine-only")
+    }));
+    assert_eq!(installed_content_size(&registry, cid).await, None);
+}
