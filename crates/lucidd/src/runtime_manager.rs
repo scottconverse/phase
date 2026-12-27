@@ -452,6 +452,30 @@ pub fn select_pinned_asset(os: &str, arch: &str, gpu_backend: &str) -> Option<Pi
         .find(|a| a.platform_id == target_id)
 }
 
+/// The release asset for the probed hardware. On Windows the adapter list
+/// only says "vulkan"; an NVIDIA adapter the CUDA build supports gets that
+/// build.
+pub fn runtime_asset(hardware: &HardwareCapability) -> Option<PinnedLlamaAsset> {
+    let cuda_adapter = hardware.os == "windows"
+        && hardware.gpu_backend == "vulkan"
+        && hardware.gpu_name.as_deref().is_some_and(|name| {
+            let name = name.to_ascii_lowercase();
+            name.contains("nvidia") && (name.contains("rtx") || name.contains("gtx 16"))
+        });
+    let backend = if cuda_adapter {
+        "cuda"
+    } else {
+        &hardware.gpu_backend
+    };
+    select_pinned_asset(&hardware.os, &hardware.arch, backend)
+}
+
+/// Time allowed for one runtime download of `size_bytes`.
+fn download_timeout(size_bytes: u64) -> Duration {
+    // Enough for a 1 Mbit/s line; a stalled transfer ends by its own timeout.
+    Duration::from_secs(300.max(size_bytes / 125_000 + 1))
+}
+
 /// Default private directory for LUCID-managed runtime binaries
 /// (`~/.local/share/lucidd/runtime` on Linux, `~/Library/Application Support/lucidd/runtime` on macOS).
 pub fn default_runtime_dir() -> Result<PathBuf> {
@@ -659,15 +683,14 @@ pub async fn download_and_install_pinned_runtime(
     hardware: &HardwareCapability,
     runtime_root: Option<PathBuf>,
 ) -> Result<(PathBuf, String, PinnedLlamaAsset)> {
-    let asset = select_pinned_asset(&hardware.os, &hardware.arch, &hardware.gpu_backend)
-        .ok_or_else(|| {
-            anyhow!(
-                "no pinned llama-server release available for {}/{} ({})",
-                hardware.os,
-                hardware.arch,
-                hardware.gpu_backend
-            )
-        })?;
+    let asset = runtime_asset(hardware).ok_or_else(|| {
+        anyhow!(
+            "no pinned llama-server release available for {}/{} ({})",
+            hardware.os,
+            hardware.arch,
+            hardware.gpu_backend
+        )
+    })?;
 
     let root = match runtime_root {
         Some(dir) => dir,
@@ -684,7 +707,7 @@ pub async fn download_and_install_pinned_runtime(
         .https_only(true)
         .redirect(reqwest::redirect::Policy::limited(5))
         .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(300))
+        .read_timeout(Duration::from_secs(60))
         .user_agent(format!("lucidd/{}", env!("CARGO_PKG_VERSION")))
         .build()
         .context("failed to build HTTPS client for runtime download")?;
@@ -700,19 +723,18 @@ pub async fn download_and_install_pinned_runtime(
     .await?;
     let aux_archive = match asset.cudart {
         Some(aux) => {
-            let downloaded = download_verified_archive(
-                &client,
-                &aux.download_url(),
-                aux.filename,
-                aux.size_bytes,
-                aux.sha256,
-                &root,
+            // A failure here keeps the verified main archive for the retry.
+            Some(
+                download_verified_archive(
+                    &client,
+                    &aux.download_url(),
+                    aux.filename,
+                    aux.size_bytes,
+                    aux.sha256,
+                    &root,
+                )
+                .await?,
             )
-            .await;
-            if downloaded.is_err() {
-                let _ = fs::remove_file(&main_archive);
-            }
-            Some(downloaded?)
         }
         None => None,
     };
@@ -746,8 +768,20 @@ async fn download_verified_archive(
     expected_sha256: &str,
     root: &Path,
 ) -> Result<PathBuf> {
+    let archive_ext = if is_zip_archive(filename) {
+        "zip"
+    } else {
+        "tar.gz"
+    };
+    let verified = root.join(format!(".verified-{expected_sha256}.{archive_ext}"));
+    if fs::symlink_metadata(&verified).is_ok_and(|m| m.is_file() && m.len() == expected_size)
+        && sha256_file_hex(&verified).is_ok_and(|sha| sha == expected_sha256)
+    {
+        return Ok(verified);
+    }
     let resp = client
         .get(url)
+        .timeout(download_timeout(expected_size))
         .send()
         .await
         .with_context(|| format!("failed to download {}", filename))?;
@@ -767,11 +801,6 @@ async fn download_verified_archive(
         }
     }
 
-    let archive_ext = if is_zip_archive(filename) {
-        "zip"
-    } else {
-        "tar.gz"
-    };
     let tmp_archive = root.join(format!(
         ".download-{}.{archive_ext}",
         uuid::Uuid::new_v4().simple()
@@ -822,7 +851,8 @@ async fn download_verified_archive(
         );
     }
 
-    Ok(tmp_archive)
+    fs::rename(&tmp_archive, &verified)?;
+    Ok(verified)
 }
 
 // The same release manifest is embedded by Desktop and the engine. Runtime
@@ -1268,7 +1298,7 @@ fn apply_minimal_tool_env(cmd: &mut std::process::Command) -> &mut std::process:
 const NVIDIA_SMI_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Wall-clock budget for one `llama-server --list-devices` child.
-const LIST_DEVICES_TIMEOUT: Duration = Duration::from_secs(30);
+const LIST_DEVICES_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Wall-clock budget for one `reg.exe` query child.
 const REG_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
@@ -1541,7 +1571,8 @@ fn inspect_runtime_status(
     hardware: &HardwareCapability,
     runtime_dir: Option<&Path>,
 ) -> RuntimeBinaryStatus {
-    let downloadable = select_pinned_asset(&hardware.os, &hardware.arch, &hardware.gpu_backend);
+    let downloadable = runtime_asset(hardware);
+    let download_size = downloadable.map(|a| a.size_bytes + a.cudart.map_or(0, |c| c.size_bytes));
 
     if let Some(pinned) = &node_cfg.llama_server_binary {
         let installed = runtime_dir.and_then(|root| managed_runtime_tag(pinned, root));
@@ -1574,7 +1605,7 @@ fn inspect_runtime_status(
             detected_path: None,
             downloadable_tag: downloadable.map(|a| a.tag.to_string()),
             downloadable_backend: downloadable.map(|a| a.backend.to_string()),
-            downloadable_size_bytes: downloadable.map(|a| a.size_bytes),
+            downloadable_size_bytes: download_size,
         };
     }
 
@@ -1593,7 +1624,7 @@ fn inspect_runtime_status(
         detected_path: detected.map(|p| p.display().to_string()),
         downloadable_tag: downloadable.map(|a| a.tag.to_string()),
         downloadable_backend: downloadable.map(|a| a.backend.to_string()),
-        downloadable_size_bytes: downloadable.map(|a| a.size_bytes),
+        downloadable_size_bytes: download_size,
     }
 }
 
@@ -1985,8 +2016,11 @@ fn probe_hardware_blocking(llama_server: Option<&Path>) -> HardwareCapability {
 
     let mut gpu = detect_gpu_blocking(&os, &arch);
     if cfg!(windows) {
-        if let Some(devices) = llama_server.and_then(llama_list_devices_cached) {
-            gpu = apply_vulkan_pin(gpu, &devices);
+        // Report one card only when that card can really be pinned.
+        if llama_server.and_then(vulkan_pin).is_some() {
+            if let Some(devices) = llama_server.and_then(llama_list_devices_cached) {
+                gpu = apply_vulkan_pin(gpu, &devices);
+            }
         }
     }
     let (gpu_backend, gpu_name, gpu_vram_bytes, gpu_count) = gpu;
@@ -2139,30 +2173,22 @@ fn parse_llama_list_devices(output: &str) -> Vec<LlamaDevice> {
 /// `--list-devices` for `binary`, run once and again only when the file
 /// changes on disk.
 fn llama_list_devices_cached(binary: &Path) -> Option<Vec<LlamaDevice>> {
-    type Key = (PathBuf, u64, Option<std::time::SystemTime>);
-    static CACHE: std::sync::Mutex<Option<(Key, Vec<LlamaDevice>)>> = std::sync::Mutex::new(None);
-    let meta = fs::metadata(binary).ok()?;
-    let key = (binary.to_path_buf(), meta.len(), meta.modified().ok());
-    if let Ok(cache) = CACHE.lock() {
-        if let Some((cached, devices)) = cache.as_ref() {
-            if *cached == key {
-                return Some(devices.clone());
-            }
-        }
-    }
+    static CACHE: FileCache<Option<Vec<LlamaDevice>>> = std::sync::Mutex::new(None);
+    cached_for_file(&CACHE, binary, || list_llama_devices(binary, None))
+}
+
+/// Run `--list-devices`, with `GGML_VK_VISIBLE_DEVICES` set when given.
+fn list_llama_devices(binary: &Path, visible: Option<u32>) -> Option<Vec<LlamaDevice>> {
     let mut cmd = std::process::Command::new(binary);
     hide_windows_console(&mut cmd);
     apply_minimal_tool_env(&mut cmd);
+    if let Some(index) = visible {
+        cmd.env("GGML_VK_VISIBLE_DEVICES", index.to_string());
+    }
     cmd.arg("--list-devices").stdin(Stdio::null());
     let out = run_bounded_command(&mut cmd, LIST_DEVICES_TIMEOUT)?;
     let devices = parse_llama_list_devices(&String::from_utf8_lossy(&out.stdout));
-    if devices.is_empty() {
-        return None;
-    }
-    if let Ok(mut cache) = CACHE.lock() {
-        *cache = Some((key, devices.clone()));
-    }
-    Some(devices)
+    (!devices.is_empty()).then_some(devices)
 }
 
 /// A discrete GPU beats an integrated one when VRAM is close; Intel UHD/Iris
@@ -2232,10 +2258,77 @@ fn apply_vulkan_pin(
     }
 }
 
+/// The device to pin: its index for `GGML_VK_VISIBLE_DEVICES`, and itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct VulkanPin {
+    env_index: u32,
+    device: LlamaDevice,
+}
+
+/// `list(env)` lists devices with `GGML_VK_VISIBLE_DEVICES` set to `env`.
+///
+/// A `VulkanN` number counts the devices llama.cpp kept (GPUs, one per card),
+/// while the variable counts every Vulkan device. An index is used only when
+/// listing with it shows exactly the chosen device.
+fn find_vulkan_pin(
+    list: &mut dyn FnMut(Option<u32>) -> Option<Vec<LlamaDevice>>,
+) -> Option<VulkanPin> {
+    let devices = list(None)?;
+    let device = pinned_vulkan_device(&devices)?.clone();
+    let candidates =
+        std::iter::once(device.index).chain((0..8).filter(|index| *index != device.index));
+    for env_index in candidates {
+        let shown = list(Some(env_index));
+        if matches!(shown.as_deref(), Some([only]) if only.name == device.name && only.total_mib == device.total_mib)
+        {
+            return Some(VulkanPin { env_index, device });
+        }
+        // Past the last device every further index is invalid too.
+        if shown.is_none() && env_index > device.index {
+            break;
+        }
+    }
+    None
+}
+
+/// One answer per binary (path, length, modification time), a failed or empty
+/// one included, so a broken binary is run once per process.
+type FileCache<T> = std::sync::Mutex<Option<(PathBuf, u64, Option<std::time::SystemTime>, T)>>;
+
+fn cached_for_file<T: Clone>(
+    cache: &FileCache<Option<T>>,
+    binary: &Path,
+    compute: impl FnOnce() -> Option<T>,
+) -> Option<T> {
+    let meta = fs::metadata(binary).ok()?;
+    let key = (binary.to_path_buf(), meta.len(), meta.modified().ok());
+    if let Ok(cache) = cache.lock() {
+        if let Some((path, len, modified, value)) = cache.as_ref() {
+            if (path, len, modified) == (&key.0, &key.1, &key.2) {
+                return value.clone();
+            }
+        }
+    }
+    let value = compute();
+    if let Ok(mut cache) = cache.lock() {
+        *cache = Some((key.0, key.1, key.2, value.clone()));
+    }
+    value
+}
+
 /// The Vulkan device index to pin on Windows for this `llama-server`.
 pub fn windows_vulkan_device_selection(llama_server: &Path) -> Option<u32> {
-    let devices = llama_list_devices_cached(llama_server)?;
-    pinned_vulkan_device(&devices).map(|d| d.index)
+    vulkan_pin(llama_server).map(|pin| pin.env_index)
+}
+
+fn vulkan_pin(llama_server: &Path) -> Option<VulkanPin> {
+    static CACHE: FileCache<Option<VulkanPin>> = std::sync::Mutex::new(None);
+    cached_for_file(&CACHE, llama_server, || {
+        find_vulkan_pin(&mut |visible| match visible {
+            None => llama_list_devices_cached(llama_server),
+            Some(index) => list_llama_devices(llama_server, Some(index)),
+        })
+    })
 }
 
 /// `(backend, first GPU name, its VRAM, GPU device count)`.
@@ -3896,6 +3989,110 @@ mod tests {
             name: name.to_string(),
             total_mib: Some(mib),
         }
+    }
+
+    #[test]
+    fn an_nvidia_adapter_gets_the_cuda_download() {
+        let names = "HKEY_LOCAL_MACHINE\\SYSTEM\\X\\0000\n    DriverDesc    REG_SZ    Intel(R) UHD Graphics 770\nHKEY_LOCAL_MACHINE\\SYSTEM\\X\\0001\n    DriverDesc    REG_SZ    NVIDIA GeForce RTX 5060 Ti\n";
+        let memory = "HKEY_LOCAL_MACHINE\\SYSTEM\\X\\0001\n    HardwareInformation.qwMemorySize    REG_QWORD    0x400000000\n";
+        let detected = |names: &str| {
+            let (name, vram, count) =
+                summarize_windows_display_adapters(&parse_windows_display_adapters(names, memory))
+                    .unwrap();
+            let mut hardware = fallback_hardware();
+            hardware.os = "windows".into();
+            hardware.arch = "x86_64".into();
+            hardware.gpu_backend = "vulkan".into();
+            hardware.gpu_name = Some(name);
+            hardware.gpu_vram_bytes = vram;
+            hardware.gpu_count = count;
+            hardware
+        };
+        let asset = runtime_asset(&detected(names)).unwrap();
+        assert_eq!(asset.platform_id, "windows-x86_64-cuda");
+        // The CUDA build has no support for cards before this generation.
+        let old = names.replace("GeForce RTX 5060 Ti", "GeForce GTX 1060");
+        assert_eq!(
+            runtime_asset(&detected(&old)).unwrap().platform_id,
+            "windows-x86_64-vulkan"
+        );
+        let status = inspect_runtime_status(&NodeConfig::default(), &detected(names), None);
+        assert_eq!(
+            status.downloadable_size_bytes,
+            Some(asset.size_bytes + asset.cudart.unwrap().size_bytes)
+        );
+    }
+
+    #[test]
+    fn a_large_download_is_allowed_for_on_a_slow_line() {
+        // 1 Mbit/s.
+        assert!(download_timeout(426_314_199) >= Duration::from_secs(426_314_199 / 125_000));
+        assert!(download_timeout(17_000_000) >= Duration::from_secs(300));
+    }
+
+    #[tokio::test]
+    async fn an_archive_already_verified_is_not_downloaded_again() {
+        let root = tempfile::tempdir().unwrap();
+        let bytes = b"verified-archive";
+        let sha = hex::encode(Sha256::digest(bytes));
+        fs::write(root.path().join(format!(".verified-{sha}.zip")), bytes).unwrap();
+        let path = download_verified_archive(
+            &reqwest::Client::new(),
+            "http://127.0.0.1:1/a.zip",
+            "a.zip",
+            bytes.len() as u64,
+            &sha,
+            root.path(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(fs::read(path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn the_env_index_is_checked_because_the_listing_is_filtered() {
+        // Raw order: a skipped device, the integrated GPU, the card. The
+        // unfiltered listing numbers the last two 0 and 1.
+        let igpu = listed("Vulkan", 0, "Intel(R) UHD Graphics 630", 128000);
+        let card = listed("Vulkan", 1, "NVIDIA GeForce RTX 4090", 24564);
+        let raw = [
+            listed("Vulkan", 0, "Software Device", 1),
+            listed("Vulkan", 0, "Intel(R) UHD Graphics 630", 128000),
+            listed("Vulkan", 0, "NVIDIA GeForce RTX 4090", 24564),
+        ];
+        let pin = find_vulkan_pin(&mut |env| match env {
+            None => Some(vec![igpu.clone(), card.clone()]),
+            Some(index) => raw.get(index as usize).map(|d| vec![d.clone()]),
+        })
+        .unwrap();
+        assert_eq!(pin.env_index, 2);
+        // No index gives the chosen card: nothing is pinned.
+        assert_eq!(
+            find_vulkan_pin(&mut |env| match env {
+                None => Some(vec![igpu.clone(), card.clone()]),
+                Some(_) => Some(vec![igpu.clone()]),
+            }),
+            None
+        );
+    }
+
+    #[test]
+    fn a_listing_that_fails_is_not_run_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("llama-server");
+        fs::write(&binary, b"x").unwrap();
+        let cache: FileCache<Option<u32>> = std::sync::Mutex::new(None);
+        let mut runs = 0;
+        for _ in 0..3 {
+            assert_eq!(
+                cached_for_file(&cache, &binary, || {
+                    runs += 1;
+                    None
+                }),
+                None
+            );
+        }
+        assert_eq!(runs, 1);
     }
 
     fn adapters_count(count: u32) -> (String, Option<String>, Option<u64>, u32) {
