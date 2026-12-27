@@ -4670,7 +4670,8 @@ async fn handle_control_provide(
             .iter()
             .any(|m| m.eq_ignore_ascii_case(&model_name));
     // Keep the exact discovered file as an approved source. A start with
-    // --model-dir scans only that folder and the approved sources.
+    // --model-dir scans that folder, and of the approved sources only those
+    // that are also approved for sharing.
     let add_discovered_source = |cfg: &mut crate::node_config::NodeConfig| {
         let Some(found) = discovered_match else {
             return;
