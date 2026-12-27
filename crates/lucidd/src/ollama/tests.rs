@@ -6699,3 +6699,19 @@ async fn revoking_during_an_import_leaves_no_copy_behind() {
     assert!(files(&artifacts).is_empty(), "{:?}", files(&artifacts));
     assert!(source.is_file(), "the user's own file is never removed");
 }
+
+#[test]
+fn a_probe_without_the_gpu_memory_size_does_not_replace_one_with_it() {
+    let known = profiled_hardware(8 << 30, 1 << 34, "cuda", 1);
+    let mut unsized_gpu = known.clone();
+    unsized_gpu.gpu_vram_bytes = None;
+    let holder: FitHardware = Arc::new(std::sync::RwLock::new(known.clone()));
+    adopt_hardware(&holder, &unsized_gpu);
+    assert_eq!(holder.read().unwrap().gpu_vram_bytes, Some(8 << 30));
+
+    *holder.write().unwrap() = profiled_hardware(0, 1 << 34, "cpu", 0);
+    adopt_hardware(&holder, &unsized_gpu);
+    assert_eq!(holder.read().unwrap().gpu_count, 1);
+    adopt_hardware(&holder, &known);
+    assert_eq!(holder.read().unwrap().gpu_vram_bytes, Some(8 << 30));
+}

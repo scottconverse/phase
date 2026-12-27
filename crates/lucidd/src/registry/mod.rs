@@ -3665,6 +3665,11 @@ impl ModelRegistry {
         for cid in before.difference(&after) {
             if let Err(error) = self.set_network_advertisement(cid, true).await {
                 warn!(%error, "could not resume the advertisement of a model that now fits");
+                // Still pending: the next fit pass tries again.
+                self.refused
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(*cid);
             }
         }
         if before != after {

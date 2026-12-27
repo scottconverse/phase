@@ -3640,14 +3640,24 @@ fn unfit_text(needed_bytes: u64, shortfall_bytes: u64) -> String {
 /// The hardware figures the fit check reads; a later probe replaces them.
 pub type FitHardware = Arc<std::sync::RwLock<crate::runtime_manager::HardwareCapability>>;
 
-/// Take a later probe's hardware. A probe that finds no GPU does not replace
-/// one that found it: the GPU tool can fail for a moment.
+/// Take a later probe's hardware. A probe that learns less about the GPU (none
+/// found, or its memory size unknown) does not replace one that learned more:
+/// the GPU tool can fail for a moment.
 pub fn adopt_hardware(holder: &FitHardware, probed: &crate::runtime_manager::HardwareCapability) {
     let mut current = holder
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if has_gpu(probed) || !has_gpu(&current) {
+    if gpu_knowledge(probed) >= gpu_knowledge(&current) {
         *current = probed.clone();
+    }
+}
+
+/// 0: no GPU. 1: a GPU. 2: a GPU and its memory size.
+fn gpu_knowledge(hardware: &crate::runtime_manager::HardwareCapability) -> u8 {
+    if has_gpu(hardware) {
+        1 + u8::from(hardware.gpu_vram_bytes.is_some())
+    } else {
+        0
     }
 }
 

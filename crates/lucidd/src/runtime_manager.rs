@@ -1298,7 +1298,7 @@ fn apply_minimal_tool_env(cmd: &mut std::process::Command) -> &mut std::process:
 const NVIDIA_SMI_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Wall-clock budget for one `llama-server --list-devices` child.
-const LIST_DEVICES_TIMEOUT: Duration = Duration::from_secs(10);
+const LIST_DEVICES_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Wall-clock budget for one `reg.exe` query child.
 const REG_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
@@ -2291,10 +2291,12 @@ fn find_vulkan_pin(
     None
 }
 
-/// One answer per binary (path, length, modification time), a failed or empty
-/// one included, so a broken binary is run once per process.
-type FileCache<T> = std::sync::Mutex<Option<(PathBuf, u64, Option<std::time::SystemTime>, T)>>;
+/// One answer per binary (path, length, modification time), with the number of
+/// times it came back failed or empty.
+type FileCache<T> = std::sync::Mutex<Option<(PathBuf, u64, Option<std::time::SystemTime>, T, u32)>>;
 
+/// A first failure (a slow driver at boot) is tried once more; a second one is
+/// kept, so a broken binary is not run over and over.
 fn cached_for_file<T: Clone>(
     cache: &FileCache<Option<T>>,
     binary: &Path,
@@ -2302,16 +2304,23 @@ fn cached_for_file<T: Clone>(
 ) -> Option<T> {
     let meta = fs::metadata(binary).ok()?;
     let key = (binary.to_path_buf(), meta.len(), meta.modified().ok());
+    let mut failures = 0;
     if let Ok(cache) = cache.lock() {
-        if let Some((path, len, modified, value)) = cache.as_ref() {
+        if let Some((path, len, modified, value, failed)) = cache.as_ref() {
             if (path, len, modified) == (&key.0, &key.1, &key.2) {
-                return value.clone();
+                if value.is_some() || *failed >= 2 {
+                    return value.clone();
+                }
+                failures = *failed;
             }
         }
     }
     let value = compute();
+    if value.is_none() {
+        failures += 1;
+    }
     if let Ok(mut cache) = cache.lock() {
-        *cache = Some((key.0, key.1, key.2, value.clone()));
+        *cache = Some((key.0, key.1, key.2, value.clone(), failures));
     }
     value
 }
@@ -4077,22 +4086,24 @@ mod tests {
     }
 
     #[test]
-    fn a_listing_that_fails_is_not_run_again() {
+    fn a_listing_that_fails_once_is_run_again_and_twice_is_final() {
         let dir = tempfile::tempdir().unwrap();
         let binary = dir.path().join("llama-server");
         fs::write(&binary, b"x").unwrap();
-        let cache: FileCache<Option<u32>> = std::sync::Mutex::new(None);
-        let mut runs = 0;
-        for _ in 0..3 {
-            assert_eq!(
+        for (answers, expected, expected_runs) in [
+            ([None, Some(7), None], [None, Some(7), Some(7)], 2),
+            ([None, None, Some(7)], [None, None, None], 2),
+        ] {
+            let cache: FileCache<Option<u32>> = std::sync::Mutex::new(None);
+            let mut runs = 0;
+            let got = [(); 3].map(|()| {
                 cached_for_file(&cache, &binary, || {
                     runs += 1;
-                    None
-                }),
-                None
-            );
+                    answers[runs - 1]
+                })
+            });
+            assert_eq!((got, runs), (expected, expected_runs));
         }
-        assert_eq!(runs, 1);
     }
 
     fn adapters_count(count: u32) -> (String, Option<String>, Option<u64>, u32) {

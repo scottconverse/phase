@@ -7,6 +7,8 @@ use std::sync::Mutex as StdMutex;
 /// canned `get_record` responses. Replaces `Discovery` in unit tests.
 #[derive(Default)]
 struct MockTransport {
+    /// Fails the next model advertisement put, once.
+    fail_next_model_put: std::sync::atomic::AtomicBool,
     /// Append-only log of every put. Indexed in test asserts.
     puts: StdMutex<Vec<(Vec<u8>, Vec<u8>)>>,
     /// Canned records returned by `get_record`. Indexed by key.
@@ -112,6 +114,13 @@ impl MockTransport {
 #[async_trait]
 impl DhtTransport for MockTransport {
     async fn put_record(&self, key: Vec<u8>, value: Vec<u8>) -> Result<()> {
+        if key.starts_with(MODEL_KEY_PREFIX)
+            && self
+                .fail_next_model_put
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            anyhow::bail!("publish failed");
+        }
         let alias_gate = if key.starts_with(ALIAS_KEY_PREFIX) {
             self.block_next_alias_put.lock().unwrap().take()
         } else {
@@ -3950,4 +3959,22 @@ async fn a_model_refused_at_import_is_offered_once_the_check_passes() {
     fits.store(false, std::sync::atomic::Ordering::SeqCst);
     registry.reapply_fit().await;
     assert!(!registry.refresh_tasks.lock().await.contains_key(&cid));
+}
+
+#[tokio::test]
+async fn a_failed_publish_of_a_model_that_now_fits_is_tried_again() {
+    let (registry, transport, caps) = fit_registry(FIT_GIB).await;
+    let cid = caps.model_cid;
+    registry
+        .set_local_fit_check(Arc::new(|_| Some("short".to_string())))
+        .await;
+    registry.advertise_loaded(caps).await.unwrap();
+
+    transport
+        .fail_next_model_put
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    registry.set_local_fit_check(Arc::new(|_| None)).await;
+    assert!(!registry.refresh_tasks.lock().await.contains_key(&cid));
+    registry.reapply_fit().await;
+    assert!(registry.refresh_tasks.lock().await.contains_key(&cid));
 }
